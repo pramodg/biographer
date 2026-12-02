@@ -2,18 +2,302 @@
 
 from __future__ import annotations
 
-from fastapi import WebSocket
+import asyncio
+import base64
+import json
+import logging
+import math
+import struct
+import sys
+import threading
+import uuid
+from array import array
+from collections import deque
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any
 
-from app.config import AppConfig
-from app.schemas.api import SessionPauseOut
+from fastapi import WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
+
+from app.config import (
+    DEFAULT_LIVE_MODELS,
+    DEFAULT_LIVE_VOICES,
+    DEFAULT_PROVIDER_MODELS,
+    AppConfig,
+    is_masked_hint,
+    redact_secrets,
+    resolve_env_key,
+)
+from app.schemas.api import (
+    AffectTag,
+    BiographerAppError,
+    InteractionMode,
+    LanguageMode,
+    MemoryItemOut,
+    ProviderName,
+    SessionOut,
+    SessionPauseOut,
+    SessionPauseRequest,
+    SessionResumeRequest,
+    TranscriptStatus,
+    TurnOut,
+)
+from app.schemas.live import (
+    LiveBargeInPayload,
+    LiveInputCommitPayload,
+    LivePausePayload,
+    LivePingPayload,
+    LiveResumePayload,
+    LiveSessionStartPayload,
+    LiveTextInputPayload,
+    LiveUserTranscriptPayload,
+    build_assistant_interrupted_event,
+    build_assistant_speak_event,
+    build_assistant_transcript_event,
+    build_audio_output_delta_event,
+    build_audio_output_done_event,
+    build_error_event,
+    build_live_state_event,
+    build_pong_event,
+    build_session_paused_event,
+    build_session_ready_event,
+    build_session_resumed_event,
+    build_turn_committed_event,
+    build_user_transcript_event,
+    parse_live_client_event,
+)
+from app.services.biographer import (
+    _BLOCKED_WEAK_TOKENS,
+    _KEYWORD_STOPWORDS,
+    _TOKEN_RE,
+    LocalBiographerEngine,
+)
 from app.services.interfaces import (
     AudioServiceProtocol,
     BiographerEngineProtocol,
     LanguageServiceProtocol,
+    LiveUpstreamConnection,
     LiveUpstreamTransport,
     MemoryServiceProtocol,
     StoreProtocol,
 )
+from app.services.live_providers import (
+    DefaultLiveUpstreamTransport,
+    GeminiLiveAdapter,
+    OpenAIRealtimeAdapter,
+    create_live_provider_adapter,
+)
+
+logger = logging.getLogger("app.services.live_session")
+
+_FORBIDDEN_QUERY_PARAMS: frozenset[str] = frozenset(
+    {"key", "api_key", "apikey", "token", "access_token"}
+)
+_MAX_CANCELLED_RESPONSE_IDS = 256
+_LOCAL_INPUT_SAMPLE_RATE = 16000
+_LOCAL_OUTPUT_SAMPLE_RATE = 24000
+_LOCAL_MIN_UTTERANCE_MS = 320
+_LOCAL_CHUNK_MS = 120
+_LOCAL_CHUNK_INTERVAL_SEC = 0.06
+
+
+def _build_wav_bytes(
+    pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1
+) -> bytes:
+    """Wrap mono 16-bit LE PCM bytes in a valid 44-byte RIFF/WAVE header."""
+    even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    payload = pcm_bytes[:even_len]
+    data_size = len(payload)
+    byte_rate = sample_rate * channels * 2
+    block_align = channels * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        16,
+        b"data",
+        data_size,
+    )
+    return header + payload
+
+
+def _synthesize_warm_pcm24k_chunks(
+    text: str,
+    *,
+    affect_tag: AffectTag = "neutral_detail",
+    chunk_ms: int = _LOCAL_CHUNK_MS,
+) -> list[bytes]:
+    """Synthesize >= 800ms of smooth, multi-chunk 24kHz PCM16 audio for zero-key fallback."""
+    min_chunks = 8  # 8 * 120ms = 960ms (>= 800ms and >= 4 chunks)
+    max_chunks = 12  # up to 1440ms
+    estimated_chunks = 8 + min(4, len(text.strip()) // 60)
+    num_chunks = max(min_chunks, min(max_chunks, estimated_chunks))
+
+    samples_per_chunk = int(_LOCAL_OUTPUT_SAMPLE_RATE * chunk_ms / 1000)
+    total_samples = num_chunks * samples_per_chunk
+    base_freq = 196.0 if affect_tag == "grief_loss" else 220.0
+    fade_samples = min(480, total_samples // 10)  # 20ms smooth edge fade
+
+    pcm = array("h")
+    for idx in range(total_samples):
+        t = idx / _LOCAL_OUTPUT_SAMPLE_RATE
+        # Gentle syllable-like modulation with warm fundamental + soft 2nd harmonic
+        syllable_env = 0.55 + 0.45 * math.sin(2.0 * math.pi * 3.2 * t)
+        edge_env = 1.0
+        if idx < fade_samples:
+            edge_env = idx / fade_samples
+        elif idx >= total_samples - fade_samples:
+            edge_env = (total_samples - 1 - idx) / fade_samples
+        carrier = (
+            0.78 * math.sin(2.0 * math.pi * base_freq * t)
+            + 0.22 * math.sin(2.0 * math.pi * (base_freq * 1.5) * t)
+        )
+        val = int(round(3200.0 * edge_env * syllable_env * carrier))
+        if val < -32768:
+            val = -32768
+        elif val > 32767:
+            val = 32767
+        pcm.append(val)
+
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    raw = pcm.tobytes()
+    bytes_per_chunk = samples_per_chunk * 2
+    return [
+        raw[offset : offset + bytes_per_chunk]
+        for offset in range(0, len(raw), bytes_per_chunk)
+    ]
+
+
+@dataclass(slots=True)
+class _ActivePlaybackSpec:
+    response_id: str
+    task: asyncio.Task[None] | None = None
+    commit_on_finish: bool = False
+    delivered_output: bool = False
+    committed: bool = False
+    user_text: str = ""
+    audio_id: str | None = None
+    transcript_status: TranscriptStatus = "none"
+    assistant_text: str = ""
+    language_mode: LanguageMode = "auto"
+    provider: ProviderName = "local"
+    model: str | None = None
+
+
+@dataclass(slots=True)
+class _PendingUserTurn:
+    text: str = ""
+    audio_id: str | None = None
+    transcript_status: TranscriptStatus = "none"
+
+    def has_content(self) -> bool:
+        return bool(self.text.strip() or self.audio_id)
+
+    def append_text(self, text: str, transcript_status: TranscriptStatus) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        if self.text:
+            self.text = f"{self.text} {clean}".strip()
+        else:
+            self.text = clean
+        if transcript_status != "none":
+            self.transcript_status = transcript_status
+
+    def clear(self) -> None:
+        self.text = ""
+        self.audio_id = None
+        self.transcript_status = "none"
+
+
+@dataclass
+class _LiveSessionRuntime:
+    session_id: str
+    profile_id: str
+    websocket: WebSocket
+    loop: asyncio.AbstractEventLoop
+    interaction_mode: InteractionMode
+    language_mode: LanguageMode
+    provider: ProviderName
+    model: str | None
+    voice: str | None
+    has_tts_voices: bool
+    session_status: str
+    extra_secrets: tuple[str, ...]
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    commit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    disconnected: bool = False
+
+    # Active playback & response fencing
+    active_playback: _ActivePlaybackSpec | None = None
+    active_cloud_response_id: str | None = None
+    cancelling_cloud_response_id: str | None = None
+    latest_response_id: str | None = None
+    cancelled_response_ids: set[str] = field(default_factory=set)
+    cancelled_order: deque[str] = field(default_factory=deque)
+    committed_cloud_response_ids: set[str] = field(default_factory=set)
+    response_seq: int = 0
+
+    # Local audio buffering
+    pcm_buffer: bytearray = field(default_factory=bytearray)
+    final_captions: list[str] = field(default_factory=list)
+    interim_caption: str = ""
+
+    # Cloud relay state
+    adapter: GeminiLiveAdapter | OpenAIRealtimeAdapter | None = None
+    upstream_conn: LiveUpstreamConnection | None = None
+    resolved_api_key: str | None = None
+    resolved_base_url: str | None = None
+    cloud_reader_task: asyncio.Task[None] | None = None
+    pending_user: _PendingUserTurn = field(default_factory=_PendingUserTurn)
+    cloud_user_transcript_buf: str = ""
+    cloud_assistant_transcript_buf: str = ""
+    cloud_sent_audio_delta: bool = False
+    system_instructions: str = ""
+    on_external_pause: Callable[[SessionPauseOut], None] | None = None
+    background_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    shutdown_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def next_response_id(self, preferred: str | None = None) -> str:
+        self.response_seq += 1
+        if (
+            preferred
+            and preferred not in self.cancelled_response_ids
+            and preferred not in self.committed_cloud_response_ids
+            and preferred != self.active_cloud_response_id
+            and preferred != self.cancelling_cloud_response_id
+        ):
+            chosen = preferred
+        else:
+            chosen = f"resp-{self.response_seq}-{uuid.uuid4().hex[:8]}"
+        self.latest_response_id = chosen
+        return chosen
+
+    def record_cancelled_response(self, response_id: str | None) -> None:
+        if not response_id or response_id in self.cancelled_response_ids:
+            return
+        self.cancelled_response_ids.add(response_id)
+        self.cancelled_order.append(response_id)
+        while len(self.cancelled_order) > _MAX_CANCELLED_RESPONSE_IDS:
+            oldest = self.cancelled_order.popleft()
+            self.cancelled_response_ids.discard(oldest)
+
+
+@dataclass(slots=True, eq=False)
+class _ActiveConnectionHandle:
+    loop: asyncio.AbstractEventLoop
+    pause_callback: Callable[[SessionPauseOut], None]
 
 
 class LiveSessionService:
@@ -37,14 +321,2244 @@ class LiveSessionService:
         self.memory = memory
         self.biographer = biographer
         self.transport = transport
+        self._local_engine = LocalBiographerEngine(language=language)
+        self._registry_lock = threading.RLock()
+        self._active_connections: dict[str, set[_ActiveConnectionHandle]] = {}
 
-    async def handle_websocket(self, websocket: WebSocket, session_id: str) -> None:
-        # [A-TEAM-STUB:M3] Implement full-duplex WS lifecycle, auth, barge-in, local PCM, and cloud relay
-        await websocket.accept()
-        await websocket.close(code=1013, reason="Live session service not implemented yet.")
+    def _register_handle(
+        self, session_id: str, handle: _ActiveConnectionHandle
+    ) -> None:
+        with self._registry_lock:
+            bucket = self._active_connections.setdefault(session_id, set())
+            bucket.add(handle)
+
+    def _unregister_handle(
+        self, session_id: str, handle: _ActiveConnectionHandle
+    ) -> None:
+        with self._registry_lock:
+            bucket = self._active_connections.get(session_id)
+            if not bucket:
+                return
+            bucket.discard(handle)
+            if not bucket:
+                self._active_connections.pop(session_id, None)
 
     def notify_session_paused(
         self, session_id: str, pause_out: SessionPauseOut
     ) -> None:
-        # [A-TEAM-STUB:M3] Cancel active WS playback/upstream tasks when REST /pause fires
-        _ = (session_id, pause_out)
+        """Cancel active WS playback/upstream tasks and notify clients when REST /pause fires."""
+        with self._registry_lock:
+            handles = list(self._active_connections.get(session_id, ()))
+        for handle in handles:
+            try:
+                if not handle.loop.is_closed():
+                    handle.loop.call_soon_threadsafe(handle.pause_callback, pause_out)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _has_forbidden_query_secret(websocket: WebSocket) -> bool:
+        return any(
+            key.strip().lower() in _FORBIDDEN_QUERY_PARAMS
+            for key in websocket.query_params.keys()
+        )
+
+    @staticmethod
+    def _collect_extra_secrets(
+        *,
+        ephemeral_api_key: str | None = None,
+        stored_api_key: str | None = None,
+        resolved_api_key: str | None = None,
+    ) -> tuple[str, ...]:
+        secrets: list[str] = []
+        seen: set[str] = set()
+        for candidate in (ephemeral_api_key, stored_api_key, resolved_api_key):
+            if not isinstance(candidate, str):
+                continue
+            cleaned = candidate.strip()
+            if len(cleaned) >= 4 and not is_masked_hint(cleaned) and cleaned not in seen:
+                seen.add(cleaned)
+                secrets.append(cleaned)
+        return tuple(secrets)
+
+    def _build_blocked_memory_filter(
+        self, memories: list[MemoryItemOut]
+    ) -> tuple[set[str], set[str], set[str]]:
+        blocked_keys: set[str] = set()
+        blocked_exact_forms: set[str] = set()
+        blocked_tokens: set[str] = set()
+
+        for mem in memories:
+            if mem.status not in ("deferred", "resolved", "archived"):
+                continue
+            if mem.canonical_key:
+                blocked_keys.add(mem.canonical_key.strip().casefold())
+            strong_tokens: set[str] = set()
+            weak_tokens: set[str] = set()
+            forms = [mem.label, *mem.aliases, mem.canonical_key.replace("_", " ")]
+            for form in forms:
+                nfc_form = self.language.normalize_nfc(form).strip()
+                if not nfc_form:
+                    continue
+                blocked_exact_forms.add(nfc_form.casefold())
+                cand_tokens = set(_TOKEN_RE.findall(nfc_form))
+                cand_tokens.update(self.language.build_search_aliases(nfc_form).split())
+                for tok in cand_tokens:
+                    low = tok.casefold()
+                    if low in _KEYWORD_STOPWORDS:
+                        continue
+                    if len(low) < 3 and (low.isascii() or len(low) < 2):
+                        continue
+                    if low in _BLOCKED_WEAK_TOKENS:
+                        weak_tokens.add(low)
+                    else:
+                        strong_tokens.add(low)
+            blocked_tokens.update(strong_tokens if strong_tokens else weak_tokens)
+
+        return blocked_keys, blocked_exact_forms, blocked_tokens
+
+    def _text_mentions_blocked(
+        self,
+        text: str | None,
+        blocked_keys: set[str],
+        blocked_exact_forms: set[str],
+        blocked_tokens: set[str],
+    ) -> bool:
+        if not text:
+            return False
+        nfc = self.language.normalize_nfc(text).strip()
+        if not nfc:
+            return False
+        fold = nfc.casefold()
+        if fold in blocked_exact_forms or fold in blocked_keys:
+            return True
+        normalized = nfc.replace("_", " ")
+        tokens: set[str] = {t.casefold() for t in _TOKEN_RE.findall(normalized)}
+        tokens.update(
+            t.casefold() for t in self.language.build_search_aliases(normalized).split()
+        )
+        return bool(tokens & blocked_tokens)
+
+    def _is_memory_blocked(
+        self,
+        mem: MemoryItemOut,
+        blocked_keys: set[str],
+        blocked_exact_forms: set[str],
+        blocked_tokens: set[str],
+    ) -> bool:
+        if mem.status in ("deferred", "resolved", "archived"):
+            return True
+        if mem.canonical_key and mem.canonical_key.strip().casefold() in blocked_keys:
+            return True
+        if self._text_mentions_blocked(
+            mem.label, blocked_keys, blocked_exact_forms, blocked_tokens
+        ):
+            return True
+        return any(
+            self._text_mentions_blocked(
+                alias, blocked_keys, blocked_exact_forms, blocked_tokens
+            )
+            for alias in mem.aliases
+        )
+
+    def _build_live_system_instructions(
+        self,
+        *,
+        session: SessionOut,
+        requested_lang: LanguageMode,
+        memories: list[MemoryItemOut],
+        turns: list[TurnOut],
+    ) -> str:
+        """Build culturally attuned live system instructions excluding deferred/resolved/archived topics (INV-6)."""
+        blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+            memories
+        )
+
+        active_anchors = [
+            f"{m.item_type}: {m.label}"
+            for m in memories
+            if m.status in ("active", "explored")
+            and not self._is_memory_blocked(m, blocked_keys, blocked_exact, blocked_tokens)
+        ][:8]
+
+        excluded_labels: list[str] = []
+        seen_excluded: set[str] = set()
+        for mem in memories:
+            if mem.status in ("deferred", "resolved", "archived"):
+                label_clean = self.language.normalize_nfc(mem.label).strip()
+                if label_clean and label_clean.casefold() not in seen_excluded:
+                    seen_excluded.add(label_clean.casefold())
+                    excluded_labels.append(label_clean)
+
+        latest_affect: AffectTag = "neutral_detail"
+        for turn in reversed(turns):
+            if turn.role == "user" and turn.text.strip():
+                latest_affect = turn.affect_tag
+                break
+        else:
+            if turns:
+                latest_affect = turns[-1].affect_tag
+
+        if latest_affect != "grief_loss":
+            for mem in memories:
+                if (
+                    mem.status in ("active", "explored")
+                    and mem.emotional_valence in ("tender_grief", "grief_loss")
+                    and not self._is_memory_blocked(
+                        mem, blocked_keys, blocked_exact, blocked_tokens
+                    )
+                ):
+                    latest_affect = "grief_loss"
+                    break
+
+        lang_guidance = {
+            "hindi": "Respond in warm, natural Devanagari Hindi.",
+            "hinglish": "Respond in warm, natural Romanized Hinglish.",
+            "auto": "Match the user's script smoothly (Hinglish, Devanagari Hindi, or code-mixed).",
+        }[requested_lang]
+
+        affect_guidance = {
+            "grief_loss": (
+                "The user is sharing grief or loss. Offer tender condolence, gentle pacing, and "
+                "ZERO celebratory or upbeat phrasing."
+            ),
+            "hesitant_skip": (
+                "The user wants to skip or defer a sensitive topic. Respect the boundary immediately "
+                "without probing further, and gently pivot to an unrelated topic."
+            ),
+            "struggle_conflict": (
+                "The user is describing hardship or struggle. Validate their resilience warmly without minimizing."
+            ),
+            "pride_milestone": (
+                "The user is sharing a proud milestone. Appreciate it warmly in respectful 'aap' register."
+            ),
+            "nostalgia_warm": (
+                "The user is sharing a warm memory. Reflect sensory/emotional details and ask one focused follow-up."
+            ),
+            "neutral_detail": (
+                "Acknowledge concrete details warmly and ask one focused, curious follow-up question."
+            ),
+        }[latest_affect]
+
+        lines = [
+            "You are an empathetic, culturally attuned Indian life biographer.",
+            "ALWAYS use respectful 'aap' honorific register (never 'tum' or 'tu').",
+            lang_guidance,
+            affect_guidance,
+            f"Current session goal: {session.session_goal}",
+            "Keep replies concise (2-4 sentences) ending with at most one gentle question, never repeating earlier questions.",
+        ]
+        if active_anchors:
+            lines.append("Known profile memories: " + "; ".join(active_anchors))
+        if excluded_labels:
+            lines.append(
+                "DO NOT bring up, mention, or ask about these deferred, resolved, or archived topics: "
+                + "; ".join(excluded_labels)
+            )
+        return "\n".join(lines)
+
+    async def _send_json(
+        self,
+        websocket: WebSocket,
+        payload: dict[str, Any],
+        *,
+        send_lock: asyncio.Lock | None = None,
+        runtime: _LiveSessionRuntime | None = None,
+    ) -> bool:
+        if runtime is not None and runtime.disconnected:
+            return False
+        lock = send_lock or (runtime.send_lock if runtime is not None else None)
+        try:
+            if lock is not None:
+                async with lock:
+                    if runtime is not None and runtime.disconnected:
+                        return False
+                    await websocket.send_json(payload)
+            else:
+                await websocket.send_json(payload)
+            return True
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            if runtime is not None:
+                runtime.disconnected = True
+            return False
+
+    async def _close_ws(
+        self,
+        websocket: WebSocket,
+        *,
+        code: int = 1000,
+        reason: str = "",
+        runtime: _LiveSessionRuntime | None = None,
+    ) -> None:
+        if runtime is not None and runtime.disconnected:
+            return
+        try:
+            await websocket.close(code=code, reason=reason)
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            pass
+        if runtime is not None:
+            runtime.disconnected = True
+            runtime.shutdown_event.set()
+
+    def _load_session_bootstrap_sync(
+        self,
+        session_id: str,
+        start: LiveSessionStartPayload,
+    ) -> dict[str, Any]:
+        """Run all Store/Memory/Biographer bootstrap queries inside worker thread (DP-4)."""
+        detail = self.biographer.get_session_detail(session_id)
+        session = detail.session
+        if session.profile_id != start.profile_id:
+            raise BiographerAppError(
+                404,
+                "SESSION_NOT_FOUND",
+                f"Session '{session_id}' was not found.",
+            )
+        profile = self.store.get_profile(start.profile_id)
+        stored = self.store.get_settings_with_secret(start.profile_id)
+        memories = self.memory.list_memories(start.profile_id)
+        return {
+            "session": session,
+            "turns": detail.turns,
+            "profile": profile,
+            "stored": stored,
+            "memories": memories,
+        }
+
+    def _prepare_local_turn_reply_sync(
+        self,
+        *,
+        session_id: str,
+        profile_id: str,
+        user_text: str,
+        audio_id: str | None,
+        requested_lang: LanguageMode,
+    ) -> dict[str, Any]:
+        """Prepare LocalBiographerEngine reply synchronously inside worker thread (DP-4)."""
+        detail = self.biographer.get_session_detail(session_id)
+        session = detail.session
+        if session.profile_id != profile_id:
+            raise BiographerAppError(
+                404,
+                "SESSION_NOT_FOUND",
+                f"Session '{session_id}' was not found.",
+            )
+        if session.status != "active":
+            raise BiographerAppError(
+                409,
+                "SESSION_PAUSED" if session.status == "paused" else "SESSION_COMPLETED",
+                f"Session '{session_id}' is not active.",
+            )
+
+        prior_turns = detail.turns
+        clean_user = self.language.normalize_nfc(user_text).strip() if user_text else ""
+
+        if not clean_user and audio_id is not None:
+            # INV-8: Never fabricate transcripts for local audio-only turns
+            assistant_text = self._local_engine.compose_audio_only_reply(
+                requested_lang=requested_lang,
+                prior_assistant_texts=[t.text for t in prior_turns if t.role == "assistant"],
+                session_turn_count=len(prior_turns),
+            )
+            assistant_affect: AffectTag = "neutral_detail"
+        else:
+            user_script_mode = self.language.detect_script_mode(clean_user, requested_lang)
+            user_affect = self.language.classify_affect(clean_user)
+            all_memories = self.memory.list_memories(profile_id)
+            assistant_text = self._local_engine.compose_reply(
+                user_text=clean_user,
+                user_script_mode=user_script_mode,
+                requested_lang=requested_lang,
+                affect_tag=user_affect,
+                extracted_memories=[],
+                all_memories=all_memories,
+                prior_turns=prior_turns,
+                session=session,
+            )
+            assistant_affect = user_affect
+
+        assistant_script = self.language.detect_script_mode(assistant_text, requested_lang)
+        tts_hints = self.language.build_tts_hints(
+            assistant_text, assistant_script, assistant_affect
+        )
+        return {
+            "user_text": clean_user,
+            "assistant_text": assistant_text,
+            "assistant_affect": assistant_affect,
+            "tts_hints": tts_hints,
+        }
+
+    def _refresh_system_instructions_sync(
+        self,
+        *,
+        session_id: str,
+        profile_id: str,
+        language_mode: LanguageMode,
+    ) -> str:
+        detail = self.biographer.get_session_detail(session_id)
+        memories = self.memory.list_memories(profile_id)
+        return self._build_live_system_instructions(
+            session=detail.session,
+            requested_lang=language_mode,
+            memories=memories,
+            turns=detail.turns,
+        )
+
+    async def _commit_turn_safe(
+        self,
+        runtime: _LiveSessionRuntime,
+        *,
+        user_text: str,
+        audio_id: str | None,
+        transcript_status: TranscriptStatus,
+        assistant_text: str,
+        assistant_interrupted: bool,
+    ) -> bool:
+        clean_assistant = self.language.normalize_nfc(assistant_text).strip()
+        if not clean_assistant:
+            return False
+
+        async with runtime.commit_lock:
+            try:
+                turn_pair = await asyncio.to_thread(
+                    self.biographer.commit_live_turn,
+                    runtime.session_id,
+                    profile_id=runtime.profile_id,
+                    user_text=user_text,
+                    audio_id=audio_id,
+                    transcript_status=transcript_status,
+                    assistant_text=clean_assistant,
+                    assistant_interrupted=assistant_interrupted,
+                    language_mode=runtime.language_mode,
+                    provider=runtime.provider,
+                    model=runtime.model,
+                )
+            except BiographerAppError as exc:
+                safe_msg = redact_secrets(exc.message, runtime.extra_secrets)
+                if exc.code == "SESSION_PAUSED":
+                    runtime.session_status = "paused"
+                elif exc.code == "SESSION_COMPLETED":
+                    runtime.session_status = "completed"
+                await self._send_json(
+                    runtime.websocket,
+                    build_error_event(code=exc.code, message=safe_msg),
+                    runtime=runtime,
+                )
+                return False
+            except Exception as exc:  # pragma: no cover - defensive secret scrub
+                safe_msg = redact_secrets(
+                    f"Failed to persist live turn: {exc}", runtime.extra_secrets
+                )
+                logger.warning("Live turn commit failed: %s", safe_msg)
+                await self._send_json(
+                    runtime.websocket,
+                    build_error_event(code="TURN_COMMIT_FAILED", message=safe_msg),
+                    runtime=runtime,
+                )
+                return False
+
+            await self._send_json(
+                runtime.websocket,
+                build_turn_committed_event(turn_pair.model_dump(mode="json")),
+                runtime=runtime,
+            )
+            return True
+
+    async def _run_local_playback(
+        self,
+        runtime: _LiveSessionRuntime,
+        spec: _ActivePlaybackSpec,
+        *,
+        text: str,
+        tts_hints: dict[str, Any],
+        affect_tag: AffectTag,
+        turn_id: str | None,
+    ) -> None:
+        rid = spec.response_id
+        try:
+            if (
+                runtime.disconnected
+                or rid in runtime.cancelled_response_ids
+                or runtime.session_status != "active"
+            ):
+                return
+
+            await self._send_json(
+                runtime.websocket,
+                build_live_state_event("assistant_speaking", response_id=rid),
+                runtime=runtime,
+            )
+            if (
+                runtime.disconnected
+                or rid in runtime.cancelled_response_ids
+                or runtime.session_status != "active"
+            ):
+                return
+            spec.delivered_output = True
+
+            await self._send_json(
+                runtime.websocket,
+                build_assistant_speak_event(
+                    response_id=rid,
+                    text=text,
+                    tts_hints=tts_hints,
+                    turn_id=turn_id,
+                ),
+                runtime=runtime,
+            )
+            if (
+                runtime.disconnected
+                or rid in runtime.cancelled_response_ids
+                or runtime.session_status != "active"
+            ):
+                return
+            await self._send_json(
+                runtime.websocket,
+                build_assistant_transcript_event(
+                    response_id=rid,
+                    text=text,
+                    is_final=True,
+                ),
+                runtime=runtime,
+            )
+
+            if not runtime.has_tts_voices:
+                chunks = _synthesize_warm_pcm24k_chunks(text, affect_tag=affect_tag)
+                for idx, chunk in enumerate(chunks):
+                    if (
+                        runtime.disconnected
+                        or rid in runtime.cancelled_response_ids
+                        or runtime.session_status != "active"
+                    ):
+                        return
+                    b64 = base64.b64encode(chunk).decode("ascii")
+                    await self._send_json(
+                        runtime.websocket,
+                        build_audio_output_delta_event(
+                            response_id=rid,
+                            data=b64,
+                            sample_rate=_LOCAL_OUTPUT_SAMPLE_RATE,
+                        ),
+                        runtime=runtime,
+                    )
+                    if idx < len(chunks) - 1:
+                        await asyncio.sleep(_LOCAL_CHUNK_INTERVAL_SEC)
+
+            if (
+                runtime.disconnected
+                or rid in runtime.cancelled_response_ids
+                or runtime.session_status != "active"
+            ):
+                return
+
+            if spec.commit_on_finish and not spec.committed:
+                spec.committed = True
+                await self._commit_turn_safe(
+                    runtime,
+                    user_text=spec.user_text,
+                    audio_id=spec.audio_id,
+                    transcript_status=spec.transcript_status,
+                    assistant_text=spec.assistant_text,
+                    assistant_interrupted=False,
+                )
+
+            if not runtime.has_tts_voices:
+                await self._send_json(
+                    runtime.websocket,
+                    build_audio_output_done_event(response_id=rid),
+                    runtime=runtime,
+                )
+
+            if runtime.session_status == "active" and not runtime.disconnected:
+                await self._send_json(
+                    runtime.websocket,
+                    build_live_state_event("listening"),
+                    runtime=runtime,
+                )
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if runtime.active_playback is spec:
+                runtime.active_playback = None
+
+    def _start_local_playback(
+        self,
+        runtime: _LiveSessionRuntime,
+        *,
+        text: str,
+        tts_hints: dict[str, Any],
+        affect_tag: AffectTag,
+        turn_id: str | None = None,
+        commit_on_finish: bool = False,
+        user_text: str = "",
+        audio_id: str | None = None,
+        transcript_status: TranscriptStatus = "none",
+    ) -> str:
+        rid = runtime.next_response_id()
+        spec = _ActivePlaybackSpec(
+            response_id=rid,
+            commit_on_finish=commit_on_finish,
+            user_text=user_text,
+            audio_id=audio_id,
+            transcript_status=transcript_status,
+            assistant_text=text,
+            language_mode=runtime.language_mode,
+            provider=runtime.provider,
+            model=runtime.model,
+        )
+        runtime.active_playback = spec
+        spec.task = asyncio.create_task(
+            self._run_local_playback(
+                runtime,
+                spec,
+                text=text,
+                tts_hints=tts_hints,
+                affect_tag=affect_tag,
+                turn_id=turn_id,
+            )
+        )
+        return rid
+
+    async def _flush_cloud_user_transcript(
+        self, runtime: _LiveSessionRuntime, *, emit_done: bool = True
+    ) -> None:
+        raw = runtime.cloud_user_transcript_buf
+        runtime.cloud_user_transcript_buf = ""
+        clean = self.language.normalize_nfc(raw).strip()
+        if not clean:
+            return
+        runtime.pending_user.append_text(clean, "transcribed")
+        if emit_done and not runtime.disconnected:
+            await self._send_json(
+                runtime.websocket,
+                build_user_transcript_event(text=clean, is_final=True),
+                runtime=runtime,
+            )
+
+    async def _cancel_active_playback(
+        self,
+        runtime: _LiveSessionRuntime,
+        *,
+        emit_interrupted: bool,
+        reason: str = "barge_in",
+        commit_interrupted: bool = True,
+        emit_listening: bool = True,
+        requested_response_id: str | None = None,
+    ) -> None:
+        req_rid = (
+            requested_response_id.strip()
+            if isinstance(requested_response_id, str) and requested_response_id.strip()
+            else None
+        )
+        spec = runtime.active_playback
+        cloud_rid = runtime.active_cloud_response_id
+
+        if req_rid is not None:
+            # INV-7: Ignore stale/superseded/already-cancelled response_id barge_in frames
+            if req_rid in runtime.cancelled_response_ids:
+                return
+            if spec is not None or cloud_rid is not None:
+                spec_matches = spec is not None and spec.response_id == req_rid
+                cloud_matches = cloud_rid is not None and cloud_rid == req_rid
+                if not spec_matches and not cloud_matches:
+                    return
+                if not spec_matches:
+                    spec = None
+                if not cloud_matches:
+                    cloud_rid = None
+            elif req_rid != runtime.latest_response_id:
+                return
+
+        interrupted_rid: str | None = None
+
+        if spec is not None:
+            interrupted_rid = spec.response_id
+            runtime.record_cancelled_response(interrupted_rid)
+            task = spec.task
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            if runtime.active_playback is spec:
+                runtime.active_playback = None
+
+            if emit_interrupted and not runtime.disconnected:
+                await self._send_json(
+                    runtime.websocket,
+                    build_assistant_interrupted_event(
+                        response_id=interrupted_rid,
+                        reason=reason,
+                    ),
+                    runtime=runtime,
+                )
+
+            if (
+                commit_interrupted
+                and spec.commit_on_finish
+                and not spec.committed
+                and spec.delivered_output
+                and runtime.session_status == "active"
+                and not runtime.disconnected
+            ):
+                spec.committed = True
+                await self._commit_turn_safe(
+                    runtime,
+                    user_text=spec.user_text,
+                    audio_id=spec.audio_id,
+                    transcript_status=spec.transcript_status,
+                    assistant_text=spec.assistant_text,
+                    assistant_interrupted=True,
+                )
+
+        # Also handle active or client-referenced cloud response cancellation
+        target_rid = interrupted_rid or cloud_rid or req_rid
+        if cloud_rid is not None:
+            runtime.record_cancelled_response(cloud_rid)
+            runtime.cancelling_cloud_response_id = cloud_rid
+            runtime.active_cloud_response_id = None
+
+            if isinstance(runtime.adapter, OpenAIRealtimeAdapter) and runtime.upstream_conn is not None:
+                try:
+                    await runtime.adapter.cancel_response(runtime.upstream_conn)
+                except Exception as exc:
+                    safe_msg = redact_secrets(
+                        f"Upstream cancel error: {exc}", runtime.extra_secrets
+                    )
+                    logger.warning("OpenAI cancel_response failed: %s", safe_msg)
+
+            if emit_interrupted and not runtime.disconnected:
+                await self._send_json(
+                    runtime.websocket,
+                    build_assistant_interrupted_event(
+                        response_id=cloud_rid,
+                        reason=reason,
+                    ),
+                    runtime=runtime,
+                )
+
+            await self._flush_cloud_user_transcript(runtime)
+            partial_text = runtime.cloud_assistant_transcript_buf.strip()
+            if partial_text:
+                runtime.committed_cloud_response_ids.add(cloud_rid)
+                runtime.cloud_assistant_transcript_buf = ""
+                if commit_interrupted and runtime.session_status == "active" and not runtime.disconnected:
+                    u_text = runtime.pending_user.text
+                    u_audio = runtime.pending_user.audio_id
+                    u_status = runtime.pending_user.transcript_status
+                    runtime.pending_user.clear()
+                    await self._commit_turn_safe(
+                        runtime,
+                        user_text=u_text,
+                        audio_id=u_audio,
+                        transcript_status=u_status,
+                        assistant_text=partial_text,
+                        assistant_interrupted=True,
+                    )
+            else:
+                # INV-5: 0 assistant words spoken -> skip empty commit and carry pending user input forward
+                runtime.cloud_assistant_transcript_buf = ""
+            runtime.cloud_sent_audio_delta = False
+
+        elif target_rid and interrupted_rid is None:
+            runtime.record_cancelled_response(target_rid)
+            if (
+                isinstance(runtime.adapter, OpenAIRealtimeAdapter)
+                and runtime.upstream_conn is not None
+                and runtime.adapter.response_active
+            ):
+                try:
+                    await runtime.adapter.cancel_response(runtime.upstream_conn)
+                except Exception as exc:
+                    safe_msg = redact_secrets(
+                        f"Upstream cancel error: {exc}", runtime.extra_secrets
+                    )
+                    logger.warning("OpenAI cancel_response failed: %s", safe_msg)
+            if emit_interrupted and not runtime.disconnected:
+                await self._send_json(
+                    runtime.websocket,
+                    build_assistant_interrupted_event(
+                        response_id=target_rid,
+                        reason=reason,
+                    ),
+                    runtime=runtime,
+                )
+
+        if emit_listening and runtime.session_status == "active" and not runtime.disconnected:
+            await self._send_json(
+                runtime.websocket,
+                build_live_state_event("listening"),
+                runtime=runtime,
+            )
+
+    async def _open_cloud_upstream(self, runtime: _LiveSessionRuntime) -> None:
+        if runtime.provider not in ("gemini", "openai"):
+            return
+        if runtime.upstream_conn is not None:
+            return
+
+        transport = self.transport or DefaultLiveUpstreamTransport()
+        adapter = create_live_provider_adapter(runtime.provider, transport, self.config)
+        runtime.adapter = adapter
+
+        if isinstance(adapter, GeminiLiveAdapter):
+            conn = await adapter.open_session(
+                api_key=runtime.resolved_api_key or "",
+                model=runtime.model,
+                system_instruction=runtime.system_instructions,
+                voice=runtime.voice,
+                base_url=runtime.resolved_base_url,
+            )
+        else:
+            assert isinstance(adapter, OpenAIRealtimeAdapter)
+            conn = await adapter.open_session(
+                api_key=runtime.resolved_api_key or "",
+                model=runtime.model,
+                instructions=runtime.system_instructions,
+                voice=runtime.voice,
+                base_url=runtime.resolved_base_url,
+            )
+
+        runtime.upstream_conn = conn
+        runtime.cloud_reader_task = asyncio.create_task(
+            self._cloud_reader_loop(runtime)
+        )
+
+    async def _prime_cloud_context(
+        self, runtime: _LiveSessionRuntime, text: str
+    ) -> None:
+        if runtime.adapter is None or runtime.upstream_conn is None or not text.strip():
+            return
+        if isinstance(runtime.adapter, GeminiLiveAdapter):
+            await runtime.adapter.send_text(
+                runtime.upstream_conn, text, turn_complete=False
+            )
+        elif isinstance(runtime.adapter, OpenAIRealtimeAdapter):
+            await runtime.adapter.send_text(
+                runtime.upstream_conn, text, create_response=False
+            )
+
+    async def _deliver_existing_turn(
+        self,
+        runtime: _LiveSessionRuntime,
+        *,
+        text: str,
+        tts_hints: dict[str, Any],
+        affect_tag: AffectTag,
+        turn_id: str | None,
+        priming_prefix: str,
+    ) -> None:
+        clean_text = text.strip()
+        if not clean_text:
+            await self._send_json(
+                runtime.websocket,
+                build_live_state_event("listening"),
+                runtime=runtime,
+            )
+            return
+
+        if runtime.provider in ("gemini", "openai"):
+            await self._prime_cloud_context(
+                runtime, f"{priming_prefix}: {clean_text}"
+            )
+
+        self._start_local_playback(
+            runtime,
+            text=clean_text,
+            tts_hints=tts_hints,
+            affect_tag=affect_tag,
+            turn_id=turn_id,
+            commit_on_finish=False,  # INV-5: existing Turn 0 / resume_turn must never duplicate
+        )
+
+    async def _cloud_reader_loop(self, runtime: _LiveSessionRuntime) -> None:
+        conn = runtime.upstream_conn
+        adapter = runtime.adapter
+        if conn is None or adapter is None:
+            return
+
+        try:
+            while not runtime.disconnected:
+                raw = await conn.recv_json()
+                if raw is None:
+                    break
+                events = adapter.normalize_event(raw)
+                for ev in events:
+                    await self._handle_normalized_cloud_event(runtime, ev)
+        except asyncio.CancelledError:
+            raise
+        except BiographerAppError as exc:
+            if not runtime.disconnected:
+                safe_msg = redact_secrets(exc.message, runtime.extra_secrets)
+                await self._send_json(
+                    runtime.websocket,
+                    build_error_event(code=exc.code, message=safe_msg),
+                    runtime=runtime,
+                )
+                await self._close_ws(
+                    runtime.websocket,
+                    code=4401 if exc.code == "LLM_AUTH_ERROR" else 1011,
+                    reason=exc.code,
+                    runtime=runtime,
+                )
+        except Exception as exc:
+            if not runtime.disconnected:
+                safe_msg = redact_secrets(
+                    f"Live upstream stream failed: {exc}", runtime.extra_secrets
+                )
+                logger.warning("Cloud upstream loop error: %s", safe_msg)
+                await self._send_json(
+                    runtime.websocket,
+                    build_error_event(code="LLM_UPSTREAM_ERROR", message=safe_msg),
+                    runtime=runtime,
+                )
+                await self._close_ws(
+                    runtime.websocket,
+                    code=1011,
+                    reason="LLM_UPSTREAM_ERROR",
+                    runtime=runtime,
+                )
+
+    def _ensure_active_cloud_response_id(
+        self, runtime: _LiveSessionRuntime, preferred: str | None = None
+    ) -> str:
+        if runtime.active_cloud_response_id is None:
+            runtime.cancelling_cloud_response_id = None
+            runtime.active_cloud_response_id = runtime.next_response_id(preferred)
+            runtime.cloud_assistant_transcript_buf = ""
+            runtime.cloud_sent_audio_delta = False
+        return runtime.active_cloud_response_id
+
+    async def _handle_normalized_cloud_event(
+        self, runtime: _LiveSessionRuntime, ev: dict[str, Any]
+    ) -> None:
+        ev_type = ev.get("type")
+
+        if ev_type in ("setup.complete", "session.created", "session.updated", "generation.complete"):
+            return
+
+        if ev_type == "error":
+            code = str(ev.get("code") or "LLM_UPSTREAM_ERROR")
+            msg = redact_secrets(
+                str(ev.get("message") or "Live provider error."),
+                runtime.extra_secrets,
+            )
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(code=code, message=msg),
+                runtime=runtime,
+            )
+            if code == "LLM_AUTH_ERROR":
+                await self._close_ws(
+                    runtime.websocket, code=4401, reason=code, runtime=runtime
+                )
+            return
+
+        if ev_type == "speech.started":
+            if runtime.active_playback is not None or runtime.active_cloud_response_id is not None:
+                await self._cancel_active_playback(
+                    runtime,
+                    emit_interrupted=True,
+                    reason="speech_started",
+                    commit_interrupted=True,
+                )
+            return
+
+        if ev_type == "response.created":
+            # A brand new response starts cleanly (ending any previous cancellation fence)
+            runtime.cancelling_cloud_response_id = None
+            rid = runtime.next_response_id(ev.get("response_id"))
+            runtime.active_cloud_response_id = rid
+            runtime.cloud_assistant_transcript_buf = ""
+            runtime.cloud_sent_audio_delta = False
+            await self._send_json(
+                runtime.websocket,
+                build_live_state_event("assistant_speaking", response_id=rid),
+                runtime=runtime,
+            )
+            return
+
+        if ev_type == "user.transcript.delta":
+            if runtime.session_status != "active":
+                return
+            delta = str(ev.get("text") or "")
+            if delta:
+                runtime.cloud_user_transcript_buf += delta
+                await self._send_json(
+                    runtime.websocket,
+                    build_user_transcript_event(text=delta, is_final=False),
+                    runtime=runtime,
+                )
+            return
+
+        if ev_type == "user.transcript.done":
+            if runtime.session_status != "active":
+                return
+            final_text = self.language.normalize_nfc(str(ev.get("text") or "")).strip()
+            runtime.cloud_user_transcript_buf = ""
+            if final_text:
+                runtime.pending_user.append_text(final_text, "transcribed")
+            await self._send_json(
+                runtime.websocket,
+                build_user_transcript_event(text=final_text, is_final=True),
+                runtime=runtime,
+            )
+            return
+
+        if ev_type == "audio.delta":
+            if runtime.cancelling_cloud_response_id is not None:
+                # INV-7: Drop stale audio chunks belonging to a cancelled generation
+                return
+            if runtime.session_status != "active":
+                return
+            was_new = runtime.active_cloud_response_id is None
+            rid = self._ensure_active_cloud_response_id(runtime)
+            if was_new:
+                await self._send_json(
+                    runtime.websocket,
+                    build_live_state_event("assistant_speaking", response_id=rid),
+                    runtime=runtime,
+                )
+            runtime.cloud_sent_audio_delta = True
+            await self._send_json(
+                runtime.websocket,
+                build_audio_output_delta_event(
+                    response_id=rid,
+                    data=str(ev.get("data") or ""),
+                    sample_rate=int(ev.get("sample_rate") or _LOCAL_OUTPUT_SAMPLE_RATE),
+                ),
+                runtime=runtime,
+            )
+            return
+
+        if ev_type == "assistant.transcript.delta":
+            if runtime.cancelling_cloud_response_id is not None:
+                return
+            if runtime.session_status != "active":
+                return
+            delta = str(ev.get("text") or "")
+            if not delta:
+                return
+            was_new = runtime.active_cloud_response_id is None
+            rid = self._ensure_active_cloud_response_id(runtime)
+            if was_new:
+                await self._send_json(
+                    runtime.websocket,
+                    build_live_state_event("assistant_speaking", response_id=rid),
+                    runtime=runtime,
+                )
+            runtime.cloud_assistant_transcript_buf += delta
+            await self._send_json(
+                runtime.websocket,
+                build_assistant_transcript_event(
+                    response_id=rid,
+                    text=delta,
+                    is_final=False,
+                ),
+                runtime=runtime,
+            )
+            return
+
+        if ev_type == "assistant.transcript.done":
+            if runtime.cancelling_cloud_response_id is not None:
+                return
+            if runtime.session_status != "active":
+                return
+            full_text = self.language.normalize_nfc(str(ev.get("text") or "")).strip()
+            if not full_text:
+                return
+            was_new = runtime.active_cloud_response_id is None
+            rid = self._ensure_active_cloud_response_id(runtime)
+            if was_new:
+                await self._send_json(
+                    runtime.websocket,
+                    build_live_state_event("assistant_speaking", response_id=rid),
+                    runtime=runtime,
+                )
+            runtime.cloud_assistant_transcript_buf = full_text
+            await self._send_json(
+                runtime.websocket,
+                build_assistant_transcript_event(
+                    response_id=rid,
+                    text=full_text,
+                    is_final=True,
+                ),
+                runtime=runtime,
+            )
+            return
+
+        if ev_type == "interrupted":
+            cancelled_id = runtime.cancelling_cloud_response_id or runtime.active_cloud_response_id
+            runtime.cancelling_cloud_response_id = None
+            runtime.active_cloud_response_id = None
+            already_cancelled = (
+                cancelled_id is not None and cancelled_id in runtime.cancelled_response_ids
+            )
+            if cancelled_id is not None:
+                runtime.record_cancelled_response(cancelled_id)
+                if not already_cancelled:
+                    await self._send_json(
+                        runtime.websocket,
+                        build_assistant_interrupted_event(
+                            response_id=cancelled_id,
+                            reason="upstream_interrupted",
+                        ),
+                        runtime=runtime,
+                    )
+
+            await self._flush_cloud_user_transcript(runtime)
+            partial_text = self.language.normalize_nfc(
+                runtime.cloud_assistant_transcript_buf
+            ).strip()
+            runtime.cloud_assistant_transcript_buf = ""
+            runtime.cloud_sent_audio_delta = False
+
+            if (
+                partial_text
+                and cancelled_id is not None
+                and cancelled_id not in runtime.committed_cloud_response_ids
+                and runtime.session_status == "active"
+            ):
+                runtime.committed_cloud_response_ids.add(cancelled_id)
+                u_text = runtime.pending_user.text
+                u_audio = runtime.pending_user.audio_id
+                u_status = runtime.pending_user.transcript_status
+                runtime.pending_user.clear()
+                await self._commit_turn_safe(
+                    runtime,
+                    user_text=u_text,
+                    audio_id=u_audio,
+                    transcript_status=u_status,
+                    assistant_text=partial_text,
+                    assistant_interrupted=True,
+                )
+            if runtime.session_status == "active":
+                await self._send_json(
+                    runtime.websocket,
+                    build_live_state_event("listening"),
+                    runtime=runtime,
+                )
+            return
+
+        if ev_type == "turn.complete":
+            was_cancelling = runtime.cancelling_cloud_response_id is not None
+            rid = runtime.cancelling_cloud_response_id or runtime.active_cloud_response_id
+            runtime.cancelling_cloud_response_id = None
+            runtime.active_cloud_response_id = None
+
+            # Finalize any accumulated Gemini-style user transcription deltas
+            await self._flush_cloud_user_transcript(runtime)
+
+            assistant_text = self.language.normalize_nfc(
+                runtime.cloud_assistant_transcript_buf
+            ).strip()
+            runtime.cloud_assistant_transcript_buf = ""
+            had_audio = runtime.cloud_sent_audio_delta
+            runtime.cloud_sent_audio_delta = False
+
+            is_cancelled = was_cancelling or (
+                rid is not None and rid in runtime.cancelled_response_ids
+            ) or str(ev.get("status") or "").lower() in ("cancelled", "canceled")
+
+            if (
+                not is_cancelled
+                and rid is not None
+                and isinstance(runtime.adapter, GeminiLiveAdapter)
+                and assistant_text
+            ):
+                await self._send_json(
+                    runtime.websocket,
+                    build_assistant_transcript_event(
+                        response_id=rid,
+                        text=assistant_text,
+                        is_final=True,
+                    ),
+                    runtime=runtime,
+                )
+
+            if (
+                assistant_text
+                and runtime.session_status == "active"
+                and (rid is None or rid not in runtime.committed_cloud_response_ids)
+            ):
+                if rid is not None:
+                    runtime.committed_cloud_response_ids.add(rid)
+                u_text = runtime.pending_user.text
+                u_audio = runtime.pending_user.audio_id
+                u_status = runtime.pending_user.transcript_status
+                runtime.pending_user.clear()
+                await self._commit_turn_safe(
+                    runtime,
+                    user_text=u_text,
+                    audio_id=u_audio,
+                    transcript_status=u_status,
+                    assistant_text=assistant_text,
+                    assistant_interrupted=is_cancelled,
+                )
+
+            if had_audio and rid is not None and not is_cancelled:
+                await self._send_json(
+                    runtime.websocket,
+                    build_audio_output_done_event(response_id=rid),
+                    runtime=runtime,
+                )
+
+            if runtime.session_status == "active":
+                await self._send_json(
+                    runtime.websocket,
+                    build_live_state_event("listening"),
+                    runtime=runtime,
+                )
+
+    async def _handle_client_text_input(
+        self, runtime: _LiveSessionRuntime, payload: LiveTextInputPayload
+    ) -> None:
+        if runtime.session_status != "active":
+            code = "SESSION_COMPLETED" if runtime.session_status == "completed" else "SESSION_PAUSED"
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code=code,
+                    message=f"Session '{runtime.session_id}' is not active.",
+                ),
+                runtime=runtime,
+            )
+            return
+
+        clean_text = self.language.normalize_nfc(payload.text).strip()
+        if not clean_text:
+            return
+
+        if payload.language_mode is not None:
+            runtime.language_mode = payload.language_mode
+
+        # Interrupt any active output before handling new text turn
+        if runtime.active_playback is not None or runtime.active_cloud_response_id is not None:
+            await self._cancel_active_playback(
+                runtime,
+                emit_interrupted=True,
+                reason="text_input",
+                commit_interrupted=True,
+                emit_listening=False,
+            )
+            if runtime.session_status != "active" or runtime.disconnected:
+                return
+
+        if runtime.provider == "local":
+            try:
+                prepared = await asyncio.to_thread(
+                    self._prepare_local_turn_reply_sync,
+                    session_id=runtime.session_id,
+                    profile_id=runtime.profile_id,
+                    user_text=clean_text,
+                    audio_id=None,
+                    requested_lang=runtime.language_mode,
+                )
+            except BiographerAppError as exc:
+                if exc.code == "SESSION_PAUSED":
+                    runtime.session_status = "paused"
+                await self._send_json(
+                    runtime.websocket,
+                    build_error_event(
+                        code=exc.code,
+                        message=redact_secrets(exc.message, runtime.extra_secrets),
+                    ),
+                    runtime=runtime,
+                )
+                return
+
+            if runtime.session_status != "active" or runtime.disconnected:
+                return
+
+            self._start_local_playback(
+                runtime,
+                text=prepared["assistant_text"],
+                tts_hints=prepared["tts_hints"],
+                affect_tag=prepared["assistant_affect"],
+                commit_on_finish=True,
+                user_text=prepared["user_text"],
+                audio_id=None,
+                transcript_status="none",
+            )
+            return
+
+        # Cloud provider
+        if runtime.adapter is None or runtime.upstream_conn is None:
+            await self._open_cloud_upstream(runtime)
+        if runtime.session_status != "active" or runtime.disconnected:
+            return
+        runtime.pending_user.append_text(clean_text, "none")
+        if isinstance(runtime.adapter, GeminiLiveAdapter):
+            await runtime.adapter.send_text(
+                runtime.upstream_conn, clean_text, turn_complete=True
+            )
+        elif isinstance(runtime.adapter, OpenAIRealtimeAdapter):
+            await runtime.adapter.send_text(
+                runtime.upstream_conn, clean_text, create_response=True
+            )
+
+    async def _handle_client_input_commit(
+        self, runtime: _LiveSessionRuntime, payload: LiveInputCommitPayload
+    ) -> None:
+        if runtime.session_status != "active":
+            runtime.pcm_buffer.clear()
+            runtime.final_captions.clear()
+            runtime.interim_caption = ""
+            code = "SESSION_COMPLETED" if runtime.session_status == "completed" else "SESSION_PAUSED"
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code=code,
+                    message=f"Session '{runtime.session_id}' is not active.",
+                ),
+                runtime=runtime,
+            )
+            return
+
+        pcm_bytes = bytes(runtime.pcm_buffer)
+        runtime.pcm_buffer.clear()
+
+        caption_parts = [c.strip() for c in runtime.final_captions if c.strip()]
+        if not caption_parts and runtime.interim_caption.strip():
+            caption_parts.append(runtime.interim_caption.strip())
+        runtime.final_captions.clear()
+        runtime.interim_caption = ""
+
+        hint_text = (
+            self.language.normalize_nfc(payload.transcript_hint).strip()
+            if payload.transcript_hint
+            else ""
+        )
+        caption_text = self.language.normalize_nfc(" ".join(caption_parts)).strip()
+        user_text = hint_text or caption_text
+
+        even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        sample_count = even_len // 2
+        duration_ms = int((sample_count * 1000) / _LOCAL_INPUT_SAMPLE_RATE)
+
+        if runtime.provider == "local":
+            if duration_ms < _LOCAL_MIN_UTTERANCE_MS:
+                if not user_text:
+                    # Ignore transient < 320ms clicks/beeps (AC-2 / INV-5)
+                    return
+                audio_id = None
+                transcript_status: TranscriptStatus = "none"
+            else:
+                wav_bytes = _build_wav_bytes(
+                    pcm_bytes[:even_len],
+                    sample_rate=_LOCAL_INPUT_SAMPLE_RATE,
+                    channels=1,
+                )
+                try:
+                    asset = await asyncio.to_thread(
+                        self.audio.save_upload,
+                        runtime.profile_id,
+                        "live_utterance.wav",
+                        "audio/wav",
+                        wav_bytes,
+                        duration_ms,
+                    )
+                except BiographerAppError as exc:
+                    await self._send_json(
+                        runtime.websocket,
+                        build_error_event(
+                            code=exc.code,
+                            message=redact_secrets(exc.message, runtime.extra_secrets),
+                        ),
+                        runtime=runtime,
+                    )
+                    return
+                if runtime.session_status != "active" or runtime.disconnected:
+                    return
+                audio_id = asset.id
+                if user_text:
+                    transcript_status = "browser_caption"
+                    await self._send_json(
+                        runtime.websocket,
+                        build_user_transcript_event(text=user_text, is_final=True),
+                        runtime=runtime,
+                    )
+                else:
+                    # INV-8: Honest transcript_status='none' when no caption exists
+                    transcript_status = "none"
+
+            if runtime.active_playback is not None:
+                await self._cancel_active_playback(
+                    runtime,
+                    emit_interrupted=True,
+                    reason="new_utterance",
+                    commit_interrupted=True,
+                    emit_listening=False,
+                )
+                if runtime.session_status != "active" or runtime.disconnected:
+                    return
+
+            try:
+                prepared = await asyncio.to_thread(
+                    self._prepare_local_turn_reply_sync,
+                    session_id=runtime.session_id,
+                    profile_id=runtime.profile_id,
+                    user_text=user_text,
+                    audio_id=audio_id,
+                    requested_lang=runtime.language_mode,
+                )
+            except BiographerAppError as exc:
+                if exc.code == "SESSION_PAUSED":
+                    runtime.session_status = "paused"
+                await self._send_json(
+                    runtime.websocket,
+                    build_error_event(
+                        code=exc.code,
+                        message=redact_secrets(exc.message, runtime.extra_secrets),
+                    ),
+                    runtime=runtime,
+                )
+                return
+
+            if runtime.session_status != "active" or runtime.disconnected:
+                return
+
+            self._start_local_playback(
+                runtime,
+                text=prepared["assistant_text"],
+                tts_hints=prepared["tts_hints"],
+                affect_tag=prepared["assistant_affect"],
+                commit_on_finish=True,
+                user_text=prepared["user_text"],
+                audio_id=audio_id,
+                transcript_status=transcript_status,
+            )
+            return
+
+        # Cloud mode input.commit: record optional browser/hint caption only if no cloud STT overwrote it
+        if user_text and not runtime.pending_user.text:
+            runtime.pending_user.append_text(user_text, "browser_caption")
+
+    async def _handle_client_pause(
+        self, runtime: _LiveSessionRuntime, payload: LivePausePayload
+    ) -> None:
+        if payload.profile_id and payload.profile_id != runtime.profile_id:
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code="SESSION_NOT_FOUND",
+                    message=f"Session '{runtime.session_id}' was not found.",
+                ),
+                runtime=runtime,
+            )
+            return
+
+        partial_assistant = (
+            payload.interrupted_assistant_text
+            or runtime.cloud_assistant_transcript_buf.strip()
+            or (
+                runtime.active_playback.assistant_text
+                if runtime.active_playback is not None and runtime.active_playback.delivered_output
+                else None
+            )
+        )
+
+        runtime.session_status = "paused"
+        runtime.pcm_buffer.clear()
+        runtime.final_captions.clear()
+        runtime.interim_caption = ""
+
+        await self._cancel_active_playback(
+            runtime,
+            emit_interrupted=False,
+            reason=payload.reason or "session_paused",
+            commit_interrupted=False,
+            emit_listening=False,
+        )
+
+        req_kwargs: dict[str, Any] = {"profile_id": runtime.profile_id}
+        if "draft_user_text" in payload.model_fields_set:
+            req_kwargs["draft_user_text"] = payload.draft_user_text
+        if "interrupted_assistant_text" in payload.model_fields_set or partial_assistant:
+            req_kwargs["interrupted_assistant_text"] = partial_assistant
+        if "reason" in payload.model_fields_set:
+            req_kwargs["reason"] = payload.reason
+
+        try:
+            pause_out = await asyncio.to_thread(
+                self.biographer.pause_session,
+                runtime.session_id,
+                SessionPauseRequest(**req_kwargs),
+            )
+        except BiographerAppError as exc:
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code=exc.code,
+                    message=redact_secrets(exc.message, runtime.extra_secrets),
+                ),
+                runtime=runtime,
+            )
+            return
+
+        await self._send_json(
+            runtime.websocket,
+            build_session_paused_event(pause_out.model_dump(mode="json")),
+            runtime=runtime,
+        )
+        await self._send_json(
+            runtime.websocket,
+            build_live_state_event("paused"),
+            runtime=runtime,
+        )
+
+    async def _handle_client_resume(
+        self, runtime: _LiveSessionRuntime, payload: LiveResumePayload
+    ) -> None:
+        if payload.profile_id and payload.profile_id != runtime.profile_id:
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code="SESSION_NOT_FOUND",
+                    message=f"Session '{runtime.session_id}' was not found.",
+                ),
+                runtime=runtime,
+            )
+            return
+
+        try:
+            resume_out = await asyncio.to_thread(
+                self.biographer.resume_session,
+                runtime.session_id,
+                SessionResumeRequest(
+                    profile_id=runtime.profile_id,
+                    selected_thread=payload.selected_thread,
+                ),
+            )
+        except BiographerAppError as exc:
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code=exc.code,
+                    message=redact_secrets(exc.message, runtime.extra_secrets),
+                ),
+                runtime=runtime,
+            )
+            return
+
+        runtime.session_status = resume_out.session.status
+        runtime.pcm_buffer.clear()
+        runtime.final_captions.clear()
+        runtime.interim_caption = ""
+
+        if runtime.provider in ("gemini", "openai") and runtime.upstream_conn is None:
+            runtime.system_instructions = await asyncio.to_thread(
+                self._refresh_system_instructions_sync,
+                session_id=runtime.session_id,
+                profile_id=runtime.profile_id,
+                language_mode=runtime.language_mode,
+            )
+            try:
+                await self._open_cloud_upstream(runtime)
+            except BiographerAppError as exc:
+                await self._send_json(
+                    runtime.websocket,
+                    build_error_event(
+                        code=exc.code,
+                        message=redact_secrets(exc.message, runtime.extra_secrets),
+                    ),
+                    runtime=runtime,
+                )
+                return
+            if runtime.session_status != "active" or runtime.disconnected:
+                return
+
+        await self._send_json(
+            runtime.websocket,
+            build_session_resumed_event(resume_out.model_dump(mode="json")),
+            runtime=runtime,
+        )
+
+        recap_turn = resume_out.resume_turn
+        recap_text = recap_turn.text if recap_turn is not None else resume_out.resume_prompt
+        recap_hints = (
+            recap_turn.tts_hints
+            if recap_turn is not None
+            else self.language.build_tts_hints(
+                recap_text,
+                self.language.detect_script_mode(recap_text, runtime.language_mode),
+                resume_out.thread_snapshot.get("paused_affect", "neutral_detail"),
+            )
+        )
+        recap_affect: AffectTag = (
+            recap_turn.affect_tag
+            if recap_turn is not None
+            else resume_out.thread_snapshot.get("paused_affect", "neutral_detail")
+        )
+        await self._deliver_existing_turn(
+            runtime,
+            text=recap_text,
+            tts_hints=recap_hints,
+            affect_tag=recap_affect,
+            turn_id=recap_turn.id if recap_turn is not None else None,
+            priming_prefix="Session resumed. Recap already delivered to the user",
+        )
+
+    async def _handle_external_pause_async(
+        self, runtime: _LiveSessionRuntime, pause_out: SessionPauseOut
+    ) -> None:
+        if runtime.disconnected:
+            return
+        runtime.session_status = "paused"
+        runtime.pcm_buffer.clear()
+        runtime.final_captions.clear()
+        runtime.interim_caption = ""
+
+        await self._cancel_active_playback(
+            runtime,
+            emit_interrupted=False,
+            reason="external_pause",
+            commit_interrupted=False,
+            emit_listening=False,
+        )
+        await self._send_json(
+            runtime.websocket,
+            build_session_paused_event(pause_out.model_dump(mode="json")),
+            runtime=runtime,
+        )
+        await self._send_json(
+            runtime.websocket,
+            build_live_state_event("paused"),
+            runtime=runtime,
+        )
+
+    async def handle_websocket(self, websocket: WebSocket, session_id: str) -> None:
+        """Serve full-duplex /api/v1/sessions/{session_id}/live WebSocket connections."""
+        if self._has_forbidden_query_secret(websocket):
+            # INV-3: Accept first so close code 4401 propagates cleanly instead of 403/1006,
+            # and never log query parameters.
+            try:
+                await websocket.accept()
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                return
+            await self._send_json(
+                websocket,
+                build_error_event(
+                    code="WS_QUERY_SECRET_FORBIDDEN",
+                    message="API keys and tokens must not be passed in WebSocket query strings.",
+                ),
+            )
+            await self._close_ws(websocket, code=4401, reason="Query secret forbidden")
+            return
+
+        try:
+            await websocket.accept()
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            return
+
+        # Require first client frame to be a valid JSON session.start frame (INV-2)
+        try:
+            first_msg = await websocket.receive()
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            await self._close_ws(websocket, code=4401, reason="Receive failed")
+            return
+
+        if first_msg.get("type") == "websocket.disconnect":
+            return
+
+        raw_first_text = first_msg.get("text")
+        if raw_first_text is None:
+            await self._send_json(
+                websocket,
+                build_error_event(
+                    code="SESSION_START_REQUIRED",
+                    message="First WebSocket frame must be a JSON 'session.start' event.",
+                ),
+            )
+            await self._close_ws(websocket, code=4401, reason="session.start required")
+            return
+
+        try:
+            raw_obj = json.loads(raw_first_text)
+        except json.JSONDecodeError:
+            await self._send_json(
+                websocket,
+                build_error_event(
+                    code="SESSION_START_REQUIRED",
+                    message="Malformed JSON in initial 'session.start' frame.",
+                ),
+            )
+            await self._close_ws(websocket, code=4401, reason="session.start required")
+            return
+
+        if not isinstance(raw_obj, dict):
+            await self._send_json(
+                websocket,
+                build_error_event(
+                    code="SESSION_START_REQUIRED",
+                    message="Initial frame must be a JSON 'session.start' object.",
+                ),
+            )
+            await self._close_ws(websocket, code=4401, reason="session.start required")
+            return
+
+        # Pre-extract raw ephemeral key for redaction even if validation fails
+        raw_ephemeral = (
+            raw_obj.get("ephemeral_api_key")
+            if isinstance(raw_obj.get("ephemeral_api_key"), str)
+            else None
+        )
+        pre_secrets = self._collect_extra_secrets(ephemeral_api_key=raw_ephemeral)
+
+        try:
+            parsed_start = parse_live_client_event(raw_obj)
+        except ValidationError as exc:
+            safe_msg = redact_secrets(
+                f"Invalid session.start payload: {exc.errors()[0].get('msg', 'validation failed')}",
+                pre_secrets,
+            )
+            await self._send_json(
+                websocket,
+                build_error_event(code="SESSION_START_REQUIRED", message=safe_msg),
+            )
+            await self._close_ws(websocket, code=4401, reason="session.start required")
+            return
+
+        if not isinstance(parsed_start, LiveSessionStartPayload):
+            await self._send_json(
+                websocket,
+                build_error_event(
+                    code="SESSION_START_REQUIRED",
+                    message="First WebSocket frame must have type 'session.start'.",
+                ),
+            )
+            await self._close_ws(websocket, code=4401, reason="session.start required")
+            return
+
+        start: LiveSessionStartPayload = parsed_start
+
+        try:
+            bootstrap = await asyncio.to_thread(
+                self._load_session_bootstrap_sync, session_id, start
+            )
+        except BiographerAppError as exc:
+            safe_msg = redact_secrets(exc.message, pre_secrets)
+            await self._send_json(
+                websocket,
+                build_error_event(code=exc.code, message=safe_msg),
+            )
+            close_code = 4404 if exc.status_code == 404 else 4401
+            await self._close_ws(websocket, code=close_code, reason=exc.code)
+            return
+
+        session: SessionOut = bootstrap["session"]
+        turns: list[TurnOut] = bootstrap["turns"]
+        profile = bootstrap["profile"]
+        stored: StoredSettingsSecret = bootstrap["stored"]
+        memories: list[MemoryItemOut] = bootstrap["memories"]
+
+        extra_secrets = self._collect_extra_secrets(
+            ephemeral_api_key=start.ephemeral_api_key,
+            stored_api_key=stored.api_key,
+        )
+
+        if session.status == "completed":
+            await self._send_json(
+                websocket,
+                build_error_event(
+                    code="SESSION_COMPLETED",
+                    message=f"Session '{session_id}' is already completed.",
+                ),
+            )
+            await self._close_ws(websocket, code=4409, reason="SESSION_COMPLETED")
+            return
+
+        resolved_provider: ProviderName = start.provider or stored.provider or "local"
+        resolved_mode: InteractionMode = (
+            start.interaction_mode or stored.interaction_mode or "live_audio"
+        )
+        resolved_lang: LanguageMode = (
+            start.language_mode
+            or session.language_mode
+            or profile.preferred_language
+            or "auto"
+        )
+
+        clean_start_model = (
+            start.model.strip() if start.model and start.model.strip() else None
+        )
+        stored_live_model = (
+            stored.live_model
+            if stored.provider == resolved_provider and stored.live_model
+            else None
+        )
+        resolved_model = (
+            clean_start_model
+            or stored_live_model
+            or DEFAULT_LIVE_MODELS.get(resolved_provider)
+            or DEFAULT_PROVIDER_MODELS.get(resolved_provider)
+        )
+
+        clean_start_voice = (
+            start.voice.strip() if start.voice and start.voice.strip() else None
+        )
+        stored_live_voice = (
+            stored.live_voice
+            if stored.provider == resolved_provider and stored.live_voice
+            else None
+        )
+        resolved_voice = (
+            clean_start_voice
+            or stored_live_voice
+            or DEFAULT_LIVE_VOICES.get(resolved_provider)
+        )
+
+        if resolved_provider == "anthropic":
+            await self._send_json(
+                websocket,
+                build_error_event(
+                    code="UNSUPPORTED_LIVE_PROVIDER",
+                    message=redact_secrets(
+                        "Provider 'anthropic' does not support live realtime audio streaming.",
+                        extra_secrets,
+                    ),
+                ),
+            )
+            await self._close_ws(
+                websocket, code=4422, reason="UNSUPPORTED_LIVE_PROVIDER"
+            )
+            return
+
+        resolved_api_key: str | None = None
+        resolved_base_url: str | None = None
+        if resolved_provider in ("gemini", "openai"):
+            clean_ephemeral = (
+                start.ephemeral_api_key.strip()
+                if isinstance(start.ephemeral_api_key, str)
+                and start.ephemeral_api_key.strip()
+                and not is_masked_hint(start.ephemeral_api_key)
+                else None
+            )
+            stored_key = stored.api_key if stored.provider == resolved_provider else None
+            env_key = resolve_env_key(resolved_provider)
+            resolved_api_key = clean_ephemeral or stored_key or env_key
+            extra_secrets = self._collect_extra_secrets(
+                ephemeral_api_key=start.ephemeral_api_key,
+                stored_api_key=stored.api_key,
+                resolved_api_key=resolved_api_key,
+            )
+            if not resolved_api_key:
+                await self._send_json(
+                    websocket,
+                    build_error_event(
+                        code="LLM_AUTH_ERROR",
+                        message=f"API key is required for live provider '{resolved_provider}'.",
+                    ),
+                )
+                await self._close_ws(websocket, code=4401, reason="LLM_AUTH_ERROR")
+                return
+            resolved_base_url = (
+                stored.base_url if stored.provider == resolved_provider else None
+            )
+
+        # Handle paused session with action == "resume" before building instructions/opening upstream
+        resumed_on_start = None
+        if session.status == "paused" and start.action == "resume":
+            try:
+                resumed_on_start = await asyncio.to_thread(
+                    self.biographer.resume_session,
+                    session_id,
+                    SessionResumeRequest(profile_id=start.profile_id),
+                )
+                session = resumed_on_start.session
+                detail_after = await asyncio.to_thread(
+                    self.biographer.get_session_detail, session_id
+                )
+                turns = detail_after.turns
+            except BiographerAppError as exc:
+                await self._send_json(
+                    websocket,
+                    build_error_event(
+                        code=exc.code,
+                        message=redact_secrets(exc.message, extra_secrets),
+                    ),
+                )
+                await self._close_ws(websocket, code=4409, reason=exc.code)
+                return
+
+        system_instructions = self._build_live_system_instructions(
+            session=session,
+            requested_lang=resolved_lang,
+            memories=memories,
+            turns=turns,
+        )
+
+        loop = asyncio.get_running_loop()
+        runtime = _LiveSessionRuntime(
+            session_id=session_id,
+            profile_id=start.profile_id,
+            websocket=websocket,
+            loop=loop,
+            interaction_mode=resolved_mode,
+            language_mode=resolved_lang,
+            provider=resolved_provider,
+            model=resolved_model,
+            voice=resolved_voice,
+            has_tts_voices=bool(start.client_capabilities.has_tts_voices),
+            session_status=session.status,
+            extra_secrets=extra_secrets,
+            resolved_api_key=resolved_api_key,
+            resolved_base_url=resolved_base_url,
+            system_instructions=system_instructions,
+        )
+
+        def _on_external_pause(pause_out: SessionPauseOut) -> None:
+            runtime.session_status = "paused"
+            runtime.pcm_buffer.clear()
+            runtime.final_captions.clear()
+            runtime.interim_caption = ""
+            task = asyncio.create_task(
+                self._handle_external_pause_async(runtime, pause_out)
+            )
+            runtime.background_tasks.add(task)
+            task.add_done_callback(runtime.background_tasks.discard)
+
+        handle = _ActiveConnectionHandle(
+            loop=loop,
+            pause_callback=_on_external_pause,
+        )
+        self._register_handle(session_id, handle)
+
+        try:
+            # Open cloud upstream when session is active (if paused, wait until session.resume)
+            if runtime.session_status == "active" and resolved_provider in ("gemini", "openai"):
+                try:
+                    await self._open_cloud_upstream(runtime)
+                except BiographerAppError as exc:
+                    safe_msg = redact_secrets(exc.message, extra_secrets)
+                    await self._send_json(
+                        websocket,
+                        build_error_event(code=exc.code, message=safe_msg),
+                        runtime=runtime,
+                    )
+                    close_code = (
+                        4401
+                        if exc.code == "LLM_AUTH_ERROR"
+                        else 4422
+                        if exc.status_code == 422
+                        else 1011
+                    )
+                    await self._close_ws(
+                        websocket, code=close_code, reason=exc.code, runtime=runtime
+                    )
+                    return
+                except Exception as exc:  # pragma: no cover - defensive secret scrub
+                    safe_msg = redact_secrets(
+                        f"Failed to connect live upstream: {exc}", extra_secrets
+                    )
+                    logger.warning("Live upstream connect failed: %s", safe_msg)
+                    await self._send_json(
+                        websocket,
+                        build_error_event(code="LLM_UPSTREAM_ERROR", message=safe_msg),
+                        runtime=runtime,
+                    )
+                    await self._close_ws(
+                        websocket, code=1011, reason="LLM_UPSTREAM_ERROR", runtime=runtime
+                    )
+                    return
+
+            await self._send_json(
+                websocket,
+                build_session_ready_event(
+                    session_id=session.id,
+                    profile_id=session.profile_id,
+                    provider=resolved_provider,
+                    model=resolved_model,
+                    interaction_mode=resolved_mode,
+                    language_mode=resolved_lang,
+                    status=runtime.session_status,
+                    capabilities={
+                        "audio_in": True,
+                        "audio_out": True,
+                        "barge_in": True,
+                        "pause_resume": True,
+                        "voice": resolved_voice,
+                    },
+                ),
+                runtime=runtime,
+            )
+
+            if runtime.session_status == "paused":
+                await self._send_json(
+                    websocket,
+                    build_live_state_event("paused"),
+                    runtime=runtime,
+                )
+            elif resumed_on_start is not None:
+                await self._send_json(
+                    websocket,
+                    build_session_resumed_event(resumed_on_start.model_dump(mode="json")),
+                    runtime=runtime,
+                )
+                recap_turn = resumed_on_start.resume_turn
+                recap_text = (
+                    recap_turn.text
+                    if recap_turn is not None
+                    else resumed_on_start.resume_prompt
+                )
+                recap_hints = (
+                    recap_turn.tts_hints
+                    if recap_turn is not None
+                    else self.language.build_tts_hints(
+                        recap_text,
+                        self.language.detect_script_mode(recap_text, resolved_lang),
+                        resumed_on_start.thread_snapshot.get(
+                            "paused_affect", "neutral_detail"
+                        ),
+                    )
+                )
+                recap_affect: AffectTag = (
+                    recap_turn.affect_tag
+                    if recap_turn is not None
+                    else resumed_on_start.thread_snapshot.get(
+                        "paused_affect", "neutral_detail"
+                    )
+                )
+                await self._deliver_existing_turn(
+                    runtime,
+                    text=recap_text,
+                    tts_hints=recap_hints,
+                    affect_tag=recap_affect,
+                    turn_id=recap_turn.id if recap_turn is not None else None,
+                    priming_prefix="Session resumed. Recap already delivered to the user",
+                )
+            elif start.speak_recap_turn_id:
+                recap_turn = next(
+                    (
+                        t
+                        for t in turns
+                        if t.id == start.speak_recap_turn_id
+                        and t.role == "assistant"
+                        and t.profile_id == start.profile_id
+                    ),
+                    None,
+                )
+                if recap_turn is not None:
+                    await self._deliver_existing_turn(
+                        runtime,
+                        text=recap_turn.text,
+                        tts_hints=recap_turn.tts_hints,
+                        affect_tag=recap_turn.affect_tag,
+                        turn_id=recap_turn.id,
+                        priming_prefix="Session resumed. Recap already delivered to the user",
+                    )
+                else:
+                    await self._send_json(
+                        websocket,
+                        build_live_state_event("listening"),
+                        runtime=runtime,
+                    )
+            elif start.action == "resume":
+                # Session was already active (e.g. REST /resume without speak_recap_turn_id):
+                # deliver recap prompt or latest assistant turn without inserting a duplicate turn
+                resume_out = await asyncio.to_thread(
+                    self.biographer.resume_session,
+                    session_id,
+                    SessionResumeRequest(profile_id=start.profile_id),
+                )
+                await self._send_json(
+                    websocket,
+                    build_session_resumed_event(resume_out.model_dump(mode="json")),
+                    runtime=runtime,
+                )
+                recap_affect = resume_out.thread_snapshot.get(
+                    "paused_affect", "neutral_detail"
+                )
+                await self._deliver_existing_turn(
+                    runtime,
+                    text=resume_out.resume_prompt,
+                    tts_hints=self.language.build_tts_hints(
+                        resume_out.resume_prompt,
+                        self.language.detect_script_mode(
+                            resume_out.resume_prompt, resolved_lang
+                        ),
+                        recap_affect,
+                    ),
+                    affect_tag=recap_affect,
+                    turn_id=None,
+                    priming_prefix="Session resumed. Recap already delivered to the user",
+                )
+            elif start.action == "greeting":
+                turn0 = next(
+                    (t for t in turns if t.turn_index == 0 and t.role == "assistant"),
+                    None,
+                )
+                if turn0 is not None:
+                    await self._deliver_existing_turn(
+                        runtime,
+                        text=turn0.text,
+                        tts_hints=turn0.tts_hints,
+                        affect_tag=turn0.affect_tag,
+                        turn_id=turn0.id,
+                        priming_prefix="Session started. Opening greeting already delivered to the user",
+                    )
+                else:
+                    await self._send_json(
+                        websocket,
+                        build_live_state_event("listening"),
+                        runtime=runtime,
+                    )
+            else:
+                await self._send_json(
+                    websocket,
+                    build_live_state_event("listening"),
+                    runtime=runtime,
+                )
+
+            async def _client_receive_loop() -> None:
+                while not runtime.disconnected:
+                    try:
+                        msg = await websocket.receive()
+                    except WebSocketDisconnect:
+                        runtime.disconnected = True
+                        break
+                    except RuntimeError:
+                        runtime.disconnected = True
+                        break
+
+                    if msg.get("type") == "websocket.disconnect":
+                        runtime.disconnected = True
+                        break
+
+                    raw_bytes = msg.get("bytes")
+                    if raw_bytes is not None:
+                        if runtime.session_status != "active" or not raw_bytes:
+                            continue
+                        if runtime.provider == "local":
+                            max_pcm_cap = max(65536, self.config.max_audio_bytes - 44)
+                            if len(runtime.pcm_buffer) + len(raw_bytes) <= max_pcm_cap:
+                                runtime.pcm_buffer.extend(raw_bytes)
+                        elif runtime.adapter is not None and runtime.upstream_conn is not None:
+                            await runtime.adapter.send_audio(runtime.upstream_conn, raw_bytes)
+                        continue
+
+                    raw_text = msg.get("text")
+                    if raw_text is None:
+                        continue
+
+                    try:
+                        frame_dict = json.loads(raw_text)
+                        if not isinstance(frame_dict, dict):
+                            raise ValueError("WebSocket JSON frame must be an object.")
+                        ev = parse_live_client_event(frame_dict)
+                    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                        safe_err = redact_secrets(
+                            f"Invalid live client event: {exc}", extra_secrets
+                        )
+                        await self._send_json(
+                            websocket,
+                            build_error_event(code="VALIDATION_ERROR", message=safe_err),
+                            runtime=runtime,
+                        )
+                        continue
+
+                    if isinstance(ev, LivePingPayload):
+                        await self._send_json(
+                            websocket,
+                            build_pong_event(ts=ev.ts),
+                            runtime=runtime,
+                        )
+                    elif isinstance(ev, LiveBargeInPayload):
+                        await self._cancel_active_playback(
+                            runtime,
+                            emit_interrupted=True,
+                            reason=ev.reason or "barge_in",
+                            commit_interrupted=True,
+                            emit_listening=True,
+                            requested_response_id=ev.response_id,
+                        )
+                    elif isinstance(ev, LiveUserTranscriptPayload):
+                        if runtime.session_status != "active":
+                            continue
+                        clean_cap = self.language.normalize_nfc(ev.text).strip()
+                        if clean_cap:
+                            if ev.is_final:
+                                runtime.final_captions.append(clean_cap)
+                                runtime.interim_caption = ""
+                            else:
+                                runtime.interim_caption = clean_cap
+                    elif isinstance(ev, LiveTextInputPayload):
+                        await self._handle_client_text_input(runtime, ev)
+                    elif isinstance(ev, LiveInputCommitPayload):
+                        await self._handle_client_input_commit(runtime, ev)
+                    elif isinstance(ev, LivePausePayload):
+                        await self._handle_client_pause(runtime, ev)
+                    elif isinstance(ev, LiveResumePayload):
+                        await self._handle_client_resume(runtime, ev)
+
+            client_task = asyncio.create_task(_client_receive_loop())
+            shutdown_task = asyncio.create_task(runtime.shutdown_event.wait())
+            try:
+                done, _pending = await asyncio.wait(
+                    {client_task, shutdown_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if client_task in done:
+                    client_task.result()
+            finally:
+                for waiter in (client_task, shutdown_task):
+                    if not waiter.done():
+                        waiter.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await waiter
+        except asyncio.CancelledError:
+            raise
+        except BiographerAppError as exc:
+            safe_msg = redact_secrets(exc.message, runtime.extra_secrets)
+            await self._send_json(
+                websocket,
+                build_error_event(code=exc.code, message=safe_msg),
+                runtime=runtime,
+            )
+            await self._close_ws(
+                websocket,
+                code=4401 if exc.code == "LLM_AUTH_ERROR" else 1011,
+                reason=exc.code,
+                runtime=runtime,
+            )
+        except Exception as exc:  # pragma: no cover - defensive secret scrub
+            safe_msg = redact_secrets(
+                f"Live session error: {exc}", runtime.extra_secrets
+            )
+            logger.warning("Unexpected live WS session error: %s", safe_msg)
+            await self._send_json(
+                websocket,
+                build_error_event(code="INTERNAL_LIVE_ERROR", message=safe_msg),
+                runtime=runtime,
+            )
+            await self._close_ws(
+                websocket, code=1011, reason="INTERNAL_LIVE_ERROR", runtime=runtime
+            )
+        finally:
+            self._unregister_handle(session_id, handle)
+            runtime.disconnected = True
+            if runtime.active_playback is not None and runtime.active_playback.task is not None:
+                if not runtime.active_playback.task.done():
+                    runtime.active_playback.task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await runtime.active_playback.task
+                runtime.active_playback = None
+            if runtime.cloud_reader_task is not None:
+                if not runtime.cloud_reader_task.done():
+                    runtime.cloud_reader_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await runtime.cloud_reader_task
+                runtime.cloud_reader_task = None
+            for bg_task in list(runtime.background_tasks):
+                if not bg_task.done():
+                    bg_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await bg_task
+            runtime.background_tasks.clear()
+            if runtime.upstream_conn is not None:
+                try:
+                    await runtime.upstream_conn.close()
+                except Exception:
+                    pass
+                runtime.upstream_conn = None
