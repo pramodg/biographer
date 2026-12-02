@@ -264,5 +264,7 @@ export function mountSettingsView(container, state) {
     }
   }
 
+  // [A-TEAM-STUB:M5] Add interaction_mode, live_model, and live_voice form fields while preserving existing BYOK settings behavior
+
   return { refresh };
 }

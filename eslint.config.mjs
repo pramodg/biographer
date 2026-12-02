@@ -1,6 +1,7 @@
 export default [
   {
     files: ["web/js/*.js"],
+    ignores: ["web/js/pcm-worklet.js"],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: "module",
@@ -21,10 +22,21 @@ export default [
         URLSearchParams: "readonly",
         AbortController: "readonly",
         MediaRecorder: "readonly",
+        MediaStream: "readonly",
         Audio: "readonly",
         AudioContext: "readonly",
+        AudioWorkletNode: "readonly",
+        GainNode: "readonly",
+        WebSocket: "readonly",
+        SpeechRecognition: "readonly",
+        webkitSpeechRecognition: "readonly",
         SpeechSynthesisUtterance: "readonly",
         speechSynthesis: "readonly",
+        btoa: "readonly",
+        atob: "readonly",
+        requestAnimationFrame: "readonly",
+        cancelAnimationFrame: "readonly",
+        performance: "readonly",
         localStorage: "readonly",
         sessionStorage: "readonly",
         console: "readonly",
@@ -44,6 +56,26 @@ export default [
         Intl: "readonly",
         crypto: "readonly",
         structuredClone: "readonly",
+      },
+    },
+    rules: {
+      "no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_" }],
+      "no-undef": "error",
+      eqeqeq: ["error", "always"],
+    },
+  },
+  {
+    files: ["web/js/pcm-worklet.js"],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: "module",
+      globals: {
+        AudioWorkletProcessor: "readonly",
+        registerProcessor: "readonly",
+        sampleRate: "readonly",
+        currentFrame: "readonly",
+        currentTime: "readonly",
+        console: "readonly",
       },
     },
     rules: {

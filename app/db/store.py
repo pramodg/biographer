@@ -80,8 +80,9 @@ class SqliteStore:
                 conn.execute(
                     """
                     INSERT INTO settings (
-                        profile_id, provider, model, api_key, key_hint, base_url, updated_at
-                    ) VALUES (?, 'local', NULL, NULL, NULL, NULL, ?)
+                        profile_id, provider, model, api_key, key_hint, base_url,
+                        interaction_mode, live_model, live_voice, updated_at
+                    ) VALUES (?, 'local', NULL, NULL, NULL, NULL, 'live_audio', NULL, NULL, ?)
                     """,
                     (profile_id, now),
                 )
@@ -189,6 +190,9 @@ class SqliteStore:
                        s.model AS model,
                        s.api_key AS api_key,
                        s.key_hint AS key_hint,
+                       s.interaction_mode AS interaction_mode,
+                       s.live_model AS live_model,
+                       s.live_voice AS live_voice,
                        s.updated_at AS settings_updated_at
                 FROM profiles p
                 LEFT JOIN settings s ON s.profile_id = p.id
@@ -214,6 +218,9 @@ class SqliteStore:
                 configured=configured,
                 key_hint=row["key_hint"],
                 preferred_language=row["preferred_language"],
+                interaction_mode=row["interaction_mode"] or "live_audio",
+                live_model=row["live_model"],
+                live_voice=row["live_voice"],
                 updated_at=row["settings_updated_at"] or row["profile_updated_at"],
             )
 
@@ -228,6 +235,9 @@ class SqliteStore:
                        s.api_key AS api_key,
                        s.key_hint AS key_hint,
                        s.base_url AS base_url,
+                       s.interaction_mode AS interaction_mode,
+                       s.live_model AS live_model,
+                       s.live_voice AS live_voice,
                        s.updated_at AS settings_updated_at
                 FROM profiles p
                 LEFT JOIN settings s ON s.profile_id = p.id
@@ -250,6 +260,9 @@ class SqliteStore:
                 key_hint=row["key_hint"],
                 base_url=row["base_url"],
                 updated_at=row["settings_updated_at"] or row["profile_updated_at"],
+                interaction_mode=row["interaction_mode"] or "live_audio",
+                live_model=row["live_model"],
+                live_voice=row["live_voice"],
             )
 
     def update_settings(self, profile_id: str, payload: SettingsUpdate) -> SettingsOut:
@@ -279,7 +292,10 @@ class SqliteStore:
                            s.model AS existing_model,
                            s.api_key AS existing_api_key,
                            s.key_hint AS existing_key_hint,
-                           s.base_url AS existing_base_url
+                           s.base_url AS existing_base_url,
+                           s.interaction_mode AS existing_interaction_mode,
+                           s.live_model AS existing_live_model,
+                           s.live_voice AS existing_live_voice
                     FROM profiles p
                     LEFT JOIN settings s ON s.profile_id = p.id
                     WHERE p.id = ?
@@ -305,6 +321,28 @@ class SqliteStore:
                 else:
                     new_base_url = row["existing_base_url"]
 
+                if (
+                    "interaction_mode" in payload.model_fields_set
+                    and payload.interaction_mode is not None
+                ):
+                    new_interaction_mode = payload.interaction_mode
+                else:
+                    new_interaction_mode = row["existing_interaction_mode"] or "live_audio"
+
+                if "live_model" in payload.model_fields_set:
+                    new_live_model = payload.live_model.strip() if payload.live_model else None
+                    if new_live_model == "":
+                        new_live_model = None
+                else:
+                    new_live_model = row["existing_live_model"]
+
+                if "live_voice" in payload.model_fields_set:
+                    new_live_voice = payload.live_voice.strip() if payload.live_voice else None
+                    if new_live_voice == "":
+                        new_live_voice = None
+                else:
+                    new_live_voice = row["existing_live_voice"]
+
                 if payload.clear_api_key:
                     new_api_key = None
                     new_key_hint = None
@@ -323,14 +361,18 @@ class SqliteStore:
                 conn.execute(
                     """
                     INSERT INTO settings (
-                        profile_id, provider, model, api_key, key_hint, base_url, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        profile_id, provider, model, api_key, key_hint, base_url,
+                        interaction_mode, live_model, live_voice, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(profile_id) DO UPDATE SET
                         provider = excluded.provider,
                         model = excluded.model,
                         api_key = excluded.api_key,
                         key_hint = excluded.key_hint,
                         base_url = excluded.base_url,
+                        interaction_mode = excluded.interaction_mode,
+                        live_model = excluded.live_model,
+                        live_voice = excluded.live_voice,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -340,6 +382,9 @@ class SqliteStore:
                         new_api_key,
                         new_key_hint,
                         new_base_url,
+                        new_interaction_mode,
+                        new_live_model,
+                        new_live_voice,
                         now,
                     ),
                 )
@@ -367,5 +412,8 @@ class SqliteStore:
                     configured=configured,
                     key_hint=new_key_hint,
                     preferred_language=new_lang,
+                    interaction_mode=new_interaction_mode,
+                    live_model=new_live_model,
+                    live_voice=new_live_voice,
                     updated_at=now,
                 )

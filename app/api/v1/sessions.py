@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Header, Request, status
+from fastapi import APIRouter, Header, Request, WebSocket, status
 
 from app.schemas.api import (
     ProviderName,
@@ -10,6 +10,10 @@ from app.schemas.api import (
     SessionDetailOut,
     SessionListOut,
     SessionOut,
+    SessionPauseOut,
+    SessionPauseRequest,
+    SessionResumeOut,
+    SessionResumeRequest,
     TurnCreate,
     TurnPairOut,
 )
@@ -56,4 +60,32 @@ def submit_turn(
         ephemeral_provider=x_llm_provider,
         ephemeral_api_key=x_llm_api_key,
         ephemeral_model=x_llm_model,
+    )
+
+
+@router.post("/sessions/{session_id}/pause", response_model=SessionPauseOut)
+def pause_session(
+    request: Request,
+    session_id: str,
+    payload: SessionPauseRequest,
+) -> SessionPauseOut:
+    container = request.app.state.container
+    pause_out = container.biographer.pause_session(session_id, payload)
+    container.live_session.notify_session_paused(session_id, pause_out)
+    return pause_out
+
+
+@router.post("/sessions/{session_id}/resume", response_model=SessionResumeOut)
+def resume_session(
+    request: Request,
+    session_id: str,
+    payload: SessionResumeRequest,
+) -> SessionResumeOut:
+    return request.app.state.container.biographer.resume_session(session_id, payload)
+
+
+@router.websocket("/sessions/{session_id}/live")
+async def live_session_websocket(websocket: WebSocket, session_id: str) -> None:
+    await websocket.app.state.container.live_session.handle_websocket(
+        websocket, session_id
     )

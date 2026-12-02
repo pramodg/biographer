@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from app.config import (
     DEFAULT_PROVIDER_MODELS,
@@ -27,6 +28,10 @@ from app.schemas.api import (
     SessionCreate,
     SessionDetailOut,
     SessionOut,
+    SessionPauseOut,
+    SessionPauseRequest,
+    SessionResumeOut,
+    SessionResumeRequest,
     TranscriptStatus,
     TurnCreate,
     TurnOut,
@@ -1005,6 +1010,31 @@ class LocalBiographerEngine:
         )
 
 
+class SessionLockRegistry:
+    """Shared per-session_id threading.RLock registry synchronizing REST & WS mutations."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.RLock] = {}
+
+    def get_lock(self, session_id: str) -> threading.RLock:
+        with self._guard:
+            lock = self._locks.get(session_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._locks[session_id] = lock
+            return lock
+
+    @contextmanager
+    def acquire(self, session_id: str) -> Iterator[None]:
+        lock = self.get_lock(session_id)
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
+
 class BiographerEngine:
     """Orchestrates empathetic interview sessions using Local or live LLM providers."""
 
@@ -1024,9 +1054,11 @@ class BiographerEngine:
         self.llm_client = llm_client
         self.memory = memory
         self._local_engine = LocalBiographerEngine(language=language)
+        self.lock_registry = SessionLockRegistry()
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionOut:
+        keys = set(row.keys())
         return SessionOut(
             id=row["id"],
             profile_id=row["profile_id"],
@@ -1036,6 +1068,13 @@ class BiographerEngine:
             session_goal=row["session_goal"],
             opening_hook=row["opening_hook"],
             status=row["status"],
+            paused_at=row["paused_at"] if "paused_at" in keys else None,
+            pause_summary=row["pause_summary"] if "pause_summary" in keys and row["pause_summary"] is not None else "",
+            active_thread_snapshot=(
+                _safe_json_dict(row["active_thread_snapshot_json"])
+                if "active_thread_snapshot_json" in keys and row["active_thread_snapshot_json"]
+                else {}
+            ),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -2042,4 +2081,45 @@ class BiographerEngine:
             extracted_memories=extracted_memories,
             adaptive_suggestions=suggestions,
             session_goal=session.session_goal,
+        )
+
+    def pause_session(
+        self, session_id: str, payload: SessionPauseRequest
+    ) -> SessionPauseOut:
+        # [A-TEAM-STUB:M2] Implement atomic pause snapshot, deferred-thread exclusion, and status='paused'
+        raise BiographerAppError(
+            501,
+            "STUB_NOT_IMPLEMENTED",
+            "BiographerEngine.pause_session is not implemented yet.",
+        )
+
+    def resume_session(
+        self, session_id: str, payload: SessionResumeRequest
+    ) -> SessionResumeOut:
+        # [A-TEAM-STUB:M2] Implement atomic paused->active transition (rowcount==1) & Back-in-Flow recap
+        raise BiographerAppError(
+            501,
+            "STUB_NOT_IMPLEMENTED",
+            "BiographerEngine.resume_session is not implemented yet.",
+        )
+
+    def commit_live_turn(
+        self,
+        session_id: str,
+        *,
+        profile_id: str,
+        user_text: str = "",
+        audio_id: str | None = None,
+        transcript_status: TranscriptStatus = "none",
+        assistant_text: str = "",
+        assistant_interrupted: bool = False,
+        language_mode: LanguageMode | None = None,
+        provider: ProviderName = "local",
+        model: str | None = None,
+    ) -> TurnPairOut:
+        # [A-TEAM-STUB:M2] Implement lock-guarded live turn commit rejecting paused sessions with 409
+        raise BiographerAppError(
+            501,
+            "STUB_NOT_IMPLEMENTED",
+            "BiographerEngine.commit_live_turn is not implemented yet.",
         )

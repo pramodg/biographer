@@ -33,6 +33,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         api_key TEXT,
         key_hint TEXT,
         base_url TEXT,
+        interaction_mode TEXT NOT NULL DEFAULT 'live_audio',
+        live_model TEXT,
+        live_voice TEXT,
         updated_at TEXT NOT NULL
     )
     """,
@@ -60,6 +63,9 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         opening_hook TEXT NOT NULL DEFAULT '',
         target_thread_ids_json TEXT NOT NULL DEFAULT '[]',
         status TEXT NOT NULL DEFAULT 'active',
+        paused_at TEXT,
+        pause_summary TEXT NOT NULL DEFAULT '',
+        active_thread_snapshot_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(profile_id, session_number)
@@ -218,8 +224,35 @@ def begin_immediate(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
             conn.execute("COMMIT")
 
 
+_SETTINGS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("interaction_mode", "ALTER TABLE settings ADD COLUMN interaction_mode TEXT NOT NULL DEFAULT 'live_audio'"),
+    ("live_model", "ALTER TABLE settings ADD COLUMN live_model TEXT"),
+    ("live_voice", "ALTER TABLE settings ADD COLUMN live_voice TEXT"),
+)
+
+_SESSIONS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("paused_at", "ALTER TABLE sessions ADD COLUMN paused_at TEXT"),
+    ("pause_summary", "ALTER TABLE sessions ADD COLUMN pause_summary TEXT NOT NULL DEFAULT ''"),
+    ("active_thread_snapshot_json", "ALTER TABLE sessions ADD COLUMN active_thread_snapshot_json TEXT NOT NULL DEFAULT '{}'"),
+)
+
+
+def _apply_column_migrations(
+    conn: sqlite3.Connection,
+    table_name: str,
+    migrations: tuple[tuple[str, str], ...],
+) -> None:
+    existing_cols = {
+        row["name"]
+        for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    }
+    for col_name, alter_sql in migrations:
+        if col_name not in existing_cols:
+            conn.execute(alter_sql)
+
+
 def init_db(db_path: Path | str) -> None:
-    """Initialize SQLite schema and FTS5 virtual table idempotently."""
+    """Initialize SQLite schema, idempotent column migrations, and FTS5 virtual table."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = get_connection(path)
@@ -227,6 +260,8 @@ def init_db(db_path: Path | str) -> None:
         with begin_immediate(conn):
             for stmt in SCHEMA_STATEMENTS:
                 conn.execute(stmt)
+            _apply_column_migrations(conn, "settings", _SETTINGS_MIGRATIONS)
+            _apply_column_migrations(conn, "sessions", _SESSIONS_MIGRATIONS)
     finally:
         conn.close()
 

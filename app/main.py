@@ -22,6 +22,7 @@ from app.services.biographer import BiographerEngine
 from app.services.book import BookService
 from app.services.interfaces import ServiceContainer
 from app.services.language import LanguageService
+from app.services.live_session import LiveSessionService
 from app.services.llm_providers import LLMProviderClient
 from app.services.memory import MemoryService
 
@@ -57,6 +58,14 @@ def _build_container(config: AppConfig) -> ServiceContainer:
         llm_client=llm_client,
         memory=memory_svc,
     )
+    live_session_svc = LiveSessionService(
+        config=config,
+        store=store,
+        audio=audio_svc,
+        language=language_svc,
+        memory=memory_svc,
+        biographer=biographer_svc,
+    )
     return ServiceContainer(
         config=config,
         store=store,
@@ -66,6 +75,7 @@ def _build_container(config: AppConfig) -> ServiceContainer:
         memory=memory_svc,
         biographer=biographer_svc,
         book=book_svc,
+        live_session=live_session_svc,
     )
 
 

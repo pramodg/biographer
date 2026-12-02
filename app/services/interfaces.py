@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import urllib.request
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Protocol
+
+from fastapi import WebSocket
 
 from app.config import AppConfig
 from app.schemas.api import (
@@ -22,6 +25,7 @@ from app.schemas.api import (
     ChapterRestoreRequest,
     ChapterRevisionOut,
     ChapterSummaryOut,
+    InteractionMode,
     LanguageMode,
     MemoryItemCreate,
     MemoryItemOut,
@@ -36,9 +40,14 @@ from app.schemas.api import (
     SessionDetailOut,
     SessionGoalPlanOut,
     SessionOut,
+    SessionPauseOut,
+    SessionPauseRequest,
+    SessionResumeOut,
+    SessionResumeRequest,
     SettingsOut,
     SettingsUpdate,
     TimelineOut,
+    TranscriptStatus,
     TurnCreate,
     TurnPairOut,
 )
@@ -86,6 +95,9 @@ class StoredSettingsSecret:
     key_hint: str | None
     base_url: str | None
     updated_at: str
+    interaction_mode: InteractionMode = "live_audio"
+    live_model: str | None = None
+    live_voice: str | None = None
 
 
 class StoreProtocol(Protocol):
@@ -201,6 +213,29 @@ class BiographerEngineProtocol(Protocol):
         ephemeral_model: str | None = None,
     ) -> TurnPairOut: ...
 
+    def pause_session(
+        self, session_id: str, payload: SessionPauseRequest
+    ) -> SessionPauseOut: ...
+
+    def resume_session(
+        self, session_id: str, payload: SessionResumeRequest
+    ) -> SessionResumeOut: ...
+
+    def commit_live_turn(
+        self,
+        session_id: str,
+        *,
+        profile_id: str,
+        user_text: str = "",
+        audio_id: str | None = None,
+        transcript_status: TranscriptStatus = "none",
+        assistant_text: str = "",
+        assistant_interrupted: bool = False,
+        language_mode: LanguageMode | None = None,
+        provider: ProviderName = "local",
+        model: str | None = None,
+    ) -> TurnPairOut: ...
+
 
 class BookServiceProtocol(Protocol):
     """Timeline + Thematic Book compilation, FTS5 search, highlights & revisions (M6-book)."""
@@ -236,6 +271,40 @@ class BookServiceProtocol(Protocol):
     ) -> BookExportOut: ...
 
 
+class LiveUpstreamConnection(Protocol):
+    """Async WebSocket client connection abstraction for outbound realtime providers."""
+
+    async def send_json(self, payload: dict[str, Any]) -> None: ...
+
+    async def recv_json(self, timeout: float | None = None) -> dict[str, Any] | None: ...
+
+    async def close(self, code: int = 1000, reason: str = "") -> None: ...
+
+
+class LiveUpstreamTransport(Protocol):
+    """Outbound WSS dialer boundary injectable for deterministic testing (M1-live-providers)."""
+
+    async def connect(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        connect_timeout: float = 10.0,
+        idle_timeout: float = 60.0,
+        extra_secrets: Iterable[str] = (),
+    ) -> LiveUpstreamConnection: ...
+
+
+class LiveSessionServiceProtocol(Protocol):
+    """Full-duplex WebSocket live audio & barge-in orchestrator (M3-live-session)."""
+
+    async def handle_websocket(self, websocket: WebSocket, session_id: str) -> None: ...
+
+    def notify_session_paused(
+        self, session_id: str, pause_out: SessionPauseOut
+    ) -> None: ...
+
+
 @dataclass(slots=True)
 class ServiceContainer:
     config: AppConfig
@@ -246,3 +315,4 @@ class ServiceContainer:
     memory: MemoryServiceProtocol
     biographer: BiographerEngineProtocol
     book: BookServiceProtocol
+    live_session: LiveSessionServiceProtocol

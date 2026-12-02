@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 ALLOWED_PROVIDER_HOSTS: frozenset[str] = frozenset(
     {
@@ -33,6 +33,30 @@ DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "gemini": "gemini-2.5-flash",
     "openai": "gpt-4o-mini",
     "anthropic": "claude-3-5-haiku-latest",
+}
+
+DEFAULT_LIVE_MODELS: dict[str, str] = {
+    "local": "biographer-local-live-v1",
+    "gemini": "gemini-2.5-flash-native-audio-preview-12-2025",
+    "openai": "gpt-realtime",
+}
+
+DEFAULT_LIVE_VOICES: dict[str, str] = {
+    "openai": "marin",
+}
+
+EXPECTED_PROVIDER_HOSTS: dict[str, str] = {
+    "gemini": "generativelanguage.googleapis.com",
+    "openai": "api.openai.com",
+    "anthropic": "api.anthropic.com",
+}
+
+ALLOWED_WS_PATHS: dict[str, tuple[str, ...]] = {
+    "gemini": (
+        "",
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+    ),
+    "openai": ("/v1/realtime",),
 }
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -105,6 +129,57 @@ def validate_provider_url(
     return url.strip()
 
 
+def validate_provider_ws_url(
+    url: str,
+    provider: str | None = None,
+    allowed_hosts: frozenset[str] = ALLOWED_PROVIDER_HOSTS,
+) -> str:
+    """Validate outbound provider WebSocket URL against WSS scheme, host, path, and query-secret rules."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "wss":
+        raise ValueError("Outbound provider WebSocket URL must use wss scheme.")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("Outbound provider WebSocket URL must not contain userinfo.")
+    if parsed.fragment:
+        raise ValueError("Outbound provider WebSocket URL must not contain URL fragments.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Outbound provider WebSocket URL contains an invalid port.") from exc
+    if port not in (None, 443):
+        raise ValueError("Outbound provider WebSocket URL must use default WSS port 443.")
+
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in allowed_hosts:
+        raise ValueError(f"Host '{hostname}' is not in official provider allowlist.")
+
+    if provider is not None:
+        norm_provider = provider.strip().lower()
+        expected_host = EXPECTED_PROVIDER_HOSTS.get(norm_provider)
+        allowed_paths = ALLOWED_WS_PATHS.get(norm_provider)
+        if not expected_host or allowed_paths is None:
+            raise ValueError(f"Provider '{provider}' does not support live WebSocket URLs.")
+        if hostname != expected_host:
+            raise ValueError(
+                f"Host '{hostname}' does not match expected host for provider '{norm_provider}'."
+            )
+        if parsed.path not in allowed_paths:
+            raise ValueError(
+                f"WebSocket path '{parsed.path}' is not allowlisted for provider '{norm_provider}'."
+            )
+
+    if parsed.query:
+        query_lower = parsed.query.lower()
+        if "key=" in query_lower or "api_key=" in query_lower or "token=" in query_lower:
+            raise ValueError("API keys and tokens must not be passed in WebSocket query strings.")
+        for param_key, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            if param_key.strip().lower() in {"key", "api_key", "apikey", "token", "access_token"}:
+                raise ValueError("API keys and tokens must not be passed in WebSocket query strings.")
+
+    return cleaned
+
+
 class SecretRedactingFilter(logging.Filter):
     """Logging filter scrubbing API keys and query secrets from log messages."""
 
@@ -143,6 +218,9 @@ class AppConfig:
     allowed_provider_hosts: frozenset[str] = ALLOWED_PROVIDER_HOSTS
     allowed_audio_mimes: frozenset[str] = ALLOWED_AUDIO_MIMES
     provider_timeout_seconds: float = 25.0
+    live_connect_timeout_seconds: float = 10.0
+    live_setup_timeout_seconds: float = 10.0
+    live_idle_timeout_seconds: float = 60.0
 
     def __post_init__(self) -> None:
         self.db_path = Path(self.db_path)

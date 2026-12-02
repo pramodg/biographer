@@ -136,6 +136,7 @@ async function bootstrapApp() {
   state.reloadProfiles = reloadProfiles;
 
   profileSelect.addEventListener("change", async () => {
+    // [A-TEAM-STUB:M5] Trigger INV-9 live session teardown before switching profileId
     state.profileId = profileSelect.value;
     localStorage.setItem(STORAGE_KEY, state.profileId);
     await refreshAllViews();

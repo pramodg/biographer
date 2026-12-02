@@ -239,6 +239,8 @@ export function createAudioController() {
     }
   }
 
+  // [A-TEAM-STUB:M4] Add voiceschanged listener & readiness helper without blocking headless Chrome
+
   return {
     isSupported,
     isRecording,

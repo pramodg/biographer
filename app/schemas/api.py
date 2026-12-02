@@ -30,6 +30,8 @@ LifeEra = Literal["bachpan", "youth", "career", "family", "milestones", "reflect
 AnnotationIntent = Literal["expand", "correct_fact", "change_tone", "add_detail", "praise"]
 AnnotationStatus = Literal["pending", "applied", "resolved", "dismissed"]
 TranscriptStatus = Literal["none", "browser_caption", "transcribed", "user_edited"]
+InteractionMode = Literal["live_audio", "text_fallback"]
+SessionStatus = Literal["active", "paused", "completed"]
 
 
 class ErrorDetail(BaseModel):
@@ -98,6 +100,9 @@ class SettingsUpdate(BaseModel):
     clear_api_key: bool = False
     base_url: str | None = Field(default=None, max_length=300)
     preferred_language: LanguageMode | None = None
+    interaction_mode: InteractionMode | None = None
+    live_model: str | None = Field(default=None, max_length=160)
+    live_voice: str | None = Field(default=None, max_length=80)
 
 
 class SettingsOut(BaseModel):
@@ -107,6 +112,9 @@ class SettingsOut(BaseModel):
     configured: bool
     key_hint: str | None = None
     preferred_language: LanguageMode = "auto"
+    interaction_mode: InteractionMode = "live_audio"
+    live_model: str | None = None
+    live_voice: str | None = None
     updated_at: str
 
 
@@ -229,8 +237,39 @@ class SessionOut(BaseModel):
     session_goal: str
     opening_hook: str
     status: str
+    paused_at: str | None = None
+    pause_summary: str = ""
+    active_thread_snapshot: dict[str, Any] = Field(default_factory=dict)
     created_at: str
     updated_at: str
+
+
+class SessionPauseRequest(BaseModel):
+    profile_id: str = Field(..., min_length=1)
+    draft_user_text: str | None = Field(default=None, max_length=10000)
+    interrupted_assistant_text: str | None = Field(default=None, max_length=10000)
+    reason: str | None = Field(default=None, max_length=240)
+
+
+class SessionPauseOut(BaseModel):
+    session: SessionOut
+    pause_summary: str
+    thread_snapshot: dict[str, Any] = Field(default_factory=dict)
+    paused_at: str
+
+
+class SessionResumeRequest(BaseModel):
+    profile_id: str = Field(..., min_length=1)
+    selected_thread: str | None = Field(default=None, max_length=240)
+
+
+class SessionResumeOut(BaseModel):
+    session: SessionOut
+    resume_prompt: str
+    resume_chips: list[str] = Field(default_factory=list)
+    thread_snapshot: dict[str, Any] = Field(default_factory=dict)
+    resume_turn: TurnOut | None = None
+    was_paused: bool
 
 
 class SessionDetailOut(BaseModel):

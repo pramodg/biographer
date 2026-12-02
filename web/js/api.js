@@ -165,6 +165,22 @@ export async function submitTurn(sessionId, payload, ephemeralHeaders = {}) {
   );
 }
 
+export async function pauseSession(sessionId, payload) {
+  // [A-TEAM-STUB:M4] Wire POST /api/v1/sessions/{sessionId}/pause
+  return jsonRequest(`/api/v1/sessions/${enc(sessionId)}/pause`, "POST", payload);
+}
+
+export async function resumeSession(sessionId, payload) {
+  // [A-TEAM-STUB:M4] Wire POST /api/v1/sessions/{sessionId}/resume
+  return jsonRequest(`/api/v1/sessions/${enc(sessionId)}/resume`, "POST", payload);
+}
+
+export function buildLiveWsUrl(sessionId) {
+  // [A-TEAM-STUB:M4] Derive ws:// or wss:// URL for /api/v1/sessions/{sessionId}/live
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}/api/v1/sessions/${enc(sessionId)}/live`;
+}
+
 /* Book, Timeline, FTS5 Search, Annotations & Revisions */
 export async function compileBook(profileId, payload = {}) {
   return jsonRequest(`/api/v1/profiles/${enc(profileId)}/book/compile`, "POST", payload);

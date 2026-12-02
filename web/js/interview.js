@@ -566,6 +566,8 @@ export function mountInterviewView(container, state) {
     }
   }
 
+  // [A-TEAM-STUB:M5] Wire Live Audio default bar, greeting_and_chatting start flow, Pause/Resume/Interrupt controls, and #interview-record-btn live-VAD pause coexistence
+
   return {
     refresh,
     startFocusedSession,
