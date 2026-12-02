@@ -47,6 +47,8 @@ from app.services.interfaces import (
 )
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_DEVANAGARI_WORD_RE = re.compile(r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+")
+_LATIN_LETTER_TOKEN_RE = re.compile(r"[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*")
 _TOKEN_RE = re.compile(r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+|[A-Za-z0-9]+")
 _YEAR_RE = re.compile(r"\b(19[3-9]\d|20[0-2]\d)\b")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[।?!.])\s+")
@@ -328,6 +330,91 @@ def _has_devanagari(text: str) -> bool:
     return bool(_DEVANAGARI_RE.search(text))
 
 
+def _build_blocked_memory_filter(
+    language: LanguageServiceProtocol, memories: list[MemoryItemOut]
+) -> tuple[set[str], set[str], set[str]]:
+    blocked_keys: set[str] = set()
+    blocked_exact_forms: set[str] = set()
+    blocked_tokens: set[str] = set()
+
+    for mem in memories:
+        if mem.status not in ("deferred", "resolved", "archived"):
+            continue
+        if mem.canonical_key:
+            blocked_keys.add(mem.canonical_key.strip().casefold())
+        strong_tokens: set[str] = set()
+        weak_tokens: set[str] = set()
+        forms = [mem.label, *mem.aliases, mem.canonical_key.replace("_", " ")]
+        for form in forms:
+            nfc_form = language.normalize_nfc(form).strip()
+            if not nfc_form:
+                continue
+            blocked_exact_forms.add(nfc_form.casefold())
+            cand_tokens = set(_TOKEN_RE.findall(nfc_form))
+            cand_tokens.update(language.build_search_aliases(nfc_form).split())
+            for tok in cand_tokens:
+                low = tok.casefold()
+                if low in _KEYWORD_STOPWORDS:
+                    continue
+                if len(low) < 3 and (low.isascii() or len(low) < 2):
+                    continue
+                if low in _BLOCKED_WEAK_TOKENS:
+                    weak_tokens.add(low)
+                else:
+                    strong_tokens.add(low)
+        blocked_tokens.update(strong_tokens if strong_tokens else weak_tokens)
+
+    return blocked_keys, blocked_exact_forms, blocked_tokens
+
+
+def _text_mentions_blocked(
+    language: LanguageServiceProtocol,
+    text: str | None,
+    blocked_keys: set[str],
+    blocked_exact_forms: set[str],
+    blocked_tokens: set[str],
+) -> bool:
+    if not text:
+        return False
+    nfc = language.normalize_nfc(text).strip()
+    if not nfc:
+        return False
+    fold = nfc.casefold()
+    if fold in blocked_exact_forms or fold in blocked_keys:
+        return True
+
+    normalized_for_tokens = nfc.replace("_", " ")
+    tokens: set[str] = {t.casefold() for t in _TOKEN_RE.findall(normalized_for_tokens)}
+    tokens.update(
+        t.casefold()
+        for t in language.build_search_aliases(normalized_for_tokens).split()
+    )
+    return bool(tokens & blocked_tokens)
+
+
+def _is_memory_blocked(
+    language: LanguageServiceProtocol,
+    mem: MemoryItemOut,
+    blocked_keys: set[str],
+    blocked_exact_forms: set[str],
+    blocked_tokens: set[str],
+) -> bool:
+    if mem.status in ("deferred", "resolved", "archived"):
+        return True
+    if mem.canonical_key and mem.canonical_key.strip().casefold() in blocked_keys:
+        return True
+    if _text_mentions_blocked(
+        language, mem.label, blocked_keys, blocked_exact_forms, blocked_tokens
+    ):
+        return True
+    return any(
+        _text_mentions_blocked(
+            language, alias, blocked_keys, blocked_exact_forms, blocked_tokens
+        )
+        for alias in mem.aliases
+    )
+
+
 def _safe_json_list(raw: str | None) -> list[str]:
     if not raw:
         return []
@@ -562,11 +649,9 @@ class LocalBiographerEngine:
         extracted_memories: list[MemoryItemOut],
         all_memories: list[MemoryItemOut],
     ) -> dict[str, Any]:
-        blocked_keys = {
-            m.canonical_key
-            for m in all_memories
-            if m.status in ("deferred", "resolved", "archived")
-        }
+        blocked_keys, blocked_exact, blocked_tokens = _build_blocked_memory_filter(
+            self.language, all_memories
+        )
 
         people: list[str] = []
         places: list[str] = []
@@ -574,13 +659,16 @@ class LocalBiographerEngine:
         themes: list[str] = []
         eras: list[str] = []
         years: list[int] = []
-        known_alias_tokens: set[str] = set()
+        known_alias_tokens: set[str] = set(blocked_tokens)
 
         for mem in extracted_memories:
-            if mem.canonical_key in blocked_keys:
+            for form in (mem.label, *mem.aliases):
+                for tok in self.language.build_search_aliases(form).split():
+                    known_alias_tokens.add(tok.casefold())
+            if _is_memory_blocked(
+                self.language, mem, blocked_keys, blocked_exact, blocked_tokens
+            ):
                 continue
-            for tok in self.language.build_search_aliases(mem.label).split():
-                known_alias_tokens.add(tok.casefold())
             if mem.item_type == "person":
                 people.append(mem.label)
             elif mem.item_type == "place":
@@ -594,14 +682,23 @@ class LocalBiographerEngine:
 
         for yr_match in _YEAR_RE.finditer(user_text):
             yr_val = int(yr_match.group(1))
+            if str(yr_val) in blocked_tokens:
+                continue
             if yr_val not in years:
                 years.append(yr_val)
 
-        keywords = _extract_salient_keywords(
+        raw_keywords = _extract_salient_keywords(
             user_text,
             self.language,
             excluded_aliases=known_alias_tokens,
         )
+        keywords = [
+            kw
+            for kw in raw_keywords
+            if not _text_mentions_blocked(
+                self.language, kw, blocked_keys, blocked_exact, blocked_tokens
+            )
+        ]
 
         # Active unrelated thread available for gentle follow-up if needed
         active_threads = [
@@ -609,7 +706,9 @@ class LocalBiographerEngine:
             for m in all_memories
             if m.item_type == "open_thread"
             and m.status in ("active", "explored")
-            and m.canonical_key not in blocked_keys
+            and not _is_memory_blocked(
+                self.language, m, blocked_keys, blocked_exact, blocked_tokens
+            )
         ]
 
         return {
@@ -742,14 +841,21 @@ class LocalBiographerEngine:
         turn_count: int,
     ) -> str:
         # Exclude every deferred/resolved/archived item AND anything overlapping skip/deferred tokens
+        blocked_keys, blocked_exact, blocked_tokens = _build_blocked_memory_filter(
+            self.language, all_memories
+        )
         deferred_ids = {d.id for d in deferred_items}
         skip_tokens: set[str] = set()
-        deferred_labels = [
-            m.label
+        deferred_forms = [
+            form
             for m in all_memories
             if m.status in ("deferred", "resolved", "archived")
+            for form in (m.label, *m.aliases)
         ]
-        for item in [user_text, *(d.label for d in deferred_items), *deferred_labels]:
+        deferred_preview_forms = [
+            form for d in deferred_items for form in (d.label, *d.aliases)
+        ]
+        for item in [user_text, *deferred_preview_forms, *deferred_forms]:
             for tok in self.language.build_search_aliases(item).split():
                 if len(tok) >= 3:
                     skip_tokens.add(tok.casefold())
@@ -762,9 +868,14 @@ class LocalBiographerEngine:
                 continue
             if mem.item_type not in ("open_thread", "place", "person", "era", "theme"):
                 continue
+            if _is_memory_blocked(
+                self.language, mem, blocked_keys, blocked_exact, blocked_tokens
+            ):
+                continue
             mem_tokens = {
                 tok.casefold()
-                for tok in self.language.build_search_aliases(mem.label).split()
+                for form in (mem.label, *mem.aliases)
+                for tok in self.language.build_search_aliases(form).split()
                 if len(tok) >= 3
             }
             if skip_tokens & mem_tokens:
@@ -1589,15 +1700,14 @@ class BiographerEngine:
         latest_affect: AffectTag,
     ) -> list[str]:
         use_hindi = language_mode == "hindi"
-        blocked_keys = {
-            m.canonical_key
-            for m in memories
-            if m.status in ("deferred", "resolved", "archived")
-        }
+        blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+            memories
+        )
         eligible = [
             m
             for m in memories
-            if m.status in ("active", "explored") and m.canonical_key not in blocked_keys
+            if m.status in ("active", "explored")
+            and not self._is_memory_blocked(m, blocked_keys, blocked_exact, blocked_tokens)
         ]
         threads = [m for m in eligible if m.item_type == "open_thread"]
         cues = [m for m in eligible if m.item_type == "sensory_cue"]
@@ -1663,16 +1773,23 @@ class BiographerEngine:
         user_affect: AffectTag,
         memories: list[MemoryItemOut],
     ) -> str:
+        blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+            memories
+        )
         active_anchors = [
             f"{m.item_type}: {m.label}"
             for m in memories
             if m.status in ("active", "explored")
+            and not self._is_memory_blocked(m, blocked_keys, blocked_exact, blocked_tokens)
         ][:8]
-        deferred_labels = [
-            m.label
-            for m in memories
-            if m.status in ("deferred", "resolved")
-        ][:6]
+        excluded_labels: list[str] = []
+        seen_excluded: set[str] = set()
+        for mem in memories:
+            if mem.status in ("deferred", "resolved", "archived"):
+                label_clean = self.language.normalize_nfc(mem.label).strip()
+                if label_clean and label_clean.casefold() not in seen_excluded:
+                    seen_excluded.add(label_clean.casefold())
+                    excluded_labels.append(label_clean)
 
         lang_guidance = {
             "hindi": "Respond in warm, natural Devanagari Hindi.",
@@ -1713,10 +1830,10 @@ class BiographerEngine:
         ]
         if active_anchors:
             lines.append("Known profile memories: " + "; ".join(active_anchors))
-        if deferred_labels:
+        if excluded_labels:
             lines.append(
-                "DO NOT bring up or ask about these deferred/resolved topics: "
-                + "; ".join(deferred_labels)
+                "DO NOT bring up, mention, or ask about these deferred, resolved, or archived topics: "
+                + "; ".join(excluded_labels)
             )
         return "\n".join(lines)
 
@@ -1915,6 +2032,13 @@ class BiographerEngine:
         resolved_provider: ProviderName = (
             ephemeral_provider or payload.provider or stored.provider or "local"
         )
+        if resolved_provider == "anthropic" and audio_id is not None:
+            raise BiographerAppError(
+                422,
+                "UNSUPPORTED_AUDIO_PROVIDER",
+                "Anthropic does not support audio attachments or transcription; please send text only or select Gemini/OpenAI/Local.",
+                details={"provider": "anthropic"},
+            )
         clean_ephemeral_model = (
             ephemeral_model.strip() if ephemeral_model and ephemeral_model.strip() else None
         )
@@ -2249,38 +2373,7 @@ class BiographerEngine:
     def _build_blocked_memory_filter(
         self, memories: list[MemoryItemOut]
     ) -> tuple[set[str], set[str], set[str]]:
-        blocked_keys: set[str] = set()
-        blocked_exact_forms: set[str] = set()
-        blocked_tokens: set[str] = set()
-
-        for mem in memories:
-            if mem.status not in ("deferred", "resolved", "archived"):
-                continue
-            if mem.canonical_key:
-                blocked_keys.add(mem.canonical_key.strip().casefold())
-            strong_tokens: set[str] = set()
-            weak_tokens: set[str] = set()
-            forms = [mem.label, *mem.aliases, mem.canonical_key.replace("_", " ")]
-            for form in forms:
-                nfc_form = self.language.normalize_nfc(form).strip()
-                if not nfc_form:
-                    continue
-                blocked_exact_forms.add(nfc_form.casefold())
-                cand_tokens = set(_TOKEN_RE.findall(nfc_form))
-                cand_tokens.update(self.language.build_search_aliases(nfc_form).split())
-                for tok in cand_tokens:
-                    low = tok.casefold()
-                    if low in _KEYWORD_STOPWORDS:
-                        continue
-                    if len(low) < 3 and (low.isascii() or len(low) < 2):
-                        continue
-                    if low in _BLOCKED_WEAK_TOKENS:
-                        weak_tokens.add(low)
-                    else:
-                        strong_tokens.add(low)
-            blocked_tokens.update(strong_tokens if strong_tokens else weak_tokens)
-
-        return blocked_keys, blocked_exact_forms, blocked_tokens
+        return _build_blocked_memory_filter(self.language, memories)
 
     def _text_mentions_blocked(
         self,
@@ -2289,22 +2382,9 @@ class BiographerEngine:
         blocked_exact_forms: set[str],
         blocked_tokens: set[str],
     ) -> bool:
-        if not text:
-            return False
-        nfc = self.language.normalize_nfc(text).strip()
-        if not nfc:
-            return False
-        fold = nfc.casefold()
-        if fold in blocked_exact_forms or fold in blocked_keys:
-            return True
-
-        normalized_for_tokens = nfc.replace("_", " ")
-        tokens: set[str] = {t.casefold() for t in _TOKEN_RE.findall(normalized_for_tokens)}
-        tokens.update(
-            t.casefold()
-            for t in self.language.build_search_aliases(normalized_for_tokens).split()
+        return _text_mentions_blocked(
+            self.language, text, blocked_keys, blocked_exact_forms, blocked_tokens
         )
-        return bool(tokens & blocked_tokens)
 
     def _is_memory_blocked(
         self,
@@ -2313,19 +2393,8 @@ class BiographerEngine:
         blocked_exact_forms: set[str],
         blocked_tokens: set[str],
     ) -> bool:
-        if mem.status in ("deferred", "resolved", "archived"):
-            return True
-        if mem.canonical_key and mem.canonical_key.strip().casefold() in blocked_keys:
-            return True
-        if self._text_mentions_blocked(
-            mem.label, blocked_keys, blocked_exact_forms, blocked_tokens
-        ):
-            return True
-        return any(
-            self._text_mentions_blocked(
-                alias, blocked_keys, blocked_exact_forms, blocked_tokens
-            )
-            for alias in mem.aliases
+        return _is_memory_blocked(
+            self.language, mem, blocked_keys, blocked_exact_forms, blocked_tokens
         )
 
     def _extract_last_question(self, text: str) -> str | None:
@@ -2353,7 +2422,14 @@ class BiographerEngine:
             return False
         for turn in reversed(turns):
             if turn.role == "user" and turn.text.strip():
-                return turn.script_mode == "hindi"
+                if turn.script_mode == "hindi":
+                    return True
+                if turn.script_mode == "mixed":
+                    nfc = self.language.normalize_nfc(turn.text)
+                    deva_tokens = _DEVANAGARI_WORD_RE.findall(nfc)
+                    latin_tokens = _LATIN_LETTER_TOKEN_RE.findall(nfc)
+                    return len(deva_tokens) > len(latin_tokens)
+                return False
         return False
 
     def _build_thread_snapshot(
@@ -2395,12 +2471,18 @@ class BiographerEngine:
         active_threads = (open_threads[:3] if open_threads else entity_threads[:3])
 
         paused_affect: AffectTag = "neutral_detail"
+        saw_skip_user_turn = False
         for turn in reversed(turns):
             if turn.role == "user":
+                if turn.affect_tag == "hesitant_skip":
+                    saw_skip_user_turn = True
+                    continue
                 paused_affect = turn.affect_tag
                 break
         else:
-            if turns:
+            if saw_skip_user_turn:
+                paused_affect = "hesitant_skip"
+            elif turns:
                 paused_affect = turns[-1].affect_tag
 
         last_user_snippet: str | None = None

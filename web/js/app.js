@@ -1,5 +1,5 @@
 /**
- * Top-level SPA router and state coordinator (M7-web).
+ * Top-level SPA router and state coordinator (M5-web-shell-css).
  */
 
 import { createProfile, fetchHealth, listProfiles } from "./api.js";
@@ -7,6 +7,11 @@ import { mountBookView } from "./book.js";
 import { mountInterviewView } from "./interview.js";
 import { mountMemoryView } from "./memory.js";
 import { mountSettingsView } from "./settings.js";
+import {
+  formatFriendlyError,
+  initTextScaleControls,
+  syncDocumentLang,
+} from "./ui_labels.js";
 
 const STORAGE_KEY = "biographer.activeProfileId";
 
@@ -25,6 +30,8 @@ export function createAppState() {
 }
 
 async function bootstrapApp() {
+  initTextScaleControls();
+
   const state = createAppState();
   const banner = document.getElementById("status-banner");
   const profileSelect = document.getElementById("profile-select");
@@ -49,7 +56,13 @@ async function bootstrapApp() {
     const buttons = document.querySelectorAll(".tab-btn");
     const panels = document.querySelectorAll(".tab-panel");
     for (const b of buttons) {
-      b.classList.toggle("active", b.dataset.tab === target);
+      const isMatch = b.dataset.tab === target;
+      b.classList.toggle("active", isMatch);
+      if (isMatch) {
+        b.setAttribute("aria-current", "page");
+      } else {
+        b.removeAttribute("aria-current");
+      }
     }
     for (const p of panels) {
       p.classList.toggle("active", p.id === `view-${target}`);
@@ -57,11 +70,38 @@ async function bootstrapApp() {
   }
   state.setActiveTab = setActiveTab;
 
+  const interviewCtrl = mountInterviewView(document.getElementById("view-interview"), state);
+  const bookCtrl = mountBookView(document.getElementById("view-book"), state);
+  const memoryCtrl = mountMemoryView(document.getElementById("view-memory"), state);
+  const settingsCtrl = mountSettingsView(document.getElementById("view-settings"), state);
+
+  state.teardownActiveMedia = () => {
+    if (typeof interviewCtrl.teardownLive === "function") {
+      interviewCtrl.teardownLive();
+    }
+    if (typeof bookCtrl.teardownMedia === "function") {
+      bookCtrl.teardownMedia();
+    }
+  };
+
+  function resetAllForProfileSwitch() {
+    state.teardownActiveMedia();
+    if (typeof interviewCtrl.resetForProfileSwitch === "function") {
+      interviewCtrl.resetForProfileSwitch();
+    }
+    if (typeof bookCtrl.resetForProfileSwitch === "function") {
+      bookCtrl.resetForProfileSwitch();
+    }
+  }
+
   const buttons = document.querySelectorAll(".tab-btn");
   for (const btn of buttons) {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
-      if (target !== "interview") {
+      if (!target) {
+        return;
+      }
+      if (target !== state.activeTab) {
         state.teardownActiveMedia();
       }
       setActiveTab(target);
@@ -76,17 +116,6 @@ async function bootstrapApp() {
       }
     });
   }
-
-  const interviewCtrl = mountInterviewView(document.getElementById("view-interview"), state);
-  const bookCtrl = mountBookView(document.getElementById("view-book"), state);
-  const memoryCtrl = mountMemoryView(document.getElementById("view-memory"), state);
-  const settingsCtrl = mountSettingsView(document.getElementById("view-settings"), state);
-
-  state.teardownActiveMedia = () => {
-    if (typeof interviewCtrl.teardownLive === "function") {
-      interviewCtrl.teardownLive();
-    }
-  };
 
   window.addEventListener("pagehide", () => {
     state.teardownActiveMedia();
@@ -116,6 +145,9 @@ async function bootstrapApp() {
   };
 
   state.openFocusedInterview = async ({ focusChapterId, focusAnnotationId }) => {
+    if (state.activeTab !== "interview") {
+      state.teardownActiveMedia();
+    }
     setActiveTab("interview");
     await interviewCtrl.startFocusedSession({ focusChapterId, focusAnnotationId });
   };
@@ -149,21 +181,28 @@ async function bootstrapApp() {
     const storedId = localStorage.getItem(STORAGE_KEY);
     const candidateId = preferredId || state.profileId || storedId;
     const match = profiles.find((p) => p.id === candidateId);
-    state.profileId = match ? match.id : profiles[0].id;
+    const activeProfile = match || profiles[0];
+    state.profileId = activeProfile.id;
     localStorage.setItem(STORAGE_KEY, state.profileId);
+    syncDocumentLang(activeProfile.preferred_language);
     renderProfileSelect();
     await refreshAllViews();
   }
   state.reloadProfiles = reloadProfiles;
 
   profileSelect.addEventListener("change", async () => {
-    state.teardownActiveMedia();
+    resetAllForProfileSwitch();
     state.profileId = profileSelect.value;
     localStorage.setItem(STORAGE_KEY, state.profileId);
-    await refreshAllViews();
     const activeProfile = state.profiles.find((p) => p.id === state.profileId);
     if (activeProfile) {
-      state.notifyStatus(`Switched to profile: ${activeProfile.display_name}`);
+      syncDocumentLang(activeProfile.preferred_language);
+    }
+    await refreshAllViews();
+    if (activeProfile) {
+      state.notifyStatus(
+        `कहानीकार प्रोफ़ाइल बदली गई · Switched to profile: ${activeProfile.display_name}`
+      );
     }
   });
 
@@ -185,7 +224,7 @@ async function bootstrapApp() {
       return;
     }
     try {
-      state.teardownActiveMedia();
+      resetAllForProfileSwitch();
       const created = await createProfile({
         display_name: displayName,
         preferred_language: newProfileLang.value,
@@ -195,18 +234,28 @@ async function bootstrapApp() {
       newProfileBio.value = "";
       newProfilePanel.classList.add("hidden");
       await reloadProfiles(created.id);
-      state.notifyStatus(`Created & selected profile: ${created.display_name}`);
+      state.notifyStatus(
+        `नई प्रोफ़ाइल तैयार व चुनी गई · Created & selected profile: ${created.display_name}`
+      );
     } catch (err) {
-      state.notifyStatus(`Failed to create profile: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Failed to create profile."),
+        true
+      );
     }
   });
 
   try {
     const health = await fetchHealth();
     await reloadProfiles();
-    state.notifyStatus(`Backend ${health.status} (v${health.version}) — Ready`);
+    state.notifyStatus(
+      `स्वागत है — सेवा तैयार है · Backend ${health.status} (v${health.version}) — Ready`
+    );
   } catch (err) {
-    state.notifyStatus(`Startup error: ${err.message}`, true);
+    state.notifyStatus(
+      formatFriendlyError(err?.code, err?.message || "Startup error."),
+      true
+    );
   }
 }
 

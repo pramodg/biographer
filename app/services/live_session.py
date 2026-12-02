@@ -499,7 +499,10 @@ class LiveSessionService:
             if turns:
                 latest_affect = turns[-1].affect_tag
 
-        if latest_affect != "grief_loss":
+        has_user_turn = any(t.role == "user" and t.text.strip() for t in turns)
+        if latest_affect != "grief_loss" and (
+            not has_user_turn or latest_affect == "neutral_detail"
+        ):
             for mem in memories:
                 if (
                     mem.status in ("active", "explored")
@@ -644,10 +647,16 @@ class LiveSessionService:
                 f"Session '{session_id}' was not found.",
             )
         if session.status != "active":
+            if session.status == "paused":
+                raise BiographerAppError(
+                    409,
+                    "SESSION_PAUSED",
+                    "This conversation is currently paused — please tap Resume before continuing (SESSION_PAUSED).",
+                )
             raise BiographerAppError(
                 409,
-                "SESSION_PAUSED" if session.status == "paused" else "SESSION_COMPLETED",
-                f"Session '{session_id}' is not active.",
+                "SESSION_COMPLETED",
+                "This conversation is already completed — please start a new session to continue (SESSION_COMPLETED).",
             )
 
         prior_turns = detail.turns
@@ -665,12 +674,15 @@ class LiveSessionService:
             user_script_mode = self.language.detect_script_mode(clean_user, requested_lang)
             user_affect = self.language.classify_affect(clean_user)
             all_memories = self.memory.list_memories(profile_id)
+            preview_memories = self.memory.preview_turn_memories(
+                profile_id, session_id, clean_user, user_affect
+            )
             assistant_text = self._local_engine.compose_reply(
                 user_text=clean_user,
                 user_script_mode=user_script_mode,
                 requested_lang=requested_lang,
                 affect_tag=user_affect,
-                extracted_memories=[],
+                extracted_memories=preview_memories,
                 all_memories=all_memories,
                 prior_turns=prior_turns,
                 session=session,
@@ -747,7 +759,8 @@ class LiveSessionService:
                 return False
             except Exception as exc:  # pragma: no cover - defensive secret scrub
                 safe_msg = redact_secrets(
-                    f"Failed to persist live turn: {exc}", runtime.extra_secrets
+                    f"Could not save this conversation turn just now ({exc}). Please try again (TURN_COMMIT_FAILED).",
+                    runtime.extra_secrets,
                 )
                 logger.warning("Live turn commit failed: %s", safe_msg)
                 await self._send_json(
@@ -1100,23 +1113,28 @@ class LiveSessionService:
         adapter = create_live_provider_adapter(runtime.provider, transport, self.config)
         runtime.adapter = adapter
 
-        if isinstance(adapter, GeminiLiveAdapter):
-            conn = await adapter.open_session(
-                api_key=runtime.resolved_api_key or "",
-                model=runtime.model,
-                system_instruction=runtime.system_instructions,
-                voice=runtime.voice,
-                base_url=runtime.resolved_base_url,
-            )
-        else:
-            assert isinstance(adapter, OpenAIRealtimeAdapter)
-            conn = await adapter.open_session(
-                api_key=runtime.resolved_api_key or "",
-                model=runtime.model,
-                instructions=runtime.system_instructions,
-                voice=runtime.voice,
-                base_url=runtime.resolved_base_url,
-            )
+        try:
+            if isinstance(adapter, GeminiLiveAdapter):
+                conn = await adapter.open_session(
+                    api_key=runtime.resolved_api_key or "",
+                    model=runtime.model,
+                    system_instruction=runtime.system_instructions,
+                    voice=runtime.voice,
+                    base_url=runtime.resolved_base_url,
+                )
+            else:
+                assert isinstance(adapter, OpenAIRealtimeAdapter)
+                conn = await adapter.open_session(
+                    api_key=runtime.resolved_api_key or "",
+                    model=runtime.model,
+                    instructions=runtime.system_instructions,
+                    voice=runtime.voice,
+                    base_url=runtime.resolved_base_url,
+                )
+        except Exception:
+            runtime.adapter = None
+            runtime.upstream_conn = None
+            raise
 
         runtime.upstream_conn = conn
         runtime.cloud_reader_task = asyncio.create_task(
@@ -1203,7 +1221,8 @@ class LiveSessionService:
         except Exception as exc:
             if not runtime.disconnected:
                 safe_msg = redact_secrets(
-                    f"Live upstream stream failed: {exc}", runtime.extra_secrets
+                    f"The live voice provider connection was interrupted ({exc}). You can continue in Local mode or try again (LLM_UPSTREAM_ERROR).",
+                    runtime.extra_secrets,
                 )
                 logger.warning("Cloud upstream loop error: %s", safe_msg)
                 await self._send_json(
@@ -1509,17 +1528,58 @@ class LiveSessionService:
                     runtime=runtime,
                 )
 
+    async def _handle_cloud_send_failure(
+        self,
+        runtime: _LiveSessionRuntime,
+        *,
+        code: str,
+        message: str,
+    ) -> None:
+        conn = runtime.upstream_conn
+        reader_task = runtime.cloud_reader_task
+        runtime.upstream_conn = None
+        runtime.adapter = None
+        runtime.cloud_reader_task = None
+        runtime.active_cloud_response_id = None
+        runtime.cancelling_cloud_response_id = None
+        runtime.cloud_user_transcript_buf = ""
+        runtime.cloud_assistant_transcript_buf = ""
+        runtime.cloud_sent_audio_delta = False
+
+        if reader_task is not None:
+            if not reader_task.done():
+                reader_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await reader_task
+
+        if conn is not None:
+            with suppress(Exception):
+                await conn.close()
+
+        safe_msg = redact_secrets(message, runtime.extra_secrets)
+        if code and code not in safe_msg:
+            safe_msg = f"{safe_msg} ({code})"
+        logger.warning("Cloud live send error (%s): %s", code, safe_msg)
+        if not runtime.disconnected:
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(code=code, message=safe_msg),
+                runtime=runtime,
+            )
+
     async def _handle_client_text_input(
         self, runtime: _LiveSessionRuntime, payload: LiveTextInputPayload
     ) -> None:
         if runtime.session_status != "active":
             code = "SESSION_COMPLETED" if runtime.session_status == "completed" else "SESSION_PAUSED"
+            msg = (
+                "This conversation is already completed — please start a new session to continue (SESSION_COMPLETED)."
+                if runtime.session_status == "completed"
+                else "This conversation is paused — tap Resume whenever you are ready to continue (SESSION_PAUSED)."
+            )
             await self._send_json(
                 runtime.websocket,
-                build_error_event(
-                    code=code,
-                    message=f"Session '{runtime.session_id}' is not active.",
-                ),
+                build_error_event(code=code, message=msg),
                 runtime=runtime,
             )
             return
@@ -1582,18 +1642,40 @@ class LiveSessionService:
             return
 
         # Cloud provider
-        if runtime.adapter is None or runtime.upstream_conn is None:
-            await self._open_cloud_upstream(runtime)
-        if runtime.session_status != "active" or runtime.disconnected:
-            return
-        runtime.pending_user.append_text(clean_text, "none")
-        if isinstance(runtime.adapter, GeminiLiveAdapter):
-            await runtime.adapter.send_text(
-                runtime.upstream_conn, clean_text, turn_complete=True
+        prev_text = runtime.pending_user.text
+        prev_audio_id = runtime.pending_user.audio_id
+        prev_status = runtime.pending_user.transcript_status
+        try:
+            if runtime.adapter is None or runtime.upstream_conn is None:
+                await self._open_cloud_upstream(runtime)
+            if runtime.session_status != "active" or runtime.disconnected:
+                return
+            runtime.pending_user.append_text(clean_text, "none")
+            if isinstance(runtime.adapter, GeminiLiveAdapter):
+                await runtime.adapter.send_text(
+                    runtime.upstream_conn, clean_text, turn_complete=True
+                )
+            elif isinstance(runtime.adapter, OpenAIRealtimeAdapter):
+                await runtime.adapter.send_text(
+                    runtime.upstream_conn, clean_text, create_response=True
+                )
+        except BiographerAppError as exc:
+            runtime.pending_user.text = prev_text
+            runtime.pending_user.audio_id = prev_audio_id
+            runtime.pending_user.transcript_status = prev_status
+            await self._handle_cloud_send_failure(
+                runtime,
+                code=exc.code,
+                message=exc.message,
             )
-        elif isinstance(runtime.adapter, OpenAIRealtimeAdapter):
-            await runtime.adapter.send_text(
-                runtime.upstream_conn, clean_text, create_response=True
+        except Exception as exc:
+            runtime.pending_user.text = prev_text
+            runtime.pending_user.audio_id = prev_audio_id
+            runtime.pending_user.transcript_status = prev_status
+            await self._handle_cloud_send_failure(
+                runtime,
+                code="LLM_UPSTREAM_ERROR",
+                message=f"Could not send your message to the cloud voice service ({exc}). You can continue in Local mode or try again.",
             )
 
     async def _handle_client_input_commit(
@@ -1604,12 +1686,14 @@ class LiveSessionService:
             runtime.final_captions.clear()
             runtime.interim_caption = ""
             code = "SESSION_COMPLETED" if runtime.session_status == "completed" else "SESSION_PAUSED"
+            msg = (
+                "This conversation is already completed — please start a new session to continue (SESSION_COMPLETED)."
+                if runtime.session_status == "completed"
+                else "This conversation is paused — tap Resume whenever you are ready to continue (SESSION_PAUSED)."
+            )
             await self._send_json(
                 runtime.websocket,
-                build_error_event(
-                    code=code,
-                    message=f"Session '{runtime.session_id}' is not active.",
-                ),
+                build_error_event(code=code, message=msg),
                 runtime=runtime,
             )
             return
@@ -1641,7 +1725,14 @@ class LiveSessionService:
                     # Ignore transient < 320ms clicks/beeps (AC-2 / INV-5)
                     return
                 audio_id = None
-                transcript_status: TranscriptStatus = "none"
+                transcript_status: TranscriptStatus = (
+                    "user_edited" if hint_text else "browser_caption"
+                )
+                await self._send_json(
+                    runtime.websocket,
+                    build_user_transcript_event(text=user_text, is_final=True),
+                    runtime=runtime,
+                )
             else:
                 wav_bytes = _build_wav_bytes(
                     pcm_bytes[:even_len],
@@ -1671,7 +1762,9 @@ class LiveSessionService:
                     return
                 audio_id = asset.id
                 if user_text:
-                    transcript_status = "browser_caption"
+                    transcript_status = (
+                        "user_edited" if hint_text else "browser_caption"
+                    )
                     await self._send_json(
                         runtime.websocket,
                         build_user_transcript_event(text=user_text, is_final=True),
@@ -1939,7 +2032,7 @@ class LiveSessionService:
                 websocket,
                 build_error_event(
                     code="WS_QUERY_SECRET_FORBIDDEN",
-                    message="API keys and tokens must not be passed in WebSocket query strings.",
+                    message="For your security, API keys cannot be passed in the connection address (WS_QUERY_SECRET_FORBIDDEN).",
                 ),
             )
             await self._close_ws(websocket, code=4401, reason="Query secret forbidden")
@@ -2010,7 +2103,7 @@ class LiveSessionService:
             parsed_start = parse_live_client_event(raw_obj)
         except ValidationError as exc:
             safe_msg = redact_secrets(
-                f"Invalid session.start payload: {exc.errors()[0].get('msg', 'validation failed')}",
+                f"Could not start the voice session cleanly ({exc.errors()[0].get('msg', 'validation failed')}). Please reconnect and try again (SESSION_START_REQUIRED).",
                 pre_secrets,
             )
             await self._send_json(
@@ -2115,7 +2208,7 @@ class LiveSessionService:
                 build_error_event(
                     code="UNSUPPORTED_LIVE_PROVIDER",
                     message=redact_secrets(
-                        "Provider 'anthropic' does not support live realtime audio streaming.",
+                        "Anthropic does not support live realtime voice streaming — please use Text & Voice Clip or switch provider in Settings (UNSUPPORTED_LIVE_PROVIDER).",
                         extra_secrets,
                     ),
                 ),
@@ -2148,7 +2241,7 @@ class LiveSessionService:
                     websocket,
                     build_error_event(
                         code="LLM_AUTH_ERROR",
-                        message=f"API key is required for live provider '{resolved_provider}'.",
+                        message=f"An API key is needed for '{resolved_provider}' — please check Settings or switch to Local mode (LLM_AUTH_ERROR).",
                     ),
                 )
                 await self._close_ws(websocket, code=4401, reason="LLM_AUTH_ERROR")
@@ -2435,7 +2528,20 @@ class LiveSessionService:
                             if len(runtime.pcm_buffer) + len(raw_bytes) <= max_pcm_cap:
                                 runtime.pcm_buffer.extend(raw_bytes)
                         elif runtime.adapter is not None and runtime.upstream_conn is not None:
-                            await runtime.adapter.send_audio(runtime.upstream_conn, raw_bytes)
+                            try:
+                                await runtime.adapter.send_audio(runtime.upstream_conn, raw_bytes)
+                            except BiographerAppError as exc:
+                                await self._handle_cloud_send_failure(
+                                    runtime,
+                                    code=exc.code,
+                                    message=exc.message,
+                                )
+                            except Exception as exc:
+                                await self._handle_cloud_send_failure(
+                                    runtime,
+                                    code="LLM_UPSTREAM_ERROR",
+                                    message=f"Could not send live audio to the cloud voice service ({exc}). You can continue in Local mode or try again.",
+                                )
                         continue
 
                     raw_text = msg.get("text")

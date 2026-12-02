@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Biographer — Hinglish &amp; Hindi AI Life Story Studio</title>
+    <title>Biographer — जीवनी और यादों की किताब · Life Story Studio</title>
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%239d4e2b'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='36' fill='white'%3E%E0%A4%85%3C/text%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23A93F21'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='36' fill='white'%3E%E0%A4%85%3C/text%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/static/css/styles.css" />
   </head>
@@ -16,47 +16,83 @@
         <div class="brand-mark" aria-hidden="true">अ</div>
         <div>
           <h1>Biographer</h1>
-          <p class="subtitle">Hinglish &amp; Hindi AI Life Story Studio</p>
+          <p class="subtitle">जीवनी और यादों की किताब · Hinglish &amp; Hindi Studio</p>
         </div>
       </div>
 
-      <div class="profile-bar">
-        <label for="profile-select">Storyteller</label>
-        <select id="profile-select" aria-label="Active Profile"></select>
-        <button id="new-profile-btn" type="button" class="btn-secondary">+ New Profile</button>
+      <div class="topbar-actions">
+        <div class="text-scale-group" role="group" aria-label="अक्षर का आकार · Text Size">
+          <span class="text-scale-label">अक्षर · Text</span>
+          <button
+            id="text-scale-normal"
+            type="button"
+            class="btn-ghost text-scale-btn active"
+            data-text-scale="normal"
+            aria-pressed="true"
+            aria-label="सामान्य अक्षर · Normal text size (18px)"
+          >
+            A
+          </button>
+          <button
+            id="text-scale-large"
+            type="button"
+            class="btn-ghost text-scale-btn"
+            data-text-scale="large"
+            aria-pressed="false"
+            aria-label="बड़े अक्षर · Large text size (21px)"
+          >
+            A+
+          </button>
+          <button
+            id="text-scale-xlarge"
+            type="button"
+            class="btn-ghost text-scale-btn"
+            data-text-scale="xlarge"
+            aria-pressed="false"
+            aria-label="सबसे बड़े अक्षर · Extra-large text size (24px)"
+          >
+            A++
+          </button>
+        </div>
+
+        <div class="profile-bar">
+          <label for="profile-select">कहानीकार · Storyteller</label>
+          <select id="profile-select" aria-label="Active Profile"></select>
+          <button id="new-profile-btn" type="button" class="btn-secondary">+ नया नाम · New Profile</button>
+        </div>
       </div>
     </header>
 
     <section id="new-profile-panel" class="new-profile-panel hidden" aria-label="Create New Profile">
       <form id="new-profile-form" class="inline-form">
         <div class="field-group">
-          <label for="new-profile-name">Display Name</label>
-          <input id="new-profile-name" type="text" required maxlength="120" placeholder="e.g., Meera Devi" />
+          <label for="new-profile-name">नाम · Display Name</label>
+          <input id="new-profile-name" type="text" required maxlength="120" placeholder="जैसे: मीरा देवी · e.g. Meera Devi" />
         </div>
         <div class="field-group">
-          <label for="new-profile-lang">Preferred Language</label>
+          <label for="new-profile-lang">पसंदीदा भाषा · Preferred Language</label>
           <select id="new-profile-lang">
-            <option value="auto">Auto / Code-Mixed</option>
+            <option value="auto">Auto (Hindi &amp; Hinglish)</option>
             <option value="hinglish">Hinglish (Roman)</option>
             <option value="hindi">Hindi (देवनागरी)</option>
           </select>
         </div>
         <div class="field-group field-grow">
-          <label for="new-profile-bio">Bio Note (optional)</label>
-          <input id="new-profile-bio" type="text" maxlength="1000" placeholder="Short context about storyteller" />
+          <label for="new-profile-bio">संक्षिप्त परिचय (वैकल्पिक) · Bio Note</label>
+          <input id="new-profile-bio" type="text" maxlength="1000" placeholder="कहानीकार के बारे में संक्षिप्त जानकारी · Short context" />
         </div>
         <div class="form-actions">
-          <button type="submit" class="btn-primary">Create Profile</button>
-          <button id="cancel-new-profile-btn" type="button" class="btn-ghost">Cancel</button>
+          <button type="submit" class="btn-primary">प्रोफ़ाइल बनाएं · Create Profile</button>
+          <button id="cancel-new-profile-btn" type="button" class="btn-ghost">रद्द करें · Cancel</button>
         </div>
       </form>
     </section>
 
     <nav class="tab-nav" aria-label="Primary Views">
-      <button type="button" class="tab-btn active" data-tab="interview">Interview Studio</button>
-      <button type="button" class="tab-btn" data-tab="book">Book &amp; Timeline</button>
-      <button type="button" class="tab-btn" data-tab="memory">Memory &amp; Goals</button>
-      <button type="button" class="tab-btn" data-tab="settings">Settings</button>
+      <button type="button" class="tab-btn active" data-tab="interview">बातचीत · Interview</button>
+      <button type="button" class="tab-btn" data-tab="book">किताब · Book</button>
+      <button type="button" class="tab-btn" data-tab="memory">यादें · Memory</button>
+      <button type="button" class="tab-btn" data-tab="settings">सेटिंग · Settings</button>
     </nav>
 
     <main id="app-main" class="app-main">
