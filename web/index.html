@@ -4,20 +4,53 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Biographer — Hinglish &amp; Hindi AI Life Story Studio</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%239d4e2b'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='36' fill='white'%3E%E0%A4%85%3C/text%3E%3C/svg%3E"
+    />
     <link rel="stylesheet" href="/static/css/styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
-        <h1>Biographer</h1>
-        <p class="subtitle">Hinglish &amp; Hindi AI Life Story Studio</p>
+        <div class="brand-mark" aria-hidden="true">अ</div>
+        <div>
+          <h1>Biographer</h1>
+          <p class="subtitle">Hinglish &amp; Hindi AI Life Story Studio</p>
+        </div>
       </div>
+
       <div class="profile-bar">
-        <label for="profile-select">Profile</label>
+        <label for="profile-select">Storyteller</label>
         <select id="profile-select" aria-label="Active Profile"></select>
         <button id="new-profile-btn" type="button" class="btn-secondary">+ New Profile</button>
       </div>
     </header>
+
+    <section id="new-profile-panel" class="new-profile-panel hidden" aria-label="Create New Profile">
+      <form id="new-profile-form" class="inline-form">
+        <div class="field-group">
+          <label for="new-profile-name">Display Name</label>
+          <input id="new-profile-name" type="text" required maxlength="120" placeholder="e.g., Meera Devi" />
+        </div>
+        <div class="field-group">
+          <label for="new-profile-lang">Preferred Language</label>
+          <select id="new-profile-lang">
+            <option value="auto">Auto / Code-Mixed</option>
+            <option value="hinglish">Hinglish (Roman)</option>
+            <option value="hindi">Hindi (देवनागरी)</option>
+          </select>
+        </div>
+        <div class="field-group field-grow">
+          <label for="new-profile-bio">Bio Note (optional)</label>
+          <input id="new-profile-bio" type="text" maxlength="1000" placeholder="Short context about storyteller" />
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn-primary">Create Profile</button>
+          <button id="cancel-new-profile-btn" type="button" class="btn-ghost">Cancel</button>
+        </div>
+      </form>
+    </section>
 
     <nav class="tab-nav" aria-label="Primary Views">
       <button type="button" class="tab-btn active" data-tab="interview">Interview Studio</button>
@@ -33,7 +66,7 @@
       <section id="view-settings" class="tab-panel"></section>
     </main>
 
-    <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
+    <footer id="status-banner" class="status-banner" role="status" aria-live="polite"></footer>
     <script type="module" src="/static/js/app.js"></script>
   </body>
 </html>
