@@ -1353,5 +1353,11 @@ export function mountBookView(container, state) {
     }
   }
 
-  return { refresh };
+  return {
+    refresh,
+    // [A-TEAM-STUB:M7]
+    teardownMedia() {},
+    // [A-TEAM-STUB:M7]
+    resetForProfileSwitch() {},
+  };
 }

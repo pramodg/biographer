@@ -195,6 +195,13 @@ class MemoryServiceProtocol(Protocol):
         text: str,
         affect_tag: AffectTag,
     ) -> list[MemoryItemOut]: ...
+    def preview_turn_memories(
+        self,
+        profile_id: str,
+        session_id: str,
+        text: str,
+        affect_tag: AffectTag,
+    ) -> list[MemoryItemOut]: ...
     def plan_next_session(self, profile_id: str) -> SessionGoalPlanOut: ...
 
 
@@ -292,6 +299,7 @@ class LiveUpstreamTransport(Protocol):
         connect_timeout: float = 10.0,
         idle_timeout: float = 60.0,
         extra_secrets: Iterable[str] = (),
+        provider: str | None = None,
     ) -> LiveUpstreamConnection: ...
 
 

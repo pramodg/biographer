@@ -1292,5 +1292,7 @@ export function mountInterviewView(container, state) {
     refreshSettings: refreshSettingsState,
     startFocusedSession,
     teardownLive,
+    // [A-TEAM-STUB:M6]
+    resetForProfileSwitch() {},
   };
 }

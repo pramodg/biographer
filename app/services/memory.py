@@ -1228,6 +1228,17 @@ class MemoryService:
 
                 return upserted
 
+    def preview_turn_memories(
+        self,
+        profile_id: str,
+        session_id: str,
+        text: str,
+        affect_tag: AffectTag,
+    ) -> list[MemoryItemOut]:
+        # [A-TEAM-STUB:M1] Read-only candidate memory preview (implemented in Wave 1 M1)
+        _ = (profile_id, session_id, text, affect_tag)
+        return []
+
     def plan_next_session(self, profile_id: str) -> SessionGoalPlanOut:
         with closing(get_connection(self.config.db_path)) as conn:
             profile_row = self._ensure_profile_exists(conn, profile_id)

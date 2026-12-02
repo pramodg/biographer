@@ -302,13 +302,32 @@ export function createAudioController() {
     }
   }
 
+  // [A-TEAM-STUB:M4]
+  function abortRecording() {
+    stopTracks();
+    stopRecognition();
+  }
+
+  // [A-TEAM-STUB:M4]
+  function stopAllAudio() {
+    abortRecording();
+  }
+
+  // [A-TEAM-STUB:M4]
+  function speakQueue(_segments, _hints = {}, _callbacks = {}) {
+    return false;
+  }
+
   return {
     isSupported,
     isRecording,
     isSpeechRecognitionSupported,
     startRecording,
     stopRecording,
+    abortRecording,
+    stopAllAudio,
     speakText,
+    speakQueue,
     hasVoicesReady,
     getVoices,
     onVoicesChanged,
