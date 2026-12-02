@@ -479,6 +479,7 @@ export function createLiveSessionClient(options = {}) {
   let currentSessionId = null;
   let currentServerResponseId = null;
   let serverSpeaking = false;
+  let openingExpectsPlayback = false;
   let isMuted = false;
   let micAvailable = false;
   let bargeInCount = 0;
@@ -1123,7 +1124,12 @@ export function createLiveSessionClient(options = {}) {
     }
     const type = msg.type;
     if (type === "session.ready") {
-      clientState = msg.status === "paused" ? "paused" : "listening";
+      if (msg.status === "paused") {
+        openingExpectsPlayback = false;
+        clientState = "paused";
+      } else {
+        clientState = openingExpectsPlayback ? "greeting_and_chatting" : "listening";
+      }
       options.onSessionReady?.(msg);
       return;
     }
@@ -1133,6 +1139,7 @@ export function createLiveSessionClient(options = {}) {
       }
       clientState = msg.state || clientState;
       if (msg.state === "assistant_speaking") {
+        openingExpectsPlayback = false;
         serverSpeaking = true;
         lastPlaybackActiveAt = performance.now();
       } else if (
@@ -1140,6 +1147,7 @@ export function createLiveSessionClient(options = {}) {
         msg.state === "idle" ||
         msg.state === "paused"
       ) {
+        openingExpectsPlayback = false;
         serverSpeaking = false;
         lastPlaybackActiveAt = performance.now();
       }
@@ -1216,6 +1224,7 @@ export function createLiveSessionClient(options = {}) {
       return;
     }
     if (type === "session.paused") {
+      openingExpectsPlayback = false;
       clientState = "paused";
       serverSpeaking = false;
       if (pcmPlayer) {
@@ -1226,6 +1235,7 @@ export function createLiveSessionClient(options = {}) {
       return;
     }
     if (type === "session.resumed") {
+      openingExpectsPlayback = false;
       clientState = "listening";
       options.onSessionResumed?.(msg);
       return;
@@ -1282,6 +1292,7 @@ export function createLiveSessionClient(options = {}) {
     currentProfileId = null;
     currentServerResponseId = null;
     serverSpeaking = false;
+    openingExpectsPlayback = false;
     lastPlaybackActiveAt = 0;
     resetVadCounters();
     if (cancelPendingConnect) {
@@ -1320,6 +1331,8 @@ export function createLiveSessionClient(options = {}) {
     currentSessionId = sessionId;
     currentProfileId = profileId;
     isMuted = false;
+    openingExpectsPlayback =
+      action === "greeting" || action === "resume" || Boolean(speakRecapTurnId);
     cancelledResponseIds.clear();
     cancelledOrder.length = 0;
     clientState = "connecting";
