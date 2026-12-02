@@ -22,7 +22,6 @@ def list_memories(
     item_type: str | None = Query(default=None),
     item_status: str | None = Query(default=None, alias="status"),
 ) -> MemoryListOut:
-    # [A-TEAM-STUB:M4-memory]
     items = request.app.state.container.memory.list_memories(
         profile_id=profile_id,
         item_type=item_type,
@@ -39,7 +38,6 @@ def list_memories(
 def create_memory(
     request: Request, profile_id: str, payload: MemoryItemCreate
 ) -> MemoryItemOut:
-    # [A-TEAM-STUB:M4-memory]
     return request.app.state.container.memory.create_memory(profile_id, payload)
 
 
@@ -47,7 +45,6 @@ def create_memory(
 def update_memory(
     request: Request, profile_id: str, item_id: str, payload: MemoryItemUpdate
 ) -> MemoryItemOut:
-    # [A-TEAM-STUB:M4-memory]
     return request.app.state.container.memory.update_memory(profile_id, item_id, payload)
 
 
@@ -56,12 +53,10 @@ def update_memory(
     status_code=status.HTTP_204_NO_CONTENT,
 )
 def delete_memory(request: Request, profile_id: str, item_id: str) -> Response:
-    # [A-TEAM-STUB:M4-memory]
     request.app.state.container.memory.delete_memory(profile_id, item_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/profiles/{profile_id}/next-session-preview", response_model=SessionGoalPlanOut)
 def get_next_session_preview(request: Request, profile_id: str) -> SessionGoalPlanOut:
-    # [A-TEAM-STUB:M4-memory]
     return request.app.state.container.memory.plan_next_session(profile_id)

@@ -2,16 +2,433 @@
 
 from __future__ import annotations
 
+import json
+import re
+import sqlite3
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+from typing import Any
+
 from app.config import AppConfig
+from app.db.schema import begin_immediate, get_connection
 from app.schemas.api import (
     AffectTag,
     BiographerAppError,
+    LifeEra,
     MemoryItemCreate,
     MemoryItemOut,
+    MemoryItemType,
     MemoryItemUpdate,
+    MemoryStatus,
     SessionGoalPlanOut,
 )
 from app.services.interfaces import LanguageServiceProtocol
+
+_VALID_ITEM_TYPES: frozenset[str] = frozenset(
+    {"person", "place", "era", "theme", "sensory_cue", "open_thread", "style_pref"}
+)
+_VALID_STATUSES: frozenset[str] = frozenset(
+    {"active", "explored", "resolved", "deferred", "archived"}
+)
+
+_TOKEN_SCAN_RE = re.compile(
+    r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+|[A-Za-z0-9]+"
+)
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_YEAR_RE = re.compile(r"\b(19[3-9]\d|20[0-2]\d)\b")
+_SAFE_KEY_RE = re.compile(r"^[a-z0-9_:-]+$")
+
+_GRAMMATICAL_JOINERS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "at",
+        "aur",
+        "for",
+        "from",
+        "hai",
+        "hain",
+        "in",
+        "ka",
+        "ke",
+        "kee",
+        "ki",
+        "ko",
+        "me",
+        "mein",
+        "of",
+        "on",
+        "par",
+        "se",
+        "tha",
+        "the",
+        "thi",
+        "to",
+        "with",
+    }
+)
+
+_AFFECT_TO_VALENCE: dict[AffectTag, str] = {
+    "nostalgia_warm": "warm",
+    "grief_loss": "tender_grief",
+    "struggle_conflict": "resilient_struggle",
+    "pride_milestone": "proud",
+    "hesitant_skip": "guarded",
+    "neutral_detail": "neutral",
+}
+
+# Canonical trigger tokens matched against LanguageService.build_search_aliases(token)
+_PERSON_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "nani",
+        "nana",
+        "dadi",
+        "dada",
+        "maa",
+        "ma",
+        "mata",
+        "mataji",
+        "ammi",
+        "mother",
+        "mom",
+        "papa",
+        "pita",
+        "pitaji",
+        "abbu",
+        "father",
+        "dad",
+        "bhai",
+        "bhaiya",
+        "brother",
+        "behen",
+        "bahan",
+        "didi",
+        "sister",
+        "chacha",
+        "chachi",
+        "mama",
+        "mami",
+        "mausi",
+        "bua",
+        "beta",
+        "beti",
+        "dost",
+        "yaar",
+        "mitra",
+        "friend",
+        "saheli",
+        "guru",
+        "teacher",
+        "parivar",
+        "family",
+        "pati",
+        "patni",
+        "husband",
+        "wife",
+    }
+)
+
+_PLACE_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "lucknow",
+        "lakhnau",
+        "delhi",
+        "dilli",
+        "mumbai",
+        "bombay",
+        "kolkata",
+        "calcutta",
+        "varanasi",
+        "banaras",
+        "kashi",
+        "prayagraj",
+        "allahabad",
+        "jaipur",
+        "patna",
+        "kanpur",
+        "agra",
+        "bhopal",
+        "pune",
+        "indore",
+        "chandigarh",
+        "amritsar",
+        "shimla",
+        "dehradun",
+        "nainital",
+        "ayodhya",
+        "mathura",
+        "haridwar",
+        "rishikesh",
+        "meerut",
+        "aligarh",
+        "gorakhpur",
+        "bharat",
+        "india",
+        "hyderabad",
+        "bengaluru",
+        "bangalore",
+        "chennai",
+        "ahmedabad",
+        "surat",
+        "nagpur",
+        "udaipur",
+        "jodhpur",
+        "gaon",
+        "gaav",
+        "village",
+        "mohalla",
+        "aangan",
+        "angan",
+        "school",
+        "college",
+        "hospital",
+        "aspatal",
+        "mandir",
+        "masjid",
+        "bazaar",
+        "bazar",
+        "bagicha",
+        "bageecha",
+        "baag",
+        "nadi",
+        "ganga",
+        "shahar",
+        "shehar",
+        "hostel",
+    }
+)
+
+_ERA_TRIGGER_MAP: dict[str, LifeEra] = {
+    "bachpan": "bachpan",
+    "childhood": "bachpan",
+    "jawani": "youth",
+    "jawaani": "youth",
+    "youth": "youth",
+    "college": "youth",
+    "hostel": "youth",
+    "university": "youth",
+    "yuva": "youth",
+    "naukri": "career",
+    "nokri": "career",
+    "career": "career",
+    "job": "career",
+    "office": "career",
+    "business": "career",
+    "factory": "career",
+    "company": "career",
+    "shadi": "family",
+    "shaadi": "family",
+    "vivah": "family",
+    "wedding": "family",
+    "parivar": "family",
+    "family": "family",
+    "safalta": "milestones",
+    "award": "milestones",
+    "medal": "milestones",
+    "graduation": "milestones",
+    "degree": "milestones",
+    "promotion": "milestones",
+    "garv": "milestones",
+    "zindagi": "reflections",
+    "jindagi": "reflections",
+    "safar": "reflections",
+    "umeed": "reflections",
+}
+
+_SENSORY_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "aam",
+        "mango",
+        "chai",
+        "mithai",
+        "mithaai",
+        "laddu",
+        "laddoo",
+        "kheer",
+        "jalebi",
+        "roti",
+        "khushbu",
+        "khushboo",
+        "barish",
+        "baarish",
+        "rain",
+        "garmi",
+        "garmiyon",
+        "summer",
+        "sardi",
+        "winter",
+        "sawan",
+        "saavan",
+        "ped",
+        "hansi",
+        "mehak",
+        "lori",
+        "jhoola",
+        "chitthi",
+        "kitab",
+        "kitaab",
+        "diwali",
+        "holi",
+        "eid",
+    }
+)
+
+_THEME_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "mehnat",
+        "sangharsh",
+        "struggle",
+        "safalta",
+        "pyar",
+        "pyaar",
+        "yaad",
+        "yaadein",
+        "tyohar",
+        "kahani",
+        "kahaniyan",
+        "chhutti",
+        "chutti",
+        "dosti",
+        "yaari",
+        "shiksha",
+        "padhai",
+        "garv",
+        "dard",
+        "dukh",
+        "maut",
+        "naukri",
+    }
+)
+
+_PROPER_NON_ENTITY_WORDS: frozenset[str] = frozenset(
+    {
+        "aaj",
+        "aap",
+        "apne",
+        "apni",
+        "aur",
+        "bachpan",
+        "bahut",
+        "bharat",
+        "chhutti",
+        "dost",
+        "family",
+        "friday",
+        "garmi",
+        "ghar",
+        "hindi",
+        "hinglish",
+        "india",
+        "is",
+        "jab",
+        "jawani",
+        "kal",
+        "kuch",
+        "main",
+        "mein",
+        "mera",
+        "mere",
+        "meri",
+        "monday",
+        "mujhe",
+        "namaste",
+        "naukri",
+        "par",
+        "parivar",
+        "phir",
+        "purane",
+        "sardi",
+        "saturday",
+        "school",
+        "sunday",
+        "tab",
+        "thursday",
+        "tuesday",
+        "unka",
+        "unke",
+        "unki",
+        "wednesday",
+        "yah",
+        "yahan",
+        "आज",
+        "आप",
+        "और",
+        "कुछ",
+        "गर्मी",
+        "घर",
+        "जब",
+        "तब",
+        "दोस्त",
+        "नमस्ते",
+        "परिवार",
+        "फिर",
+        "बचपन",
+        "बहुत",
+        "मेरा",
+        "मेरी",
+        "मेरे",
+        "मैं",
+        "यहाँ",
+        "यह",
+        "सर्दी",
+        "हाँ",
+        "हम",
+    }
+)
+
+_LATIN_PERSON_AFTER_RE = re.compile(
+    r"\b([A-Z][a-z]{2,20})\s+(?:ji|uncle|aunty|auntie|sir|madam|bhai|bhaiya|didi|chacha|mama|baba)\b"
+)
+_LATIN_PERSON_BEFORE_RE = re.compile(
+    r"\b(?:dost|friend|saheli|guru|teacher|mentor)\s+([A-Z][a-z]{2,20})\b",
+    flags=re.IGNORECASE,
+)
+_DEVA_PERSON_AFTER_RE = re.compile(
+    r"([\u0900-\u097F]{2,20})\s+(?:जी|अंकल|आंटी|भाई|भैया|दीदी|चाचा|मामा|बाबा)"
+)
+_DEVA_PERSON_BEFORE_RE = re.compile(
+    r"(?:दोस्त|मित्र|सहेली|गुरु)\s+([\u0900-\u097F]{2,20})"
+)
+
+_LATIN_PLACE_AFTER_RE = re.compile(
+    r"\b([A-Z][a-z]{2,24})\s+(?:mein|me|se|city|town|village)\b"
+)
+_LATIN_PLACE_BEFORE_RE = re.compile(
+    r"\b(?:in|from|at)\s+([A-Z][a-z]{2,24})\b"
+)
+_DEVA_PLACE_AFTER_RE = re.compile(
+    r"([\u0900-\u097F]{2,24})\s+(?:में|से|शहर|गाँव|गांव)"
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _safe_json_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed if isinstance(x, str) and x.strip()]
+    except (ValueError, TypeError):
+        pass
+    return []
+
+
+def _safe_json_dict(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, TypeError):
+        pass
+    return {}
 
 
 class MemoryService:
@@ -25,36 +442,667 @@ class MemoryService:
         self.config = config
         self.language = language
 
+    @staticmethod
+    def _ensure_profile_exists(conn: sqlite3.Connection, profile_id: str) -> sqlite3.Row:
+        row = conn.execute(
+            """
+            SELECT id, display_name, preferred_language, bio_note
+            FROM profiles
+            WHERE id = ?
+            """,
+            (profile_id,),
+        ).fetchone()
+        if row is None:
+            raise BiographerAppError(
+                404,
+                "PROFILE_NOT_FOUND",
+                f"Profile '{profile_id}' was not found.",
+            )
+        return row
+
+    @staticmethod
+    def _row_to_memory(row: sqlite3.Row) -> MemoryItemOut:
+        return MemoryItemOut(
+            id=row["id"],
+            profile_id=row["profile_id"],
+            item_type=row["item_type"],
+            canonical_key=row["canonical_key"],
+            label=row["label"],
+            aliases=_safe_json_list(row["aliases_json"]),
+            era=row["era"],
+            emotional_valence=row["emotional_valence"],
+            mention_count=int(row["mention_count"]),
+            status=row["status"],
+            last_prompted_session_id=row["last_prompted_session_id"],
+            attributes=_safe_json_dict(row["attributes_json"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _alias_tokens(self, text: str) -> tuple[set[str], set[str]]:
+        """Return (ascii_tokens, non_ascii_tokens) from LanguageService.build_search_aliases."""
+        nfc = self.language.normalize_nfc(text).strip()
+        if not nfc:
+            return set(), set()
+        alias_str = self.language.build_search_aliases(nfc)
+        ascii_toks: set[str] = set()
+        other_toks: set[str] = set()
+        for tok in alias_str.split():
+            if tok.isascii() and tok.isalnum():
+                ascii_toks.add(tok.lower())
+            else:
+                other_toks.add(tok)
+        return ascii_toks, other_toks
+
+    def _derive_canonical_key(self, label: str, explicit_key: str | None = None) -> str:
+        if explicit_key is not None and explicit_key.strip():
+            cleaned = self.language.normalize_nfc(explicit_key).strip()
+            if _SAFE_KEY_RE.fullmatch(cleaned.lower()):
+                return cleaned.lower()[:160]
+            label_source = cleaned
+        else:
+            label_source = self.language.normalize_nfc(label).strip()
+
+        ascii_toks, _ = self._alias_tokens(label_source)
+        content_toks = [t for t in sorted(ascii_toks) if t not in _GRAMMATICAL_JOINERS]
+        chosen = content_toks if content_toks else sorted(ascii_toks)
+        if chosen:
+            return "_".join(chosen)[:160]
+
+        fallback = re.sub(r"\s+", "_", label_source.casefold()).strip("_")
+        return (fallback or "memory")[:160]
+
+    @staticmethod
+    def _merge_aliases(existing: list[str], new_forms: list[str]) -> list[str]:
+        merged: list[str] = []
+        seen_fold: set[str] = set()
+        for form in [*existing, *new_forms]:
+            clean = form.strip()
+            if not clean:
+                continue
+            fold = clean.casefold()
+            if fold not in seen_fold:
+                seen_fold.add(fold)
+                merged.append(clean)
+        return merged
+
+    def _content_token_alias_groups(self, text: str) -> list[set[str]]:
+        """Return per-word ASCII alias token sets (excluding grammatical joiners)."""
+        nfc = self.language.normalize_nfc(text).strip()
+        if not nfc:
+            return []
+        groups: list[set[str]] = []
+        for tok in _TOKEN_SCAN_RE.findall(nfc):
+            if tok.isdigit():
+                continue
+            t_ascii, _ = self._alias_tokens(tok)
+            content = {t for t in t_ascii if t not in _GRAMMATICAL_JOINERS}
+            if content:
+                groups.append(content)
+        return groups
+
+    @staticmethod
+    def _groups_match_bijective(
+        groups_a: list[set[str]], groups_b: list[set[str]]
+    ) -> bool:
+        """True iff groups_a and groups_b have equal length and a 1-to-1 intersecting pairing."""
+        n = len(groups_a)
+        if n == 0 or n != len(groups_b):
+            return False
+        used = [False] * n
+
+        def _backtrack(idx: int) -> bool:
+            if idx == n:
+                return True
+            ga = groups_a[idx]
+            for j in range(n):
+                if not used[j] and (ga & groups_b[j]):
+                    used[j] = True
+                    if _backtrack(idx + 1):
+                        return True
+                    used[j] = False
+            return False
+
+        return _backtrack(0)
+
+    def _find_matching_row(
+        self,
+        conn: sqlite3.Connection,
+        profile_id: str,
+        item_type: MemoryItemType,
+        canonical_key: str,
+        label: str,
+    ) -> sqlite3.Row | None:
+        exact = conn.execute(
+            """
+            SELECT *
+            FROM memory_items
+            WHERE profile_id = ? AND item_type = ? AND canonical_key = ?
+            """,
+            (profile_id, item_type, canonical_key),
+        ).fetchone()
+        if exact is not None:
+            return exact
+
+        cand_ascii, _ = self._alias_tokens(label)
+        cand_content = {t for t in cand_ascii if t not in _GRAMMATICAL_JOINERS}
+        cand_groups = self._content_token_alias_groups(label)
+        if not cand_content and not cand_groups:
+            return None
+
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM memory_items
+            WHERE profile_id = ? AND item_type = ?
+            """,
+            (profile_id, item_type),
+        ).fetchall()
+
+        for row in rows:
+            existing_forms = [row["label"], *_safe_json_list(row["aliases_json"])]
+            existing_ascii: set[str] = set()
+            for form in existing_forms:
+                f_ascii, _ = self._alias_tokens(form)
+                existing_ascii.update(f_ascii)
+                if cand_groups and self._groups_match_bijective(
+                    cand_groups, self._content_token_alias_groups(form)
+                ):
+                    return row
+            existing_content = {t for t in existing_ascii if t not in _GRAMMATICAL_JOINERS}
+            if cand_content and existing_content and cand_content == existing_content:
+                return row
+        return None
+
+    def _upsert_memory_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        item_type: MemoryItemType,
+        label: str,
+        canonical_key: str | None = None,
+        era: LifeEra | None = None,
+        emotional_valence: str = "neutral",
+        status: MemoryStatus = "active",
+        attributes: dict[str, Any] | None = None,
+        extra_aliases: list[str] | None = None,
+        increment_mention: bool = True,
+        allow_reopen_terminal: bool = False,
+        promote_to_explored: bool = False,
+    ) -> MemoryItemOut:
+        nfc_label = self.language.normalize_nfc(label).strip()
+        derived_key = self._derive_canonical_key(nfc_label, canonical_key)
+        now = _utc_now()
+        existing = self._find_matching_row(conn, profile_id, item_type, derived_key, nfc_label)
+
+        incoming_aliases = [nfc_label, *(extra_aliases or [])]
+        incoming_attrs = dict(attributes or {})
+
+        if existing is None:
+            item_id = str(uuid.uuid4())
+            aliases = self._merge_aliases([], incoming_aliases)
+            conn.execute(
+                """
+                INSERT INTO memory_items (
+                    id, profile_id, item_type, canonical_key, label, aliases_json,
+                    era, emotional_valence, mention_count, status,
+                    last_prompted_session_id, attributes_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, ?, ?, ?)
+                """,
+                (
+                    item_id,
+                    profile_id,
+                    item_type,
+                    derived_key,
+                    nfc_label,
+                    json.dumps(aliases, ensure_ascii=False),
+                    era,
+                    emotional_valence,
+                    status,
+                    json.dumps(incoming_attrs, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM memory_items WHERE id = ? AND profile_id = ?",
+                (item_id, profile_id),
+            ).fetchone()
+            assert created is not None
+            return self._row_to_memory(created)
+
+        merged_aliases = self._merge_aliases(
+            _safe_json_list(existing["aliases_json"]),
+            [existing["label"], *incoming_aliases],
+        )
+        merged_attrs = _safe_json_dict(existing["attributes_json"])
+        for k, v in incoming_attrs.items():
+            if k == "years" and isinstance(v, list) and isinstance(merged_attrs.get("years"), list):
+                merged_attrs["years"] = sorted({*merged_attrs["years"], *v})
+            else:
+                merged_attrs[k] = v
+
+        new_mention = int(existing["mention_count"]) + (1 if increment_mention else 0)
+        new_era = era if era is not None else existing["era"]
+        new_valence = (
+            emotional_valence
+            if emotional_valence != "neutral"
+            else existing["emotional_valence"]
+        )
+
+        cur_status = existing["status"]
+        if cur_status in ("resolved", "deferred", "archived") and not allow_reopen_terminal:
+            new_status = cur_status
+        elif promote_to_explored and cur_status == "active":
+            new_status = "explored"
+        elif allow_reopen_terminal:
+            new_status = status
+        else:
+            new_status = cur_status
+
+        conn.execute(
+            """
+            UPDATE memory_items
+            SET aliases_json = ?,
+                era = ?,
+                emotional_valence = ?,
+                mention_count = ?,
+                status = ?,
+                attributes_json = ?,
+                updated_at = ?
+            WHERE id = ? AND profile_id = ?
+            """,
+            (
+                json.dumps(merged_aliases, ensure_ascii=False),
+                new_era,
+                new_valence,
+                new_mention,
+                new_status,
+                json.dumps(merged_attrs, ensure_ascii=False),
+                now,
+                existing["id"],
+                profile_id,
+            ),
+        )
+        updated = conn.execute(
+            "SELECT * FROM memory_items WHERE id = ? AND profile_id = ?",
+            (existing["id"], profile_id),
+        ).fetchone()
+        assert updated is not None
+        return self._row_to_memory(updated)
+
     def list_memories(
         self,
         profile_id: str,
         item_type: str | None = None,
         status: str | None = None,
     ) -> list[MemoryItemOut]:
-        # [A-TEAM-STUB:M4-memory]
-        raise BiographerAppError(
-            501, "STUB_M4", "MemoryService.list_memories not implemented yet."
-        )
+        clean_type = item_type.strip() if isinstance(item_type, str) and item_type.strip() else None
+        clean_status = status.strip() if isinstance(status, str) and status.strip() else None
+        if clean_type is not None and clean_type not in _VALID_ITEM_TYPES:
+            raise BiographerAppError(
+                422,
+                "INVALID_MEMORY_TYPE",
+                f"Unsupported memory item_type '{clean_type}'.",
+            )
+        if clean_status is not None and clean_status not in _VALID_STATUSES:
+            raise BiographerAppError(
+                422,
+                "INVALID_MEMORY_STATUS",
+                f"Unsupported memory status '{clean_status}'.",
+            )
+
+        with closing(get_connection(self.config.db_path)) as conn:
+            self._ensure_profile_exists(conn, profile_id)
+            sql = [
+                "SELECT * FROM memory_items WHERE profile_id = ?",
+            ]
+            params: list[Any] = [profile_id]
+            if clean_type is not None:
+                sql.append("AND item_type = ?")
+                params.append(clean_type)
+            if clean_status is not None:
+                sql.append("AND status = ?")
+                params.append(clean_status)
+            sql.append("ORDER BY mention_count DESC, updated_at DESC, id ASC")
+            rows = conn.execute(" ".join(sql), tuple(params)).fetchall()
+            return [self._row_to_memory(row) for row in rows]
 
     def create_memory(self, profile_id: str, payload: MemoryItemCreate) -> MemoryItemOut:
-        # [A-TEAM-STUB:M4-memory]
-        raise BiographerAppError(
-            501, "STUB_M4", "MemoryService.create_memory not implemented yet."
-        )
+        nfc_label = self.language.normalize_nfc(payload.label).strip()
+        if not nfc_label:
+            raise BiographerAppError(
+                422,
+                "INVALID_MEMORY_LABEL",
+                "Memory label must not be empty or whitespace.",
+            )
+        valence = payload.emotional_valence.strip() or "neutral"
+        attrs = dict(payload.attributes)
+        if payload.script_form:
+            attrs.setdefault("script_form", payload.script_form.strip())
+
+        with closing(get_connection(self.config.db_path)) as conn:
+            with begin_immediate(conn):
+                self._ensure_profile_exists(conn, profile_id)
+                return self._upsert_memory_row(
+                    conn,
+                    profile_id=profile_id,
+                    item_type=payload.item_type,
+                    label=nfc_label,
+                    canonical_key=payload.canonical_key,
+                    era=payload.era,
+                    emotional_valence=valence,
+                    status=payload.status,
+                    attributes=attrs,
+                    increment_mention=True,
+                    allow_reopen_terminal=True,
+                )
 
     def update_memory(
         self, profile_id: str, item_id: str, payload: MemoryItemUpdate
     ) -> MemoryItemOut:
-        # [A-TEAM-STUB:M4-memory]
-        raise BiographerAppError(
-            501, "STUB_M4", "MemoryService.update_memory not implemented yet."
-        )
+        with closing(get_connection(self.config.db_path)) as conn:
+            with begin_immediate(conn):
+                self._ensure_profile_exists(conn, profile_id)
+                existing = conn.execute(
+                    """
+                    SELECT *
+                    FROM memory_items
+                    WHERE id = ? AND profile_id = ?
+                    """,
+                    (item_id, profile_id),
+                ).fetchone()
+                if existing is None:
+                    raise BiographerAppError(
+                        404,
+                        "MEMORY_NOT_FOUND",
+                        f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
+                    )
+
+                new_label = existing["label"]
+                aliases = _safe_json_list(existing["aliases_json"])
+                if "label" in payload.model_fields_set and payload.label is not None:
+                    cleaned = self.language.normalize_nfc(payload.label).strip()
+                    if not cleaned:
+                        raise BiographerAppError(
+                            422,
+                            "INVALID_MEMORY_LABEL",
+                            "Memory label must not be empty or whitespace.",
+                        )
+                    new_label = cleaned
+                    aliases = self._merge_aliases(aliases, [cleaned])
+
+                new_era = (
+                    payload.era if "era" in payload.model_fields_set else existing["era"]
+                )
+                new_valence = existing["emotional_valence"]
+                if payload.emotional_valence is not None:
+                    cleaned_val = payload.emotional_valence.strip()
+                    if not cleaned_val:
+                        raise BiographerAppError(
+                            422,
+                            "INVALID_VALENCE",
+                            "emotional_valence must not be empty.",
+                        )
+                    new_valence = cleaned_val
+
+                new_status = (
+                    payload.status if payload.status is not None else existing["status"]
+                )
+                new_attrs = (
+                    dict(payload.attributes)
+                    if payload.attributes is not None
+                    else _safe_json_dict(existing["attributes_json"])
+                )
+                now = _utc_now()
+
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET label = ?,
+                        aliases_json = ?,
+                        era = ?,
+                        emotional_valence = ?,
+                        status = ?,
+                        attributes_json = ?,
+                        updated_at = ?
+                    WHERE id = ? AND profile_id = ?
+                    """,
+                    (
+                        new_label,
+                        json.dumps(aliases, ensure_ascii=False),
+                        new_era,
+                        new_valence,
+                        new_status,
+                        json.dumps(new_attrs, ensure_ascii=False),
+                        now,
+                        item_id,
+                        profile_id,
+                    ),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM memory_items WHERE id = ? AND profile_id = ?",
+                    (item_id, profile_id),
+                ).fetchone()
+                assert updated is not None
+                return self._row_to_memory(updated)
 
     def delete_memory(self, profile_id: str, item_id: str) -> None:
-        # [A-TEAM-STUB:M4-memory]
-        raise BiographerAppError(
-            501, "STUB_M4", "MemoryService.delete_memory not implemented yet."
-        )
+        with closing(get_connection(self.config.db_path)) as conn:
+            with begin_immediate(conn):
+                self._ensure_profile_exists(conn, profile_id)
+                cur = conn.execute(
+                    """
+                    DELETE FROM memory_items
+                    WHERE id = ? AND profile_id = ?
+                    """,
+                    (item_id, profile_id),
+                )
+                if cur.rowcount == 0:
+                    raise BiographerAppError(
+                        404,
+                        "MEMORY_NOT_FOUND",
+                        f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
+                    )
+
+    def _defer_matching_threads(
+        self,
+        conn: sqlite3.Connection,
+        profile_id: str,
+        session_id: str,
+        nfc_text: str,
+    ) -> list[MemoryItemOut]:
+        now = _utc_now()
+        text_ascii, text_other = self._alias_tokens(nfc_text)
+        text_content = {t for t in text_ascii if t not in _GRAMMATICAL_JOINERS}
+
+        threads = conn.execute(
+            """
+            SELECT *
+            FROM memory_items
+            WHERE profile_id = ?
+              AND item_type = 'open_thread'
+              AND status IN ('active', 'explored')
+            ORDER BY updated_at DESC, created_at DESC
+            """,
+            (profile_id,),
+        ).fetchall()
+        if not threads:
+            return []
+
+        matched_ids: list[str] = []
+        # 1. Explicit entity/topic overlap with user's skip utterance
+        for row in threads:
+            forms = [row["label"], *_safe_json_list(row["aliases_json"])]
+            row_ascii: set[str] = set()
+            row_other: set[str] = set()
+            for form in forms:
+                fa, fo = self._alias_tokens(form)
+                row_ascii.update(fa)
+                row_other.update(fo)
+            row_content = {t for t in row_ascii if t not in _GRAMMATICAL_JOINERS}
+            if (text_content & row_content) or (text_other & row_other):
+                matched_ids.append(row["id"])
+
+        # 2. Lead thread targeted or prompted in the current session (defer lead only, never bulk)
+        if not matched_ids:
+            thread_by_id = {row["id"]: row for row in threads}
+            sess_row = conn.execute(
+                """
+                SELECT target_thread_ids_json
+                FROM sessions
+                WHERE id = ? AND profile_id = ?
+                """,
+                (session_id, profile_id),
+            ).fetchone()
+            if sess_row is not None:
+                for tid in _safe_json_list(sess_row["target_thread_ids_json"]):
+                    if tid in thread_by_id:
+                        matched_ids.append(tid)
+                        break
+            if not matched_ids:
+                prompted_here = [
+                    row["id"]
+                    for row in threads
+                    if row["last_prompted_session_id"] == session_id
+                ]
+                if prompted_here:
+                    matched_ids.append(prompted_here[0])
+
+        # 3. Fallback: most recently prompted thread across profile, or most recent active/explored
+        if not matched_ids:
+            prompted_any = [
+                row["id"] for row in threads if row["last_prompted_session_id"] is not None
+            ]
+            matched_ids.append(prompted_any[0] if prompted_any else threads[0]["id"])
+
+        deferred_out: list[MemoryItemOut] = []
+        for tid in matched_ids:
+            conn.execute(
+                """
+                UPDATE memory_items
+                SET status = 'deferred',
+                    emotional_valence = 'guarded',
+                    updated_at = ?
+                WHERE id = ? AND profile_id = ?
+                """,
+                (now, tid, profile_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM memory_items WHERE id = ? AND profile_id = ?",
+                (tid, profile_id),
+            ).fetchone()
+            if updated is not None:
+                deferred_out.append(self._row_to_memory(updated))
+        return deferred_out
+
+    def _infer_era(self, nfc_text: str, matched_triggers: set[str], affect_tag: AffectTag) -> LifeEra | None:
+        for tok in matched_triggers:
+            if tok in _ERA_TRIGGER_MAP:
+                return _ERA_TRIGGER_MAP[tok]
+
+        tokens = _TOKEN_SCAN_RE.findall(nfc_text)
+        for tok in tokens:
+            ascii_toks, _ = self._alias_tokens(tok)
+            for atok in ascii_toks:
+                if atok in _ERA_TRIGGER_MAP:
+                    return _ERA_TRIGGER_MAP[atok]
+
+        if affect_tag == "struggle_conflict" and ({"mehnat", "sangharsh", "kamai"} & matched_triggers):
+            return "career"
+        if {"nani", "nana", "dadi", "dada", "school"} & matched_triggers and affect_tag != "grief_loss":
+            return "bachpan"
+        if {"maa", "papa", "ghar", "parivar"} & matched_triggers:
+            return "family"
+        return None
+
+    def _extract_candidates(
+        self, nfc_text: str, affect_tag: AffectTag
+    ) -> tuple[list[tuple[MemoryItemType, str, str | None]], LifeEra | None, list[int]]:
+        """Extract typed (item_type, surface_label, explicit_key) candidates and era/years."""
+        raw_tokens = _TOKEN_SCAN_RE.findall(nfc_text)
+        years = sorted({int(m.group(1)) for m in _YEAR_RE.finditer(nfc_text)})
+
+        candidates: list[tuple[MemoryItemType, str, str | None]] = []
+        seen_keys: set[tuple[MemoryItemType, str]] = set()
+        matched_triggers: set[str] = set()
+
+        def add_candidate(
+            item_type: MemoryItemType,
+            surface: str,
+            explicit_key: str | None = None,
+        ) -> None:
+            clean_surface = surface.strip()
+            if not clean_surface:
+                return
+            ckey = self._derive_canonical_key(clean_surface, explicit_key)
+            if (item_type, ckey) not in seen_keys:
+                seen_keys.add((item_type, ckey))
+                candidates.append((item_type, clean_surface, explicit_key))
+
+        # 1. Token-level cross-script concept extraction via LanguageService.build_search_aliases
+        for tok in raw_tokens:
+            if tok.isdigit():
+                continue
+            ascii_toks, _ = self._alias_tokens(tok)
+            matched_triggers.update(ascii_toks)
+
+            if ascii_toks & _PERSON_TRIGGERS:
+                add_candidate("person", tok)
+            if ascii_toks & _PLACE_TRIGGERS:
+                add_candidate("place", tok)
+            if ascii_toks & _SENSORY_TRIGGERS:
+                add_candidate("sensory_cue", tok)
+            if ascii_toks & _THEME_TRIGGERS:
+                add_candidate("theme", tok)
+
+        # 2. Proper-noun person & place pattern extraction
+        for pattern in (
+            _LATIN_PERSON_AFTER_RE,
+            _LATIN_PERSON_BEFORE_RE,
+            _DEVA_PERSON_AFTER_RE,
+            _DEVA_PERSON_BEFORE_RE,
+        ):
+            for match in pattern.finditer(nfc_text):
+                name = match.group(1).strip()
+                if name.casefold() not in _PROPER_NON_ENTITY_WORDS and len(name) >= 2:
+                    add_candidate("person", name)
+
+        for pattern in (_LATIN_PLACE_AFTER_RE, _LATIN_PLACE_BEFORE_RE, _DEVA_PLACE_AFTER_RE):
+            for match in pattern.finditer(nfc_text):
+                place = match.group(1).strip()
+                p_ascii, _ = self._alias_tokens(place)
+                if (
+                    place.casefold() not in _PROPER_NON_ENTITY_WORDS
+                    and not (p_ascii & _PERSON_TRIGGERS)
+                    and not (p_ascii & set(_ERA_TRIGGER_MAP.keys()))
+                    and len(place) >= 3
+                ):
+                    add_candidate("place", place)
+
+        # 3. Era & style preferences
+        detected_era = self._infer_era(nfc_text, matched_triggers, affect_tag)
+        if detected_era is not None:
+            era_surface = detected_era.capitalize()
+            for tok in raw_tokens:
+                tok_ascii, _ = self._alias_tokens(tok)
+                if any(_ERA_TRIGGER_MAP.get(a) == detected_era for a in tok_ascii):
+                    if detected_era == "bachpan" and (tok_ascii & {"bachpan"}):
+                        era_surface = tok
+                        break
+                    if detected_era != "bachpan":
+                        era_surface = tok
+                        break
+            add_candidate("era", era_surface, explicit_key=detected_era)
+
+        lowered = nfc_text.casefold()
+        if "hinglish mein" in lowered or "hinglish me" in lowered:
+            add_candidate("style_pref", "Hinglish", explicit_key="hinglish_pref")
+        elif "hindi mein" in lowered or "हिंदी में" in nfc_text:
+            add_candidate("style_pref", "Hindi", explicit_key="hindi_pref")
+
+        return candidates, detected_era, years
 
     def extract_and_upsert(
         self,
@@ -63,13 +1111,493 @@ class MemoryService:
         text: str,
         affect_tag: AffectTag,
     ) -> list[MemoryItemOut]:
-        # [A-TEAM-STUB:M4-memory]
-        raise BiographerAppError(
-            501, "STUB_M4", "MemoryService.extract_and_upsert not implemented yet."
-        )
+        nfc_text = self.language.normalize_nfc(text).strip()
+        valence = _AFFECT_TO_VALENCE.get(affect_tag, "neutral")
+
+        with closing(get_connection(self.config.db_path)) as conn:
+            with begin_immediate(conn):
+                self._ensure_profile_exists(conn, profile_id)
+                sess_row = conn.execute(
+                    "SELECT id FROM sessions WHERE id = ? AND profile_id = ?",
+                    (session_id, profile_id),
+                ).fetchone()
+                if sess_row is None:
+                    raise BiographerAppError(
+                        404,
+                        "SESSION_NOT_FOUND",
+                        f"Session '{session_id}' was not found for profile '{profile_id}'.",
+                    )
+
+                if not nfc_text:
+                    return []
+
+                if affect_tag == "hesitant_skip":
+                    return self._defer_matching_threads(conn, profile_id, session_id, nfc_text)
+
+                candidates, detected_era, years = self._extract_candidates(nfc_text, affect_tag)
+                attrs: dict[str, Any] = {"last_session_id": session_id}
+                if years:
+                    attrs["years"] = years
+
+                upserted: list[MemoryItemOut] = []
+                people: list[MemoryItemOut] = []
+                places: list[MemoryItemOut] = []
+                cues: list[MemoryItemOut] = []
+                themes: list[MemoryItemOut] = []
+
+                for item_type, surface, explicit_key in candidates:
+                    item = self._upsert_memory_row(
+                        conn,
+                        profile_id=profile_id,
+                        item_type=item_type,
+                        label=surface,
+                        canonical_key=explicit_key,
+                        era=detected_era,
+                        emotional_valence=valence,
+                        status="active",
+                        attributes=attrs,
+                    )
+                    upserted.append(item)
+                    if item_type == "person":
+                        people.append(item)
+                    elif item_type == "place":
+                        places.append(item)
+                    elif item_type == "sensory_cue":
+                        cues.append(item)
+                    elif item_type == "theme":
+                        themes.append(item)
+
+                # Promote any open_thread prompted in this session to 'explored' on substantive reply
+                if len(nfc_text) >= 15:
+                    conn.execute(
+                        """
+                        UPDATE memory_items
+                        SET status = 'explored',
+                            updated_at = ?
+                        WHERE profile_id = ?
+                          AND item_type = 'open_thread'
+                          AND status = 'active'
+                          AND last_prompted_session_id = ?
+                        """,
+                        (_utc_now(), profile_id, session_id),
+                    )
+
+                # Synthesize/upsert a cross-script open_thread from the strongest anchors
+                thread_label: str | None = None
+                if people and places:
+                    thread_label = f"{people[0].label} — {places[0].label}"
+                elif people and cues:
+                    thread_label = f"{people[0].label} — {cues[0].label}"
+                elif places and themes:
+                    thread_label = f"{places[0].label} — {themes[0].label}"
+                elif people:
+                    thread_label = people[0].label
+                elif places:
+                    thread_label = places[0].label
+                elif themes:
+                    thread_label = themes[0].label
+                elif cues:
+                    thread_label = cues[0].label
+
+                if thread_label:
+                    # If an existing open_thread was prompted in an earlier session, promote active->explored
+                    cand_key = self._derive_canonical_key(thread_label)
+                    existing_thread = self._find_matching_row(
+                        conn, profile_id, "open_thread", cand_key, thread_label
+                    )
+                    should_explore = bool(
+                        existing_thread is not None
+                        and existing_thread["status"] == "active"
+                        and (
+                            existing_thread["last_prompted_session_id"] is not None
+                            or int(existing_thread["mention_count"]) >= 1
+                        )
+                    )
+                    thread_item = self._upsert_memory_row(
+                        conn,
+                        profile_id=profile_id,
+                        item_type="open_thread",
+                        label=thread_label,
+                        era=detected_era,
+                        emotional_valence=valence,
+                        status="active",
+                        attributes=attrs,
+                        promote_to_explored=should_explore,
+                    )
+                    upserted.append(thread_item)
+
+                return upserted
 
     def plan_next_session(self, profile_id: str) -> SessionGoalPlanOut:
-        # [A-TEAM-STUB:M4-memory]
-        raise BiographerAppError(
-            501, "STUB_M4", "MemoryService.plan_next_session not implemented yet."
+        with closing(get_connection(self.config.db_path)) as conn:
+            profile_row = self._ensure_profile_exists(conn, profile_id)
+            pref_lang = profile_row["preferred_language"] or "auto"
+
+            session_rows = conn.execute(
+                """
+                SELECT id, session_number, session_goal, opening_hook, target_thread_ids_json
+                FROM sessions
+                WHERE profile_id = ?
+                ORDER BY session_number ASC, created_at ASC
+                """,
+                (profile_id,),
+            ).fetchall()
+
+            session_number = max(
+                len(session_rows) + 1,
+                max((int(r["session_number"]) for r in session_rows), default=0) + 1,
+            )
+            prior_hooks = {r["opening_hook"] for r in session_rows if r["opening_hook"]}
+            prior_goals = {r["session_goal"] for r in session_rows if r["session_goal"]}
+            session_idx_by_id = {r["id"]: idx for idx, r in enumerate(session_rows)}
+            last_session_id = session_rows[-1]["id"] if session_rows else None
+            last_lead_id: str | None = None
+            lead_targeted_counts: dict[str, int] = {}
+            last_lead_pos: dict[str, int] = {}
+            sessions_with_leads: set[str] = set()
+            for idx, srow in enumerate(session_rows):
+                tids = _safe_json_list(srow["target_thread_ids_json"])
+                if tids:
+                    sessions_with_leads.add(srow["id"])
+                    lead_tid = tids[0]
+                    lead_targeted_counts[lead_tid] = lead_targeted_counts.get(lead_tid, 0) + 1
+                    last_lead_pos[lead_tid] = idx
+                    if idx == len(session_rows) - 1:
+                        last_lead_id = lead_tid
+
+            memory_rows = conn.execute(
+                """
+                SELECT *
+                FROM memory_items
+                WHERE profile_id = ?
+                ORDER BY mention_count DESC, created_at ASC, id ASC
+                """,
+                (profile_id,),
+            ).fetchall()
+
+            memories = [self._row_to_memory(r) for r in memory_rows]
+            skipped_deferred_count = sum(1 for m in memories if m.status == "deferred")
+            blocked_items = [
+                m for m in memories if m.status in ("resolved", "deferred", "archived")
+            ]
+            blocked_keys = {(m.item_type, m.canonical_key) for m in blocked_items}
+            blocked_canonical_keys = {m.canonical_key for m in blocked_items}
+            blocked_labels_fold = {m.label.casefold() for m in blocked_items}
+            blocked_thread_groups: list[set[str]] = []
+            blocked_item_group_lists: list[tuple[MemoryItemOut, list[list[set[str]]]]] = []
+            for bm in blocked_items:
+                form_groups: list[list[set[str]]] = []
+                for form in [bm.label, *bm.aliases]:
+                    fg = self._content_token_alias_groups(form)
+                    if fg:
+                        form_groups.append(fg)
+                        if bm.item_type == "open_thread":
+                            blocked_thread_groups.extend(fg)
+                blocked_item_group_lists.append((bm, form_groups))
+
+            def _is_entity_blocked(item: MemoryItemOut) -> bool:
+                if (item.item_type, item.canonical_key) in blocked_keys:
+                    return True
+                if item.canonical_key in blocked_canonical_keys:
+                    return True
+                if item.label.casefold() in blocked_labels_fold:
+                    return True
+                item_groups = self._content_token_alias_groups(item.label)
+                if not item_groups:
+                    return False
+                for bm, bm_form_groups in blocked_item_group_lists:
+                    if bm.item_type == item.item_type and any(
+                        self._groups_match_bijective(item_groups, fg) for fg in bm_form_groups
+                    ):
+                        return True
+                if item.item_type != "open_thread" and blocked_thread_groups:
+                    if all(any(ig & bg for bg in blocked_thread_groups) for ig in item_groups):
+                        return True
+                return False
+
+            eligible = [
+                m
+                for m in memories
+                if m.status in ("active", "explored") and not _is_entity_blocked(m)
+            ]
+
+            open_threads = [m for m in eligible if m.item_type == "open_thread"]
+            has_any_open_thread = any(m.item_type == "open_thread" for m in memories)
+            non_thread_entities = [
+                m
+                for m in eligible
+                if m.item_type in ("person", "place", "theme", "sensory_cue", "era")
+            ]
+
+            def rotation_key(item: MemoryItemOut) -> tuple[Any, ...]:
+                if last_lead_id is not None:
+                    was_lead_last = int(item.id == last_lead_id)
+                else:
+                    was_lead_last = int(
+                        last_session_id is not None
+                        and item.last_prompted_session_id == last_session_id
+                    )
+
+                if item.id in lead_targeted_counts:
+                    prior_lead_count = lead_targeted_counts[item.id]
+                    recency = last_lead_pos[item.id]
+                elif (
+                    item.last_prompted_session_id is not None
+                    and item.last_prompted_session_id not in sessions_with_leads
+                ):
+                    prior_lead_count = 1
+                    recency = session_idx_by_id.get(item.last_prompted_session_id, 0)
+                else:
+                    prior_lead_count = 0
+                    recency = -1
+
+                status_rank = 0 if item.status == "active" else 1
+                return (
+                    was_lead_last,
+                    prior_lead_count,
+                    recency,
+                    status_rank,
+                    -item.mention_count,
+                    item.created_at,
+                    item.id,
+                )
+
+            candidate_pool = open_threads if has_any_open_thread else non_thread_entities
+            pool = sorted(candidate_pool, key=rotation_key)
+            targets = pool[:3]
+            target_thread_ids = [t.id for t in targets]
+
+            # Determine output script
+            if pref_lang == "hindi":
+                use_hindi = True
+            elif pref_lang == "hinglish":
+                use_hindi = False
+            else:
+                sample_text = " ".join(t.label for t in targets)
+                use_hindi = bool(_DEVANAGARI_RE.search(sample_text))
+
+            if not targets:
+                return self._build_cold_start_plan(
+                    profile_id=profile_id,
+                    session_number=session_number,
+                    use_hindi=use_hindi,
+                    skipped_deferred_count=skipped_deferred_count,
+                    prior_hooks=prior_hooks,
+                    prior_goals=prior_goals,
+                )
+
+            lead = targets[0]
+            secondary = targets[1] if len(targets) > 1 else None
+            cues = [m for m in eligible if m.item_type == "sensory_cue" and m.id != lead.id]
+            places = [m for m in eligible if m.item_type == "place" and m.id != lead.id]
+            people = [m for m in eligible if m.item_type == "person" and m.id != lead.id]
+
+            supporting_cue = cues[0].label if cues else (places[0].label if places else None)
+            extra_anchor = (
+                secondary.label
+                if secondary is not None
+                else (people[0].label if people else supporting_cue)
+            )
+
+            session_goal = self._compose_unique_goal(
+                session_number=session_number,
+                lead=lead,
+                extra_anchor=extra_anchor,
+                use_hindi=use_hindi,
+                prior_goals=prior_goals,
+            )
+            opening_hook = self._compose_unique_hook(
+                session_number=session_number,
+                lead=lead,
+                supporting_cue=supporting_cue,
+                extra_anchor=extra_anchor,
+                use_hindi=use_hindi,
+                prior_hooks=prior_hooks,
+            )
+            suggestions = self._compose_suggestions(
+                targets=targets,
+                cues=cues,
+                use_hindi=use_hindi,
+            )
+
+            return SessionGoalPlanOut(
+                profile_id=profile_id,
+                session_number=session_number,
+                session_goal=session_goal,
+                opening_hook=opening_hook,
+                target_thread_ids=target_thread_ids,
+                adaptive_suggestions=suggestions,
+                skipped_deferred_count=skipped_deferred_count,
+            )
+
+    @staticmethod
+    def _build_cold_start_plan(
+        *,
+        profile_id: str,
+        session_number: int,
+        use_hindi: bool,
+        skipped_deferred_count: int,
+        prior_hooks: set[str],
+        prior_goals: set[str],
+    ) -> SessionGoalPlanOut:
+        if use_hindi:
+            goal_candidates = [
+                f"सत्र {session_number}: आपके बचपन, परिवार और शुरुआती यादों को समझना।",
+                f"सत्र {session_number}: आपके जीवन के ख़ास पड़ावों और प्रिय लोगों की कहानियाँ संजोना।",
+                f"सत्र {session_number}: आपके सफ़र के अनकहे पलों और अनुभवों को सुनना।",
+            ]
+            hook_candidates = [
+                "नमस्ते! आपकी जीवन-कथा शुरू करने के लिए, आप अपने बचपन के किस घर या प्यारी याद से शुरुआत करना चाहेंगे?",
+                "नमस्ते! आज की बातचीत में आप अपने परिवार या पुराने दिनों का कौन-सा किस्सा साझा करना चाहेंगे?",
+                "नमस्ते! आइए आपकी ज़िंदगी के एक नए पहलू से जुड़ते हैं — कौन-सी याद आज आपके दिल के सबसे करीब है?",
+            ]
+            suggestions = [
+                "बचपन के घर और आँगन की कोई ख़ास याद बताइए।",
+                "परिवार के किस व्यक्ति का आपके जीवन पर सबसे गहरा असर रहा?",
+                "कोई ऐसा त्योहार या मौसम जो आपको आज भी मुस्कुराने पर मजबूर कर दे?",
+            ]
+        else:
+            goal_candidates = [
+                f"Session {session_number}: Aapke bachpan, parivar aur shuruati yaadon ko samajhna.",
+                f"Session {session_number}: Aapke jeevan ke khaas mod aur priya logon ke kisse sanjona.",
+                f"Session {session_number}: Aapke safar ke naye pehlu aur ankahe anubhav sunna.",
+            ]
+            hook_candidates = [
+                "Namaste! Aapki zindagi ki kahani shuru karne ke liye, aap apne bachpan ke kis ghar ya pyaari yaad se shuru karna chahenge?",
+                "Namaste! Aaj ki baat-cheet mein aap apne parivar ya purane dinon ka kaun-sa kissa batana chahenge?",
+                "Namaste! Aaiye aapke safar ke ek naye mod par chalte hain — aaj kaun-si yaad aapke dil ke sabse kareeb hai?",
+            ]
+            suggestions = [
+                "Apne bachpan ke ghar ya mohalle ki koi pyaari yaad batayein.",
+                "Parivar mein kis vyakti se aapko sabse zyada seekh aur sneh mila?",
+                "Koi tyohar, khana ya mausam jo aaj bhi aapko purane din yaad dila deta hai?",
+            ]
+
+        goal = next((g for g in goal_candidates if g not in prior_goals), goal_candidates[0])
+        hook = next((h for h in hook_candidates if h not in prior_hooks), hook_candidates[0])
+        return SessionGoalPlanOut(
+            profile_id=profile_id,
+            session_number=session_number,
+            session_goal=goal,
+            opening_hook=hook,
+            target_thread_ids=[],
+            adaptive_suggestions=suggestions,
+            skipped_deferred_count=skipped_deferred_count,
         )
+
+    @staticmethod
+    def _compose_unique_goal(
+        *,
+        session_number: int,
+        lead: MemoryItemOut,
+        extra_anchor: str | None,
+        use_hindi: bool,
+        prior_goals: set[str],
+    ) -> str:
+        era_hint = f" ({lead.era})" if lead.era else ""
+        if use_hindi:
+            templates = [
+                f"सत्र {session_number}: '{lead.label}'{era_hint} से जुड़ी यादों को गहराई से जानना।",
+                f"सत्र {session_number}: '{lead.label}' के अनछुए पहलुओं और भावनाओं को सुनना।",
+                f"सत्र {session_number}: '{lead.label}' के साथ '{extra_anchor or 'आपके सफ़र'}' के अनुभव जोड़ना।",
+            ]
+        else:
+            templates = [
+                f"Session {session_number}: '{lead.label}'{era_hint} se judi yaadon ko gehrai se samajhna.",
+                f"Session {session_number}: '{lead.label}' ke naye pehluon aur kisson ko aage badhana.",
+                f"Session {session_number}: '{lead.label}' ke saath '{extra_anchor or 'aapke safar'}' ke anubhav jodna.",
+            ]
+
+        idx = (session_number - 1) % len(templates)
+        ordered = templates[idx:] + templates[:idx]
+        for cand in ordered:
+            if cand not in prior_goals:
+                return cand
+        return f"{ordered[0]} (#{session_number})"
+
+    @staticmethod
+    def _compose_unique_hook(
+        *,
+        session_number: int,
+        lead: MemoryItemOut,
+        supporting_cue: str | None,
+        extra_anchor: str | None,
+        use_hindi: bool,
+        prior_hooks: set[str],
+    ) -> str:
+        cue_part_hi = f" और '{supporting_cue}'" if supporting_cue else ""
+        cue_part_en = f" aur '{supporting_cue}'" if supporting_cue else ""
+        is_grief = lead.emotional_valence in ("tender_grief", "grief_loss")
+
+        if use_hindi:
+            if is_grief:
+                templates = [
+                    f"सत्र {session_number} में हम बिल्कुल आपकी गति से चलेंगे — अगर आप सहज हों, तो क्या आप '{lead.label}' से जुड़ी कोई कोमल या सुकून देने वाली याद साझा करना चाहेंगे?",
+                    f"'{lead.label}' से जुड़ी भावनाएँ बहुत गहरी हैं। आप जब भी सहज महसूस करें, क्या कोई शांत पल या सीख याद करना चाहेंगे?",
+                ]
+            else:
+                templates = [
+                    f"पिछली बार आपने '{lead.label}' का ज़िक्र किया था — आज आप उससे जुड़े किस पल को सबसे पहले याद करना चाहेंगे?",
+                    f"सत्र {session_number} की शुरुआत '{lead.label}'{cue_part_hi} से करते हैं: उस दौर का माहौल या कोई ख़ास बात आज भी कैसी लगती है?",
+                    f"आपकी कहानी में '{lead.label}' बहुत ख़ास है{f' और {extra_anchor} भी' if extra_anchor else ''} — उस समय की कौन-सी छोटी-सी बात आपको आज भी याद है?",
+                ]
+        else:
+            if is_grief:
+                templates = [
+                    f"Session {session_number} mein hum bilkul aapki raftar se chalenge — agar aap sahaj hon, to kya aap '{lead.label}' se judi koi sukoon dene wali yaad baantna chahenge?",
+                    f"'{lead.label}' se judi bhavnayein bahut gehri hain. Aap jab bhi sahaj mehsoos karein, us samay ki koi pyaari aadat ya seekh baantna chahenge?",
+                ]
+            else:
+                templates = [
+                    f"Pichhli baat-cheet mein aapne '{lead.label}' ka zikr kiya tha — aaj aap usse jude kis pal ko sabse pehle yaad karna chahenge?",
+                    f"Session {session_number} ki shuruat '{lead.label}'{cue_part_en} se karte hain: us daur ka mahaul aur koi khaas kissa aap kaise yaad karte hain?",
+                    f"Aapki kahani mein '{lead.label}' bahut khaas hai{f' aur {extra_anchor} bhi' if extra_anchor else ''} — us samay ki kaun-si chhoti-si baat aaj bhi aapko yaad aati hai?",
+                ]
+
+        idx = (session_number - 1) % len(templates)
+        ordered = templates[idx:] + templates[:idx]
+        for cand in ordered:
+            if cand not in prior_hooks:
+                return cand
+        return f"[Session {session_number}] {ordered[0]}"
+
+    @staticmethod
+    def _compose_suggestions(
+        *,
+        targets: list[MemoryItemOut],
+        cues: list[MemoryItemOut],
+        use_hindi: bool,
+    ) -> list[str]:
+        suggestions: list[str] = []
+        for idx, item in enumerate(targets[:2]):
+            if item.emotional_valence in ("tender_grief", "grief_loss"):
+                if use_hindi:
+                    suggestions.append(
+                        f"'{item.label}' से जुड़ी कोई शांत या स्नेह भरी याद, जिसे आप सहजता से साझा कर सकें।"
+                    )
+                else:
+                    suggestions.append(
+                        f"'{item.label}' se judi koi shant ya sneh bhari yaad, jise aap sahajta se baant sakein."
+                    )
+            else:
+                if use_hindi:
+                    suggestions.append(
+                        f"'{item.label}' के बारे में कोई अनकहा किस्सा या उस समय की खास भावना बताइए।"
+                    )
+                else:
+                    suggestions.append(
+                        f"'{item.label}' ke baare mein koi ankaha kissa ya us samay ka ehsaas batayein."
+                    )
+            if idx == 0 and cues:
+                cue_label = cues[0].label
+                if use_hindi:
+                    suggestions.append(f"'{cue_label}' से जुड़ी खुशबू, स्वाद या दृश्य याद कीजिए।")
+                else:
+                    suggestions.append(f"'{cue_label}' se judi khushbu, swaad ya mahaul ko yaad kijiye.")
+
+        if len(suggestions) < 3:
+            if use_hindi:
+                suggestions.append("उस दौर में आपके साथ कौन-से लोग थे जिन्होंने आपको हिम्मत या खुशी दी?")
+            else:
+                suggestions.append("Us daur mein aapke saath kaun-se log the jinhone aapko himmat ya khushi di?")
+        return suggestions[:3]
