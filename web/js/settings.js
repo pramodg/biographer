@@ -22,6 +22,20 @@ const DEFAULT_MODELS = {
   anthropic: "claude-3-5-sonnet-latest",
 };
 
+const DEFAULT_LIVE_MODELS = {
+  local: "biographer-local-live-v1",
+  gemini: "gemini-2.5-flash-native-audio-preview-12-2025",
+  openai: "gpt-realtime",
+  anthropic: "(live audio unsupported for anthropic)",
+};
+
+const DEFAULT_LIVE_VOICES = {
+  local: "(local audio / OS speech voices)",
+  gemini: "Aoede (optional)",
+  openai: "marin",
+  anthropic: "(n/a)",
+};
+
 export function mountSettingsView(container, state) {
   container.replaceChildren();
 
@@ -60,7 +74,7 @@ export function mountSettingsView(container, state) {
   provGroup.appendChild(provSel);
 
   const modelGroup = el("div", "field-group");
-  const modelLbl = el("label", null, "Model Name (optional)");
+  const modelLbl = el("label", null, "REST / Book Model Name (optional)");
   modelLbl.htmlFor = "settings-model";
   const modelInput = el("input");
   modelInput.id = "settings-model";
@@ -68,6 +82,42 @@ export function mountSettingsView(container, state) {
   modelInput.placeholder = "e.g. gemini-2.5-flash";
   modelGroup.appendChild(modelLbl);
   modelGroup.appendChild(modelInput);
+
+  const modeGroup = el("div", "field-group");
+  const modeLbl = el("label", null, "Interview Interaction Mode");
+  modeLbl.htmlFor = "settings-interaction-mode";
+  const modeSel = el("select");
+  modeSel.id = "settings-interaction-mode";
+  for (const [val, lbl] of [
+    ["live_audio", "Live Audio (Default — Full-Duplex Voice + Barge-In)"],
+    ["text_fallback", "Text & Clip Fallback"],
+  ]) {
+    const opt = el("option", null, lbl);
+    opt.value = val;
+    modeSel.appendChild(opt);
+  }
+  modeGroup.appendChild(modeLbl);
+  modeGroup.appendChild(modeSel);
+
+  const liveModelGroup = el("div", "field-group");
+  const liveModelLbl = el("label", null, "Live Audio Model (optional)");
+  liveModelLbl.htmlFor = "settings-live-model";
+  const liveModelInput = el("input");
+  liveModelInput.id = "settings-live-model";
+  liveModelInput.type = "text";
+  liveModelInput.placeholder = DEFAULT_LIVE_MODELS.local;
+  liveModelGroup.appendChild(liveModelLbl);
+  liveModelGroup.appendChild(liveModelInput);
+
+  const liveVoiceGroup = el("div", "field-group");
+  const liveVoiceLbl = el("label", null, "Live Audio Voice (optional)");
+  liveVoiceLbl.htmlFor = "settings-live-voice";
+  const liveVoiceInput = el("input");
+  liveVoiceInput.id = "settings-live-voice";
+  liveVoiceInput.type = "text";
+  liveVoiceInput.placeholder = DEFAULT_LIVE_VOICES.local;
+  liveVoiceGroup.appendChild(liveVoiceLbl);
+  liveVoiceGroup.appendChild(liveVoiceInput);
 
   const keyStatusRow = el("div", "pill-list");
   const keyBadge = el("span", "badge badge-muted", "Not configured");
@@ -115,6 +165,9 @@ export function mountSettingsView(container, state) {
 
   formStack.appendChild(provGroup);
   formStack.appendChild(modelGroup);
+  formStack.appendChild(modeGroup);
+  formStack.appendChild(liveModelGroup);
+  formStack.appendChild(liveVoiceGroup);
   formStack.appendChild(keyStatusRow);
   formStack.appendChild(keyGroup);
   formStack.appendChild(clearRow);
@@ -163,15 +216,23 @@ export function mountSettingsView(container, state) {
   grid.appendChild(profileCard);
   container.appendChild(grid);
 
+  function syncPlaceholders(provider) {
+    modelInput.placeholder = DEFAULT_MODELS[provider] || "(local engine)";
+    liveModelInput.placeholder = DEFAULT_LIVE_MODELS[provider] || DEFAULT_LIVE_MODELS.local;
+    liveVoiceInput.placeholder = DEFAULT_LIVE_VOICES[provider] || DEFAULT_LIVE_VOICES.local;
+  }
+
   provSel.addEventListener("change", () => {
-    const def = DEFAULT_MODELS[provSel.value] || "";
-    modelInput.placeholder = def || "(local engine)";
+    syncPlaceholders(provSel.value);
   });
 
   function renderSettingsData(settings, profile) {
     provSel.value = settings.provider || "local";
     modelInput.value = settings.model || "";
-    modelInput.placeholder = DEFAULT_MODELS[provSel.value] || "(local engine)";
+    modeSel.value = settings.interaction_mode || "live_audio";
+    liveModelInput.value = settings.live_model || "";
+    liveVoiceInput.value = settings.live_voice || "";
+    syncPlaceholders(provSel.value);
     langSel.value = settings.preferred_language || "auto";
     keyInput.value = "";
     clearCheck.checked = false;
@@ -205,6 +266,9 @@ export function mountSettingsView(container, state) {
         model: modelInput.value.trim() || null,
         clear_api_key: clearCheck.checked,
         preferred_language: langSel.value,
+        interaction_mode: modeSel.value,
+        live_model: liveModelInput.value.trim() || null,
+        live_voice: liveVoiceInput.value.trim() || null,
       };
       const typedKey = keyInput.value.trim();
       if (typedKey && !clearCheck.checked) {
@@ -213,8 +277,11 @@ export function mountSettingsView(container, state) {
       const updated = await updateSettings(state.profileId, payload);
       const prof = await getProfile(state.profileId);
       renderSettingsData(updated, prof);
+      if (typeof state.onDataChanged === "function") {
+        state.onDataChanged("settings");
+      }
       state.notifyStatus(
-        `Settings saved (provider: ${updated.provider}, hint: ${updated.key_hint || "none"}).`
+        `Settings saved (provider: ${updated.provider}, mode: ${updated.interaction_mode}, hint: ${updated.key_hint || "none"}).`
       );
     } catch (err) {
       state.notifyStatus(`Failed to save settings: ${err.message}`, true);
@@ -263,8 +330,6 @@ export function mountSettingsView(container, state) {
       state.notifyStatus(`Could not load settings: ${err.message}`, true);
     }
   }
-
-  // [A-TEAM-STUB:M5] Add interaction_mode, live_model, and live_voice form fields while preserving existing BYOK settings behavior
 
   return { refresh };
 }

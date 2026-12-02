@@ -20,6 +20,7 @@ export function createAppState() {
     reloadProfiles: async () => {},
     openFocusedInterview: async () => {},
     onDataChanged: () => {},
+    teardownActiveMedia: () => {},
   };
 }
 
@@ -60,6 +61,9 @@ async function bootstrapApp() {
   for (const btn of buttons) {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
+      if (target !== "interview") {
+        state.teardownActiveMedia();
+      }
       setActiveTab(target);
       if (target === "book") {
         void bookCtrl.refresh();
@@ -78,6 +82,19 @@ async function bootstrapApp() {
   const memoryCtrl = mountMemoryView(document.getElementById("view-memory"), state);
   const settingsCtrl = mountSettingsView(document.getElementById("view-settings"), state);
 
+  state.teardownActiveMedia = () => {
+    if (typeof interviewCtrl.teardownLive === "function") {
+      interviewCtrl.teardownLive();
+    }
+  };
+
+  window.addEventListener("pagehide", () => {
+    state.teardownActiveMedia();
+  });
+  window.addEventListener("beforeunload", () => {
+    state.teardownActiveMedia();
+  });
+
   async function refreshAllViews() {
     await Promise.all([
       interviewCtrl.refresh(),
@@ -91,6 +108,10 @@ async function bootstrapApp() {
     if (source === "interview") {
       void memoryCtrl.refresh();
       void bookCtrl.refresh();
+    } else if (source === "settings") {
+      if (typeof interviewCtrl.refreshSettings === "function") {
+        void interviewCtrl.refreshSettings();
+      }
     }
   };
 
@@ -136,7 +157,7 @@ async function bootstrapApp() {
   state.reloadProfiles = reloadProfiles;
 
   profileSelect.addEventListener("change", async () => {
-    // [A-TEAM-STUB:M5] Trigger INV-9 live session teardown before switching profileId
+    state.teardownActiveMedia();
     state.profileId = profileSelect.value;
     localStorage.setItem(STORAGE_KEY, state.profileId);
     await refreshAllViews();
@@ -164,6 +185,7 @@ async function bootstrapApp() {
       return;
     }
     try {
+      state.teardownActiveMedia();
       const created = await createProfile({
         display_name: displayName,
         preferred_language: newProfileLang.value,

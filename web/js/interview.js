@@ -7,11 +7,16 @@ import {
   getAudioStreamUrl,
   getNextSessionPreview,
   getSessionDetail,
+  getSettings,
   listSessions,
+  pauseSession,
+  resumeSession,
   submitTurn,
+  updateSettings,
   uploadAudio,
 } from "./api.js";
 import { createAudioController } from "./audio.js";
+import { createLiveSessionClient } from "./live_audio.js";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -24,14 +29,51 @@ function el(tag, className, text) {
   return node;
 }
 
+const LIVE_STATE_LABELS = {
+  idle: "Live Ready",
+  connecting: "Connecting...",
+  greeting_and_chatting: "Greeting & Chatting",
+  assistant_speaking: "Biographer Speaking",
+  listening: "Listening",
+  user_speaking: "You Speaking",
+  paused: "Paused",
+  text_fallback: "Text & Clip Fallback",
+};
+
+function defaultResumeChips(languageMode, pausedAffect) {
+  const useHindi = languageMode === "hindi";
+  if (pausedAffect === "grief_loss") {
+    return useHindi
+      ? ["कोई शांत या सुकून देने वाली याद", "उनकी कोई कोमल आदत या सीख"]
+      : ["Koi shant ya sukoon dene wali yaad", "Unki koi komal aadat ya seekh"];
+  }
+  return useHindi
+    ? ["बचपन के घर की कोई याद", "परिवार या मित्रों का कोई किस्सा", "स्कूल या कॉलेज के दिन"]
+    : ["Bachpan ke ghar ki koi yaad", "Parivar ya doston ka koi kissa", "School ya college ke din"];
+}
+
 export function mountInterviewView(container, state) {
   const audioCtrl = createAudioController();
   let sessions = [];
   let activeSessionId = null;
   let activeDetail = null;
   let nextPreview = null;
+  let currentSettings = {
+    provider: "local",
+    interaction_mode: "live_audio",
+    live_model: null,
+    live_voice: null,
+  };
   let pendingAudio = null; // { id, playback_url, caption, hadBrowserCaption }
   let isBusy = false;
+  let isPauseResumeBusy = false;
+  let liveUiState = "idle";
+  let isInitialGreeting = false;
+  let audioBlocked = false;
+  let isMicMuted = false;
+  let micMutedBeforeRecord = false;
+  let assistantCaptionAccum = "";
+  let pendingTextTurnCount = 0;
 
   container.replaceChildren();
 
@@ -87,6 +129,112 @@ export function mountInterviewView(container, state) {
   goalBanner.appendChild(goalText);
   goalBanner.appendChild(hookText);
   mainPane.appendChild(goalBanner);
+
+  // Live Studio Bar + Voice Stage Orb / VU Meter
+  const liveBar = el("section", "live-studio-bar");
+  liveBar.id = "live-studio-bar";
+  liveBar.setAttribute("aria-label", "Live Voice Studio");
+
+  const stageRow = el("div", "live-stage-row");
+
+  const voiceStage = el("div", "voice-stage");
+  voiceStage.id = "live-voice-stage";
+  voiceStage.dataset.liveState = "idle";
+
+  const voiceOrb = el("div", "voice-orb");
+  voiceOrb.setAttribute("aria-hidden", "true");
+  voiceOrb.appendChild(el("div", "voice-orb-ring"));
+  voiceOrb.appendChild(el("div", "voice-orb-core"));
+  voiceStage.appendChild(voiceOrb);
+
+  const stageMeta = el("div", "voice-stage-meta");
+  const badgeRow = el("div", "pill-list");
+  const liveStateBadge = el("span", "badge live-state-badge", LIVE_STATE_LABELS.idle);
+  liveStateBadge.id = "live-state-badge";
+  liveStateBadge.dataset.liveState = "idle";
+  badgeRow.appendChild(liveStateBadge);
+  stageMeta.appendChild(badgeRow);
+
+  const vuMeter = el("div", "live-vu-meter");
+  vuMeter.id = "live-vu-meter";
+  vuMeter.setAttribute("aria-label", "Microphone input level");
+  const vuFill = el("div", "live-vu-fill");
+  vuFill.id = "live-vu-fill";
+  vuMeter.appendChild(vuFill);
+  stageMeta.appendChild(vuMeter);
+
+  voiceStage.appendChild(stageMeta);
+  stageRow.appendChild(voiceStage);
+
+  const liveActions = el("div", "live-controls-row");
+  const modeToggleBtn = el("button", "btn-secondary btn-sm", "Mode: Live Audio (Default)");
+  modeToggleBtn.id = "live-mode-toggle";
+  modeToggleBtn.type = "button";
+
+  const enableAudioBtn = el("button", "btn-primary btn-sm hidden", "Click to Enable Audio");
+  enableAudioBtn.id = "live-enable-audio-btn";
+  enableAudioBtn.type = "button";
+
+  const muteBtn = el("button", "btn-ghost btn-sm", "Mute Mic");
+  muteBtn.id = "live-mute-btn";
+  muteBtn.type = "button";
+
+  const interruptBtn = el("button", "btn-ghost btn-sm", "Interrupt");
+  interruptBtn.id = "live-interrupt-btn";
+  interruptBtn.type = "button";
+
+  const pauseBtn = el("button", "btn-secondary btn-sm", "Pause");
+  pauseBtn.id = "live-pause-btn";
+  pauseBtn.type = "button";
+
+  liveActions.appendChild(modeToggleBtn);
+  liveActions.appendChild(enableAudioBtn);
+  liveActions.appendChild(muteBtn);
+  liveActions.appendChild(interruptBtn);
+  liveActions.appendChild(pauseBtn);
+  stageRow.appendChild(liveActions);
+
+  liveBar.appendChild(stageRow);
+
+  const captionPreview = el("div", "live-caption-preview muted-text", "");
+  captionPreview.id = "live-caption-preview";
+  liveBar.appendChild(captionPreview);
+
+  mainPane.appendChild(liveBar);
+
+  // Back-in-Flow Pause Recap Card
+  const pauseRecapCard = el("section", "pause-recap-card hidden");
+  pauseRecapCard.id = "pause-recap-card";
+  pauseRecapCard.setAttribute("aria-label", "Paused Session Recap");
+
+  const recapHeader = el("div", "section-header");
+  recapHeader.appendChild(el("h3", null, "Back-in-Flow Thread Recap"));
+  const recapStatusBadge = el("span", "badge badge-paused", "Paused");
+  recapStatusBadge.id = "pause-recap-badge";
+  recapHeader.appendChild(recapStatusBadge);
+  pauseRecapCard.appendChild(recapHeader);
+
+  const recapSummaryEl = el("p", "pause-recap-summary", "");
+  recapSummaryEl.id = "pause-recap-summary";
+  pauseRecapCard.appendChild(recapSummaryEl);
+
+  const recapMetaEl = el("div", "pause-recap-meta muted-text");
+  recapMetaEl.id = "pause-recap-meta";
+  pauseRecapCard.appendChild(recapMetaEl);
+
+  const resumeChipsEl = el("div", "resume-chip-list");
+  resumeChipsEl.id = "pause-resume-chips";
+  pauseRecapCard.appendChild(resumeChipsEl);
+
+  const recapActions = el("div", "form-actions");
+  recapActions.style.marginTop = "0.65rem";
+  const resumeBtn = el("button", "btn-primary", "Resume & Speak");
+  resumeBtn.id = "live-resume-btn";
+  resumeBtn.type = "button";
+  recapActions.appendChild(resumeBtn);
+  pauseRecapCard.appendChild(recapActions);
+
+  mainPane.appendChild(pauseRecapCard);
 
   // Transcript feed
   const transcriptEl = el("div", "transcript-feed");
@@ -157,6 +305,398 @@ export function mountInterviewView(container, state) {
   layout.appendChild(mainPane);
   container.appendChild(layout);
 
+  function releasePendingComposerLock() {
+    if (pendingTextTurnCount > 0) {
+      pendingTextTurnCount = 0;
+    }
+    isBusy = false;
+    sendBtn.disabled = false;
+  }
+
+  function syncLiveUi() {
+    const isTextFallback = currentSettings.interaction_mode === "text_fallback";
+    const sessionStatus = activeDetail?.session?.status || null;
+    const effectiveState =
+      sessionStatus === "paused"
+        ? "paused"
+        : isTextFallback
+          ? "text_fallback"
+          : liveUiState;
+
+    voiceStage.dataset.liveState = effectiveState;
+    liveStateBadge.dataset.liveState = effectiveState;
+    liveStateBadge.textContent = LIVE_STATE_LABELS[effectiveState] || effectiveState;
+
+    if (effectiveState === "paused") {
+      liveStateBadge.className = "badge badge-paused live-state-badge";
+    } else if (
+      effectiveState === "greeting_and_chatting" ||
+      effectiveState === "assistant_speaking"
+    ) {
+      liveStateBadge.className = "badge badge-live-speaking live-state-badge";
+    } else if (effectiveState === "listening" || effectiveState === "user_speaking") {
+      liveStateBadge.className = "badge badge-sage live-state-badge";
+    } else {
+      liveStateBadge.className = "badge badge-muted live-state-badge";
+    }
+
+    modeToggleBtn.textContent = isTextFallback
+      ? "Mode: Text & Clip Fallback"
+      : "Mode: Live Audio (Default)";
+
+    muteBtn.textContent = isMicMuted ? "Unmute Mic" : "Mute Mic";
+
+    const diag = liveClient.getDiagnostics();
+    const wsOpen = diag.wsReadyState === WebSocket.OPEN;
+    const isActiveSession = Boolean(activeSessionId && sessionStatus === "active");
+
+    muteBtn.disabled = !wsOpen || isTextFallback || sessionStatus === "paused";
+    interruptBtn.disabled =
+      !wsOpen ||
+      isTextFallback ||
+      sessionStatus === "paused" ||
+      (effectiveState !== "assistant_speaking" &&
+        effectiveState !== "greeting_and_chatting" &&
+        diag.activeSources === 0);
+    pauseBtn.disabled = !isActiveSession || isPauseResumeBusy;
+
+    const needsAudioEnable =
+      !isTextFallback &&
+      isActiveSession &&
+      (audioBlocked || (!wsOpen && liveUiState !== "connecting"));
+    enableAudioBtn.classList.toggle("hidden", !needsAudioEnable);
+    if (needsAudioEnable) {
+      enableAudioBtn.textContent = audioBlocked
+        ? "Click to Enable Audio"
+        : "Click to Enable Audio";
+    }
+  }
+
+  const liveClient = createLiveSessionClient({
+    audioController: audioCtrl,
+    enableSpeechCaption: true,
+    speechLang: langSelect.value === "hindi" ? "hi-IN" : "en-IN",
+    onSessionReady: (msg) => {
+      const diag = liveClient.getDiagnostics();
+      if (diag.audioContextState === "running") {
+        audioBlocked = false;
+      }
+      if (msg.status === "paused") {
+        isInitialGreeting = false;
+        liveUiState = "paused";
+      } else if (isInitialGreeting) {
+        liveUiState = "greeting_and_chatting";
+      } else {
+        liveUiState = "listening";
+      }
+      syncLiveUi();
+    },
+    onStateChange: (msg) => {
+      const next = msg?.state || "listening";
+      if (isInitialGreeting && (next === "assistant_speaking" || next === "connecting")) {
+        liveUiState = "greeting_and_chatting";
+      } else {
+        if (next === "listening" || next === "user_speaking" || next === "paused" || next === "idle") {
+          isInitialGreeting = false;
+        }
+        liveUiState = next;
+      }
+      syncLiveUi();
+    },
+    onVadLevel: ({ rms }) => {
+      const pct = Math.min(100, Math.max(0, Math.round(Number(rms || 0) * 350)));
+      vuFill.style.width = `${pct}%`;
+      voiceStage.style.setProperty("--vu-scale", String(1 + Math.min(0.28, Number(rms || 0) * 1.4)));
+    },
+    onUserTranscript: (msg) => {
+      if (msg && msg.text) {
+        captionPreview.textContent = `You: ${msg.text}`;
+      }
+    },
+    onAssistantSpeak: (msg) => {
+      if (msg && msg.text) {
+        assistantCaptionAccum = msg.text;
+        captionPreview.textContent = `Biographer: ${msg.text}`;
+      }
+    },
+    onAssistantTranscript: (msg) => {
+      if (!msg || !msg.text) {
+        return;
+      }
+      if (msg.type === "assistant.transcript.delta") {
+        assistantCaptionAccum = `${assistantCaptionAccum}${msg.text}`;
+      } else {
+        assistantCaptionAccum = msg.text;
+      }
+      captionPreview.textContent = `Biographer: ${assistantCaptionAccum}`;
+    },
+    onAssistantInterrupted: () => {
+      isInitialGreeting = false;
+      assistantCaptionAccum = "";
+      liveUiState = "listening";
+      syncLiveUi();
+      state.notifyStatus("Biographer interrupted — listening to you.");
+    },
+    onTurnCommitted: async (msg) => {
+      const committedSessionId = msg?.turn_pair?.session_id || activeSessionId;
+      releasePendingComposerLock();
+      if (!committedSessionId || committedSessionId !== activeSessionId) {
+        return;
+      }
+      try {
+        activeDetail = await getSessionDetail(activeSessionId);
+        renderActiveSession();
+        renderSessionList();
+        if (typeof state.onDataChanged === "function") {
+          state.onDataChanged("interview");
+        }
+        const affect = msg?.turn_pair?.assistant_turn?.affect_tag || "neutral_detail";
+        const memCount = (msg?.turn_pair?.extracted_memories || []).length;
+        state.notifyStatus(`Live turn saved (${affect}; ${memCount} memory updates).`);
+      } catch (err) {
+        state.notifyStatus(`Could not refresh transcript: ${err.message}`, true);
+      }
+    },
+    onSessionPaused: async () => {
+      isInitialGreeting = false;
+      liveUiState = "paused";
+      releasePendingComposerLock();
+      if (activeSessionId) {
+        try {
+          const [detailRes, listRes] = await Promise.all([
+            getSessionDetail(activeSessionId),
+            listSessions(state.profileId),
+          ]);
+          activeDetail = detailRes;
+          sessions = listRes.sessions || sessions;
+          renderSessionList();
+          renderActiveSession();
+        } catch {
+          syncLiveUi();
+        }
+      } else {
+        syncLiveUi();
+      }
+    },
+    onSessionResumed: async () => {
+      liveUiState = "listening";
+      if (activeSessionId) {
+        try {
+          const [detailRes, listRes] = await Promise.all([
+            getSessionDetail(activeSessionId),
+            listSessions(state.profileId),
+          ]);
+          activeDetail = detailRes;
+          sessions = listRes.sessions || sessions;
+          renderSessionList();
+          renderActiveSession();
+        } catch {
+          syncLiveUi();
+        }
+      } else {
+        syncLiveUi();
+      }
+    },
+    onAudioBlocked: () => {
+      audioBlocked = true;
+      syncLiveUi();
+    },
+    onAudioUnlocked: () => {
+      audioBlocked = false;
+      syncLiveUi();
+    },
+    onMicUnavailable: (err) => {
+      syncLiveUi();
+      const reason = err && err.message ? err.message : "microphone unavailable";
+      state.notifyStatus(
+        `Microphone unavailable (${reason}); continuing with Audio-Out + Text/Clip fallback.`
+      );
+    },
+    onError: (err) => {
+      releasePendingComposerLock();
+      const code = err?.code || "LIVE_ERROR";
+      const message = err?.message || "Live audio error occurred.";
+      state.notifyStatus(`Live error (${code}): ${message}`, true);
+    },
+    onClose: () => {
+      releasePendingComposerLock();
+      isInitialGreeting = false;
+      if (activeDetail?.session?.status !== "paused") {
+        liveUiState = "idle";
+      }
+      vuFill.style.width = "0%";
+      voiceStage.style.removeProperty("--vu-scale");
+      syncLiveUi();
+    },
+  });
+
+  // Strictly read-only diagnostic hook for automated Chrome verification (never bypasses VAD/AudioWorklet)
+  window.__biographerLiveDiag = () => liveClient.getDiagnostics();
+
+  function teardownLive() {
+    isInitialGreeting = false;
+    assistantCaptionAccum = "";
+    isMicMuted = false;
+    liveClient.teardown();
+    liveUiState = "idle";
+    vuFill.style.width = "0%";
+    voiceStage.style.removeProperty("--vu-scale");
+    releasePendingComposerLock();
+    syncLiveUi();
+  }
+
+  async function refreshSettingsState() {
+    if (!state.profileId) {
+      return currentSettings;
+    }
+    try {
+      currentSettings = await getSettings(state.profileId);
+    } catch {
+      // Preserve last known settings on transient read failure
+    }
+    syncLiveUi();
+    return currentSettings;
+  }
+
+  async function connectLiveForActiveSession({
+    action = "greeting",
+    speakRecapTurnId = null,
+  } = {}) {
+    if (!activeSessionId || !state.profileId) {
+      return null;
+    }
+    if (currentSettings.interaction_mode === "text_fallback") {
+      syncLiveUi();
+      return null;
+    }
+    isInitialGreeting = action === "greeting";
+    assistantCaptionAccum = "";
+    liveUiState = action === "greeting" ? "greeting_and_chatting" : "connecting";
+    syncLiveUi();
+
+    const result = await liveClient.connect({
+      sessionId: activeSessionId,
+      profileId: state.profileId,
+      action,
+      interactionMode: currentSettings.interaction_mode || "live_audio",
+      languageMode: langSelect.value,
+      provider: currentSettings.provider || "local",
+      model: currentSettings.live_model || null,
+      voice: currentSettings.live_voice || null,
+      speakRecapTurnId: speakRecapTurnId || null,
+    });
+
+    if (result && result.error && result.error.code && result.error.code !== "WS_ERROR") {
+      state.notifyStatus(
+        `Live error (${result.error.code}): ${result.error.message || "Failed to connect live."}`,
+        true
+      );
+    }
+    const diag = liveClient.getDiagnostics();
+    audioBlocked = diag.audioContextState === "suspended";
+    syncLiveUi();
+    return result;
+  }
+
+  async function handleResumeFlow(selectedThread = null) {
+    if (!activeSessionId || !state.profileId || isPauseResumeBusy) {
+      return;
+    }
+    // Synchronously unlock AudioContext on click gesture BEFORE any await
+    const unlockRes = liveClient.unlockAudio();
+    audioBlocked = !unlockRes.unlocked;
+    isPauseResumeBusy = true;
+    syncLiveUi();
+
+    try {
+      const resumed = await resumeSession(activeSessionId, {
+        profile_id: state.profileId,
+        selected_thread: selectedThread || null,
+      });
+      await refreshSettingsState();
+      const [detailRes, listRes] = await Promise.all([
+        getSessionDetail(activeSessionId),
+        listSessions(state.profileId),
+      ]);
+      activeDetail = detailRes;
+      sessions = listRes.sessions || sessions;
+      renderSessionList();
+      renderActiveSession();
+
+      let liveRes = null;
+      if (currentSettings.interaction_mode !== "text_fallback") {
+        liveRes = await connectLiveForActiveSession({
+          action: "resume",
+          speakRecapTurnId: resumed.resume_turn ? resumed.resume_turn.id : null,
+        });
+      } else {
+        audioCtrl.speakText(resumed.resume_prompt);
+      }
+
+      if (typeof state.onDataChanged === "function") {
+        state.onDataChanged("interview");
+      }
+      if (!liveRes || !liveRes.error) {
+        state.notifyStatus("Session resumed — back in flow.");
+      }
+    } catch (err) {
+      state.notifyStatus(`Could not resume session: ${err.message}`, true);
+    } finally {
+      isPauseResumeBusy = false;
+      syncLiveUi();
+    }
+  }
+
+  function renderPauseRecapCard() {
+    recapMetaEl.replaceChildren();
+    resumeChipsEl.replaceChildren();
+
+    if (!activeDetail || activeDetail.session?.status !== "paused") {
+      pauseRecapCard.classList.add("hidden");
+      return;
+    }
+
+    const session = activeDetail.session;
+    const snap = session.active_thread_snapshot || {};
+    pauseRecapCard.classList.remove("hidden");
+    recapSummaryEl.textContent =
+      session.pause_summary || "Session paused safely. Resume whenever you feel ready.";
+
+    const metaItems = [];
+    if (snap.last_topic_label) {
+      metaItems.push(`Last topic: ${snap.last_topic_label}`);
+    }
+    if (snap.last_user_snippet) {
+      metaItems.push(`Your last memory: "${snap.last_user_snippet}"`);
+    }
+    if (snap.last_biographer_question) {
+      metaItems.push(`Open question: ${snap.last_biographer_question}`);
+    }
+    if (snap.draft_user_text) {
+      metaItems.push(`Saved draft: "${snap.draft_user_text}"`);
+      if (!textarea.value.trim()) {
+        textarea.value = snap.draft_user_text;
+      }
+    }
+    for (const line of metaItems) {
+      recapMetaEl.appendChild(el("div", "pause-recap-line", line));
+    }
+
+    const chips =
+      Array.isArray(snap.active_threads) && snap.active_threads.length > 0
+        ? snap.active_threads.slice(0, 3)
+        : defaultResumeChips(session.language_mode || langSelect.value, snap.paused_affect);
+
+    for (const chipLabel of chips) {
+      const chipBtn = el("button", "resume-chip", chipLabel);
+      chipBtn.type = "button";
+      chipBtn.addEventListener("click", () => {
+        void handleResumeFlow(chipLabel);
+      });
+      resumeChipsEl.appendChild(chipBtn);
+    }
+  }
+
   function renderPendingAudio() {
     pendingAudioBox.replaceChildren();
     if (!pendingAudio) {
@@ -196,13 +736,15 @@ export function mountInterviewView(container, state) {
         btn.classList.add("active");
       }
       const titleRow = el("strong", null, s.title);
-      const subRow = el(
-        "span",
-        "muted-text",
-        `Session ${s.session_number} · ${s.language_mode}`
+      const subWrap = el("div", "pill-list");
+      subWrap.appendChild(
+        el("span", "muted-text", `Session ${s.session_number} · ${s.language_mode}`)
       );
+      if (s.status === "paused") {
+        subWrap.appendChild(el("span", "badge badge-paused", "Paused"));
+      }
       btn.appendChild(titleRow);
-      btn.appendChild(subRow);
+      btn.appendChild(subWrap);
       btn.addEventListener("click", () => {
         void loadSession(s.id);
       });
@@ -215,6 +757,8 @@ export function mountInterviewView(container, state) {
     suggestionsBox.replaceChildren();
 
     if (!activeDetail) {
+      renderPauseRecapCard();
+      syncLiveUi();
       if (nextPreview) {
         goalTitle.textContent = `Next Session Preview (Session ${nextPreview.session_number})`;
         goalText.textContent = nextPreview.session_goal;
@@ -247,6 +791,9 @@ export function mountInterviewView(container, state) {
     goalTitle.textContent = `Session ${session.session_number} Goal (${session.language_mode})`;
     goalText.textContent = session.session_goal;
     hookText.textContent = `Opening Hook: ${session.opening_hook}`;
+
+    renderPauseRecapCard();
+    syncLiveUi();
 
     for (const turn of turns) {
       const bubble = el("article", `turn-bubble role-${turn.role}`);
@@ -329,6 +876,7 @@ export function mountInterviewView(container, state) {
   }
 
   async function loadSession(sessionId) {
+    teardownLive();
     if (!sessionId) {
       activeSessionId = null;
       activeDetail = null;
@@ -339,6 +887,7 @@ export function mountInterviewView(container, state) {
     try {
       activeSessionId = sessionId;
       activeDetail = await getSessionDetail(sessionId);
+      captionPreview.textContent = "";
       renderSessionList();
       renderActiveSession();
     } catch (err) {
@@ -385,19 +934,139 @@ export function mountInterviewView(container, state) {
     if (isBusy || !state.profileId) {
       return;
     }
+    // Synchronously teardown any previous live session and unlock AudioContext BEFORE any await
+    teardownLive();
+    const unlockRes = liveClient.unlockAudio();
+    audioBlocked = !unlockRes.unlocked;
+
     isBusy = true;
     newSessionBtn.disabled = true;
     try {
+      await refreshSettingsState();
       const created = await createAndSelectSession();
       if (created) {
-        state.notifyStatus(`Started ${created.title}.`);
+        let liveRes = null;
+        if (currentSettings.interaction_mode !== "text_fallback") {
+          liveRes = await connectLiveForActiveSession({ action: "greeting" });
+        }
+        if (!liveRes || !liveRes.error) {
+          state.notifyStatus(`Started ${created.title}.`);
+        }
       }
     } catch (err) {
       state.notifyStatus(`Could not create session: ${err.message}`, true);
     } finally {
       isBusy = false;
       newSessionBtn.disabled = false;
+      syncLiveUi();
     }
+  });
+
+  modeToggleBtn.addEventListener("click", async () => {
+    if (!state.profileId) {
+      return;
+    }
+    const previousMode = currentSettings.interaction_mode || "live_audio";
+    const nextMode =
+      previousMode === "text_fallback" ? "live_audio" : "text_fallback";
+    currentSettings = { ...currentSettings, interaction_mode: nextMode };
+    if (nextMode === "live_audio") {
+      const unlockRes = liveClient.unlockAudio();
+      audioBlocked = !unlockRes.unlocked;
+    } else {
+      teardownLive();
+    }
+    syncLiveUi();
+
+    try {
+      const updated = await updateSettings(state.profileId, {
+        provider: currentSettings.provider || "local",
+        interaction_mode: nextMode,
+      });
+      currentSettings = updated;
+      if (typeof state.onDataChanged === "function") {
+        state.onDataChanged("settings");
+      }
+      syncLiveUi();
+      if (
+        nextMode === "live_audio" &&
+        activeSessionId &&
+        activeDetail?.session?.status === "active"
+      ) {
+        await connectLiveForActiveSession({ action: "listen" });
+      }
+      state.notifyStatus(
+        nextMode === "live_audio"
+          ? "Switched to Live Audio (Default) mode."
+          : "Switched to Text & Clip Fallback mode."
+      );
+    } catch (err) {
+      currentSettings = { ...currentSettings, interaction_mode: previousMode };
+      syncLiveUi();
+      state.notifyStatus(`Failed to switch mode: ${err.message}`, true);
+    }
+  });
+
+  enableAudioBtn.addEventListener("click", async () => {
+    const unlockRes = liveClient.unlockAudio();
+    audioBlocked = !unlockRes.unlocked;
+    syncLiveUi();
+    const diag = liveClient.getDiagnostics();
+    if (
+      currentSettings.interaction_mode !== "text_fallback" &&
+      activeSessionId &&
+      activeDetail?.session?.status === "active" &&
+      diag.wsReadyState !== WebSocket.OPEN &&
+      diag.wsReadyState !== WebSocket.CONNECTING
+    ) {
+      await connectLiveForActiveSession({ action: "listen" });
+    }
+  });
+
+  muteBtn.addEventListener("click", () => {
+    isMicMuted = liveClient.setMuted(!isMicMuted);
+    syncLiveUi();
+  });
+
+  interruptBtn.addEventListener("click", () => {
+    liveClient.interrupt("manual");
+    syncLiveUi();
+  });
+
+  pauseBtn.addEventListener("click", async () => {
+    if (!activeSessionId || !state.profileId || isPauseResumeBusy) {
+      return;
+    }
+    isPauseResumeBusy = true;
+    syncLiveUi();
+    const draft = textarea.value.trim();
+    try {
+      teardownLive();
+      await pauseSession(activeSessionId, {
+        profile_id: state.profileId,
+        draft_user_text: draft || null,
+        reason: "user_pause",
+      });
+      const [detailRes, listRes] = await Promise.all([
+        getSessionDetail(activeSessionId),
+        listSessions(state.profileId),
+      ]);
+      activeDetail = detailRes;
+      sessions = listRes.sessions || sessions;
+      liveUiState = "paused";
+      renderSessionList();
+      renderActiveSession();
+      state.notifyStatus("Session paused — your thread and draft are saved.");
+    } catch (err) {
+      state.notifyStatus(`Could not pause session: ${err.message}`, true);
+    } finally {
+      isPauseResumeBusy = false;
+      syncLiveUi();
+    }
+  });
+
+  resumeBtn.addEventListener("click", () => {
+    void handleResumeFlow(null);
   });
 
   recordBtn.addEventListener("click", async () => {
@@ -406,6 +1075,15 @@ export function mountInterviewView(container, state) {
     }
     try {
       if (!audioCtrl.isRecording()) {
+        const diag = liveClient.getDiagnostics();
+        micMutedBeforeRecord = diag.muted;
+        liveClient.setMuted(true);
+        isMicMuted = true;
+        if (diag.activeSources > 0 || diag.state === "assistant_speaking") {
+          liveClient.interrupt("record_clip");
+        }
+        syncLiveUi();
+
         const speechLang = langSelect.value === "hindi" ? "hi-IN" : "en-IN";
         await audioCtrl.startRecording({
           speechLang,
@@ -424,6 +1102,10 @@ export function mountInterviewView(container, state) {
         recordBtn.textContent = "Record Voice";
         recordBtn.classList.remove("btn-recording");
         recordBtn.disabled = false;
+
+        isMicMuted = liveClient.setMuted(micMutedBeforeRecord);
+        syncLiveUi();
+
         if (recorded && recorded.blob && recorded.blob.size > 0) {
           await handleAudioUpload(
             recorded.blob,
@@ -436,6 +1118,8 @@ export function mountInterviewView(container, state) {
         }
       }
     } catch (err) {
+      isMicMuted = liveClient.setMuted(micMutedBeforeRecord);
+      syncLiveUi();
       recordBtn.textContent = "Record Voice";
       recordBtn.classList.remove("btn-recording");
       recordBtn.disabled = false;
@@ -476,8 +1160,29 @@ export function mountInterviewView(container, state) {
     sendBtn.disabled = true;
     try {
       if (!activeSessionId) {
+        liveClient.unlockAudio();
         await createAndSelectSession();
       }
+
+      const sessionStatus = activeDetail?.session?.status || "active";
+      const useLiveWs =
+        !pendingAudio &&
+        currentSettings.interaction_mode !== "text_fallback" &&
+        sessionStatus === "active";
+
+      if (useLiveWs && liveClient.sendText(trimmedText, langSelect.value)) {
+        textarea.value = "";
+        pendingTextTurnCount += 1;
+        state.notifyStatus("Sending live turn...");
+        return;
+      }
+
+      // REST fallback when pendingAudio exists, WS is connecting/closed, text_fallback, or paused
+      const diag = liveClient.getDiagnostics();
+      if (diag.activeSources > 0 || diag.state === "assistant_speaking") {
+        liveClient.interrupt("text_input");
+      }
+
       let transcriptStatus = "none";
       if (pendingAudio) {
         if (!trimmedText) {
@@ -508,16 +1213,18 @@ export function mountInterviewView(container, state) {
       state.notifyStatus(
         `Turn saved (${turnPair.assistant_turn.affect_tag}; ${extractedCount} memory updates).`
       );
-    } catch (err) {
-      state.notifyStatus(`Turn submission failed: ${err.message}`, true);
-    } finally {
       isBusy = false;
       sendBtn.disabled = false;
+    } catch (err) {
+      isBusy = false;
+      sendBtn.disabled = false;
+      state.notifyStatus(`Turn submission failed: ${err.message}`, true);
     }
   });
 
   async function refresh() {
     if (!state.profileId) {
+      teardownLive();
       sessions = [];
       activeSessionId = null;
       activeDetail = null;
@@ -527,18 +1234,23 @@ export function mountInterviewView(container, state) {
       return;
     }
     try {
-      const [listRes, previewRes] = await Promise.all([
+      const [listRes, previewRes, settingsRes] = await Promise.all([
         listSessions(state.profileId),
         getNextSessionPreview(state.profileId),
+        getSettings(state.profileId),
       ]);
+      currentSettings = settingsRes;
       sessions = listRes.sessions || [];
       nextPreview = previewRes;
       const stillValid = sessions.some((s) => s.id === activeSessionId);
       if (stillValid && activeSessionId) {
-        await loadSession(activeSessionId);
+        activeDetail = await getSessionDetail(activeSessionId);
+        renderSessionList();
+        renderActiveSession();
       } else if (sessions.length > 0) {
         await loadSession(sessions[sessions.length - 1].id);
       } else {
+        teardownLive();
         activeSessionId = null;
         activeDetail = null;
         renderSessionList();
@@ -553,23 +1265,32 @@ export function mountInterviewView(container, state) {
     if (!state.profileId) {
       return;
     }
+    teardownLive();
+    liveClient.unlockAudio();
     try {
+      await refreshSettingsState();
       const created = await createAndSelectSession({
         focus_chapter_id: focusChapterId,
         focus_annotation_id: focusAnnotationId,
       });
       if (created) {
-        state.notifyStatus(`Focused interview started: ${created.title}`);
+        let liveRes = null;
+        if (currentSettings.interaction_mode !== "text_fallback") {
+          liveRes = await connectLiveForActiveSession({ action: "greeting" });
+        }
+        if (!liveRes || !liveRes.error) {
+          state.notifyStatus(`Focused interview started: ${created.title}`);
+        }
       }
     } catch (err) {
       state.notifyStatus(`Could not start focused session: ${err.message}`, true);
     }
   }
 
-  // [A-TEAM-STUB:M5] Wire Live Audio default bar, greeting_and_chatting start flow, Pause/Resume/Interrupt controls, and #interview-record-btn live-VAD pause coexistence
-
   return {
     refresh,
+    refreshSettings: refreshSettingsState,
     startFocusedSession,
+    teardownLive,
   };
 }

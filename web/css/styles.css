@@ -726,4 +726,262 @@ mark.story-highlight.mark--applied {
   font-size: 0.9rem;
 }
 
-/* [A-TEAM-STUB:M5] Add responsive styles for Live Audio bar, VU meter, and Back-in-Flow pause recap card */
+/* Live Voice Studio Bar & Animated Voice Stage Orb */
+.live-studio-bar {
+  background: linear-gradient(135deg, #fffdf9 0%, #f8efe1 100%);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem 0.95rem;
+  margin-bottom: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.live-stage-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.voice-stage {
+  --vu-scale: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 210px;
+}
+
+.voice-orb {
+  position: relative;
+  width: 2.4rem;
+  height: 2.4rem;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+}
+
+.voice-orb-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 2px solid var(--border);
+  background: rgba(157, 78, 43, 0.08);
+  transition: transform 0.14s ease, border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.voice-orb-core {
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 999px;
+  background: var(--muted);
+  box-shadow: 0 0 0 0 rgba(157, 78, 43, 0.3);
+  transition: transform 0.14s ease, background-color 0.2s ease;
+}
+
+.voice-stage[data-live-state="connecting"] .voice-orb-core {
+  background: var(--accent);
+  animation: orbPulse 1.2s ease-in-out infinite;
+}
+
+.voice-stage[data-live-state="greeting_and_chatting"] .voice-orb-core,
+.voice-stage[data-live-state="assistant_speaking"] .voice-orb-core {
+  background: var(--accent);
+  animation: orbSpeak 0.95s ease-in-out infinite;
+}
+
+.voice-stage[data-live-state="greeting_and_chatting"] .voice-orb-ring,
+.voice-stage[data-live-state="assistant_speaking"] .voice-orb-ring {
+  border-color: var(--accent);
+  background: rgba(157, 78, 43, 0.16);
+  animation: orbRipple 1.2s ease-out infinite;
+}
+
+.voice-stage[data-live-state="listening"] .voice-orb-core {
+  background: var(--sage);
+  animation: orbBreathe 2.4s ease-in-out infinite;
+}
+
+.voice-stage[data-live-state="listening"] .voice-orb-ring {
+  border-color: #93c5ab;
+  background: rgba(45, 106, 79, 0.1);
+}
+
+.voice-stage[data-live-state="user_speaking"] .voice-orb-core {
+  background: var(--sage);
+  transform: scale(var(--vu-scale, 1.15));
+}
+
+.voice-stage[data-live-state="user_speaking"] .voice-orb-ring {
+  border-color: var(--sage);
+  background: rgba(45, 106, 79, 0.18);
+  transform: scale(calc(var(--vu-scale, 1.12)));
+}
+
+.voice-stage[data-live-state="paused"] .voice-orb-core {
+  background: #9b8878;
+}
+
+@keyframes orbPulse {
+  0%, 100% { transform: scale(0.92); opacity: 0.75; }
+  50% { transform: scale(1.12); opacity: 1; }
+}
+
+@keyframes orbSpeak {
+  0%, 100% { transform: scale(0.96); }
+  50% { transform: scale(1.22); }
+}
+
+@keyframes orbRipple {
+  0% { transform: scale(0.95); opacity: 0.9; }
+  100% { transform: scale(1.38); opacity: 0.15; }
+}
+
+@keyframes orbBreathe {
+  0%, 100% { transform: scale(0.95); opacity: 0.88; }
+  50% { transform: scale(1.08); opacity: 1; }
+}
+
+.voice-stage-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.live-vu-meter {
+  width: 100%;
+  max-width: 180px;
+  height: 7px;
+  border-radius: 999px;
+  background: #ebe2d3;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.live-vu-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--sage) 0%, var(--accent) 100%);
+  transition: width 0.08s linear;
+}
+
+.live-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.live-caption-preview {
+  font-size: 0.84rem;
+  min-height: 1.2em;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.live-caption-preview:empty {
+  display: none;
+}
+
+.badge-live-speaking {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.badge-paused {
+  background: #f4e6d2;
+  color: #7c4a1e;
+  border-color: #dec29e;
+}
+
+/* Back-in-Flow Pause Recap Card */
+.pause-recap-card {
+  background: linear-gradient(135deg, #fffaf2 0%, #f5ead8 100%);
+  border: 1px solid #dcc5a4;
+  border-left: 4px solid var(--accent);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+  margin-bottom: 0.9rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.pause-recap-summary {
+  margin: 0 0 0.5rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.pause-recap-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.84rem;
+  margin-bottom: 0.65rem;
+  overflow-wrap: anywhere;
+}
+
+.pause-recap-line {
+  overflow-wrap: anywhere;
+}
+
+.resume-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.resume-chip {
+  padding: 0.34rem 0.72rem;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--accent);
+  font-size: 0.82rem;
+  font-weight: 600;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.resume-chip:hover {
+  background: var(--accent-soft);
+}
+
+@media (max-width: 520px) {
+  .live-studio-bar,
+  .pause-recap-card {
+    padding: 0.7rem 0.75rem;
+  }
+
+  .live-stage-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .live-vu-meter {
+    max-width: 100%;
+  }
+
+  .live-controls-row {
+    width: 100%;
+  }
+}
+
