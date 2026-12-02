@@ -31,7 +31,6 @@ router = APIRouter(tags=["book"])
 def compile_book(
     request: Request, profile_id: str, payload: BookCompileRequest
 ) -> BookCompileOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.compile_book(profile_id, payload)
 
 
@@ -42,7 +41,6 @@ def get_timeline(
     era: str | None = Query(default=None),
     topic: str | None = Query(default=None),
 ) -> TimelineOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.get_timeline(profile_id, era=era, topic=topic)
 
 
@@ -52,25 +50,21 @@ def search_stories(
     profile_id: str,
     q: str = Query(..., min_length=1, max_length=200),
 ) -> SearchOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.search(profile_id, q)
 
 
 @router.get("/profiles/{profile_id}/chapters", response_model=list[ChapterSummaryOut])
 def list_chapters(request: Request, profile_id: str) -> list[ChapterSummaryOut]:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.list_chapters(profile_id)
 
 
 @router.get("/chapters/{chapter_id}", response_model=ChapterDetailOut)
 def get_chapter_detail(request: Request, chapter_id: str) -> ChapterDetailOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.get_chapter_detail(chapter_id)
 
 
 @router.get("/chapters/{chapter_id}/revisions", response_model=list[ChapterRevisionOut])
 def list_revisions(request: Request, chapter_id: str) -> list[ChapterRevisionOut]:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.list_revisions(chapter_id)
 
 
@@ -81,7 +75,6 @@ def diff_revisions(
     from_version: int = Query(..., ge=1),
     to_version: int = Query(..., ge=1),
 ) -> RevisionDiffOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.diff_revisions(
         chapter_id, from_version=from_version, to_version=to_version
     )
@@ -95,7 +88,6 @@ def diff_revisions(
 def create_annotation(
     request: Request, chapter_id: str, payload: AnnotationCreate
 ) -> AnnotationOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.create_annotation(chapter_id, payload)
 
 
@@ -103,7 +95,6 @@ def create_annotation(
 def update_annotation(
     request: Request, annotation_id: str, payload: AnnotationUpdate
 ) -> AnnotationOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.update_annotation(annotation_id, payload)
 
 
@@ -116,7 +107,6 @@ def expand_chapter(
     x_llm_api_key: str | None = Header(default=None, alias="X-LLM-Api-Key"),
     x_llm_model: str | None = Header(default=None, alias="X-LLM-Model"),
 ) -> ChapterDetailOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.expand_chapter(
         chapter_id=chapter_id,
         payload=payload,
@@ -130,7 +120,6 @@ def expand_chapter(
 def restore_revision(
     request: Request, chapter_id: str, version: int, payload: ChapterRestoreRequest
 ) -> ChapterDetailOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.restore_revision(chapter_id, version, payload)
 
 
@@ -140,5 +129,4 @@ def export_book(
     profile_id: str,
     fmt: Literal["markdown", "json"] = Query(default="markdown", alias="format"),
 ) -> BookExportOut:
-    # [A-TEAM-STUB:M6-book]
     return request.app.state.container.book.export_book(profile_id, fmt=fmt)

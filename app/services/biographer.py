@@ -2,14 +2,34 @@
 
 from __future__ import annotations
 
-from app.config import AppConfig
+import json
+import re
+import sqlite3
+import uuid
+from contextlib import closing
+from datetime import datetime, timezone
+from typing import Any
+
+from app.config import (
+    DEFAULT_PROVIDER_MODELS,
+    AppConfig,
+    is_masked_hint,
+    redact_secrets,
+    resolve_env_key,
+)
+from app.db.schema import begin_immediate, get_connection
 from app.schemas.api import (
+    AffectTag,
     BiographerAppError,
+    LanguageMode,
+    MemoryItemOut,
     ProviderName,
     SessionCreate,
     SessionDetailOut,
     SessionOut,
+    TranscriptStatus,
     TurnCreate,
+    TurnOut,
     TurnPairOut,
 )
 from app.services.interfaces import (
@@ -19,6 +39,970 @@ from app.services.interfaces import (
     MemoryServiceProtocol,
     StoreProtocol,
 )
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_TOKEN_RE = re.compile(r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+|[A-Za-z0-9]+")
+_YEAR_RE = re.compile(r"\b(19[3-9]\d|20[0-2]\d)\b")
+
+_KEYWORD_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "aaj",
+        "aap",
+        "aapka",
+        "aapke",
+        "aapki",
+        "about",
+        "achha",
+        "all",
+        "and",
+        "apna",
+        "apne",
+        "apni",
+        "are",
+        "aur",
+        "baad",
+        "baare",
+        "baat",
+        "bada",
+        "bade",
+        "badi",
+        "bahut",
+        "baje",
+        "bhi",
+        "bilkul",
+        "but",
+        "chahta",
+        "chahte",
+        "chaliye",
+        "chhod",
+        "chhodo",
+        "chhota",
+        "chhote",
+        "chhoti",
+        "chodo",
+        "din",
+        "dino",
+        "dinon",
+        "ek",
+        "for",
+        "from",
+        "gaya",
+        "gaye",
+        "gayi",
+        "hai",
+        "hain",
+        "ham",
+        "hum",
+        "humne",
+        "hua",
+        "hue",
+        "hui",
+        "in",
+        "is",
+        "itna",
+        "jab",
+        "jaise",
+        "jaisa",
+        "jise",
+        "kab",
+        "kabhi",
+        "kaisa",
+        "kaise",
+        "kaisi",
+        "kal",
+        "kam",
+        "kar",
+        "karna",
+        "karni",
+        "karte",
+        "karti",
+        "kaun",
+        "ke",
+        "ki",
+        "kisi",
+        "ko",
+        "koi",
+        "kuch",
+        "kya",
+        "lagta",
+        "lagte",
+        "lagti",
+        "liye",
+        "main",
+        "maine",
+        "mat",
+        "mein",
+        "mera",
+        "mere",
+        "meri",
+        "mil",
+        "mila",
+        "mili",
+        "mujhe",
+        "nahi",
+        "nahin",
+        "nhi",
+        "of",
+        "on",
+        "padta",
+        "padti",
+        "par",
+        "pehle",
+        "pehla",
+        "pehli",
+        "phir",
+        "raha",
+        "rahe",
+        "rahi",
+        "rahte",
+        "rehta",
+        "rehte",
+        "rehti",
+        "sab",
+        "sabse",
+        "samay",
+        "se",
+        "si",
+        "skip",
+        "tab",
+        "tha",
+        "the",
+        "thi",
+        "thin",
+        "this",
+        "to",
+        "toh",
+        "unka",
+        "unke",
+        "unki",
+        "unhone",
+        "us",
+        "use",
+        "waqt",
+        "was",
+        "were",
+        "with",
+        "woh",
+        "wo",
+        "yah",
+        "yahan",
+        "yeh",
+        "yes",
+        "zyada",
+        "अपने",
+        "अपनी",
+        "अभी",
+        "आज",
+        "आप",
+        "आपका",
+        "आपके",
+        "आपकी",
+        "इस",
+        "उनका",
+        "उनके",
+        "उनकी",
+        "उस",
+        "एक",
+        "और",
+        "कम",
+        "करना",
+        "करनी",
+        "करते",
+        "कुछ",
+        "के",
+        "को",
+        "क्या",
+        "गया",
+        "गई",
+        "गयी",
+        "गये",
+        "छोटा",
+        "छोटी",
+        "छोटे",
+        "ज़्यादा",
+        "था",
+        "थी",
+        "थीं",
+        "थे",
+        "दिन",
+        "नहीं",
+        "पर",
+        "फिर",
+        "बड़ा",
+        "बड़ी",
+        "बड़े",
+        "बहुत",
+        "बात",
+        "बारे",
+        "भी",
+        "में",
+        "मेरा",
+        "मेरे",
+        "मेरी",
+        "मैं",
+        "मैंने",
+        "मुझे",
+        "यहाँ",
+        "यह",
+        "रहता",
+        "रहती",
+        "रहते",
+        "रहा",
+        "रही",
+        "रहे",
+        "लिए",
+        "वह",
+        "वो",
+        "समय",
+        "से",
+        "हम",
+        "हमें",
+        "हाँ",
+        "ही",
+        "हुआ",
+        "हुई",
+        "हुए",
+        "है",
+        "हैं",
+    }
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _has_devanagari(text: str) -> bool:
+    return bool(_DEVANAGARI_RE.search(text))
+
+
+def _safe_json_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed if isinstance(x, str) and x.strip()]
+    except (ValueError, TypeError):
+        pass
+    return []
+
+
+def _safe_json_dict(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, TypeError):
+        pass
+    return {}
+
+
+def _extract_salient_keywords(
+    text: str,
+    language: LanguageServiceProtocol,
+    excluded_aliases: set[str] | None = None,
+) -> list[str]:
+    """Extract unseen domain words/proper nouns/years for grounded local reflection."""
+    nfc = language.normalize_nfc(text)
+    excluded = excluded_aliases or set()
+    scored: list[tuple[int, int, str]] = []
+    seen_fold: set[str] = set()
+
+    for idx, tok in enumerate(_TOKEN_RE.findall(nfc)):
+        low = tok.casefold()
+        if low in _KEYWORD_STOPWORDS or low in excluded or low in seen_fold:
+            continue
+        if len(tok) < 3 and not tok.isdigit():
+            continue
+        if tok.isdigit() and not _YEAR_RE.fullmatch(tok):
+            continue
+        seen_fold.add(low)
+        priority = 1
+        if tok[0].isupper() and idx > 0:
+            priority = 3
+        elif _YEAR_RE.fullmatch(tok):
+            priority = 3
+        elif len(tok) >= 5:
+            priority = 2
+        scored.append((priority, -idx, tok))
+
+    scored.sort(reverse=True)
+    return [item[2] for item in scored[:5]]
+
+
+def _pick_non_repeating(
+    candidates: list[str],
+    prior_assistant_texts: list[str],
+    *,
+    session_turn_count: int,
+) -> str:
+    """Pick a reply whose opening or question stem was not already used in this session."""
+    if not candidates:
+        return ""
+    prior_exact = {p.strip().casefold() for p in prior_assistant_texts if p.strip()}
+    prior_clauses: set[str] = set()
+    for prev in prior_assistant_texts:
+        parts = [seg.strip().casefold() for seg in re.split(r"[।.?\n]+", prev) if seg.strip()]
+        prior_clauses.update(parts)
+
+    offset = session_turn_count % len(candidates)
+    rotated = candidates[offset:] + candidates[:offset]
+
+    # Prefer candidates with zero clause overlap with prior turns
+    for cand in rotated:
+        norm = cand.strip().casefold()
+        if norm in prior_exact:
+            continue
+        cand_parts = [seg.strip().casefold() for seg in re.split(r"[।.?\n]+", cand) if seg.strip()]
+        if not any(part in prior_clauses for part in cand_parts if len(part) >= 18):
+            return cand
+
+    # Fallback: prefer any non-exact candidate
+    for cand in rotated:
+        if cand.strip().casefold() not in prior_exact:
+            return cand
+
+    return rotated[0]
+
+
+class LocalBiographerEngine:
+    """Compositional, affect-aware Hinglish & Hindi conversational biographer (zero-key default)."""
+
+    def __init__(self, language: LanguageServiceProtocol) -> None:
+        self.language = language
+
+    def compose_audio_only_reply(
+        self,
+        *,
+        requested_lang: LanguageMode,
+        prior_assistant_texts: list[str],
+        session_turn_count: int,
+    ) -> str:
+        """Respond warmly & honestly to audio-only local turns without fabricating transcripts (INV-8)."""
+        use_hindi = requested_lang == "hindi"
+        if use_hindi:
+            candidates = [
+                (
+                    "आपका वॉइस नोट सुरक्षित सहेज लिया गया है। अभी ऑफ़लाइन लोकल मोड में ऑडियो का स्वतः "
+                    "ट्रांसक्रिप्ट नहीं बनाया जाता — अगर आप चाहें तो नीचे मुख्य शब्द या कैप्शन जोड़ सकते हैं, "
+                    "या अपनी कहानी की अगली बात साझा कर सकते हैं।"
+                ),
+                (
+                    "धन्यवाद, आपकी आवाज़ की रिकॉर्डिंग सुरक्षित जुड़ गई है। लोकल मोड में हम ऑडियो से अपने आप "
+                    "शब्द नहीं गढ़ते — आप चाहें तो इसका संक्षिप्त विवरण लिख सकते हैं, या इसी याद का अगला हिस्सा "
+                    "आगे बढ़ा सकते हैं।"
+                ),
+                (
+                    "आपका यह ऑडियो संदेश संजो लिया गया है। जब आप सहज हों, आप चाहें तो इसमें एक छोटा-सा "
+                    "कैप्शन जोड़ दें या किसी नई याद के बारे में बताएं।"
+                ),
+            ]
+        else:
+            candidates = [
+                (
+                    "Aapka voice note surakshit save ho gaya hai. Abhi local offline mode mein audio ka "
+                    "transcript apne-aap nahi banaya jata — agar aap chahein to iske saath chhota caption "
+                    "jod sakte hain, ya apni kahani ki agli baat aage badha sakte hain."
+                ),
+                (
+                    "Dhanyawad, aapki aawaz ki recording surakshit jud gayi hai. Local mode mein hum bina "
+                    "transcription ke shabd nahi banate — aap chahein to mukhya shabd likh sakte hain, ya "
+                    "is yaad ka agla pehlu baant sakte hain."
+                ),
+                (
+                    "Aapka audio sandesh surakshit rakh liya gaya hai. Jab aap sahaj hon, aap chhota-sa "
+                    "caption likh sakte hain ya kisi aur yaad se baat aage badha sakte hain."
+                ),
+            ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=session_turn_count,
+        )
+
+    def compose_reply(
+        self,
+        *,
+        user_text: str,
+        user_script_mode: str,
+        requested_lang: LanguageMode,
+        affect_tag: AffectTag,
+        extracted_memories: list[MemoryItemOut],
+        all_memories: list[MemoryItemOut],
+        prior_turns: list[TurnOut],
+        session: SessionOut,
+    ) -> str:
+        prior_assistant_texts = [t.text for t in prior_turns if t.role == "assistant"]
+        turn_count = len(prior_turns)
+
+        if user_script_mode == "hindi" or (
+            user_script_mode == "mixed" and requested_lang == "hindi"
+        ):
+            reply_style = "hindi"
+        elif user_script_mode == "mixed" and requested_lang == "auto":
+            reply_style = "mixed"
+        else:
+            reply_style = "hinglish"
+
+        anchors = self._collect_anchors(
+            user_text=user_text,
+            extracted_memories=extracted_memories,
+            all_memories=all_memories,
+        )
+
+        if affect_tag == "grief_loss":
+            return self._compose_grief_reply(
+                reply_style=reply_style,
+                anchors=anchors,
+                prior_assistant_texts=prior_assistant_texts,
+                turn_count=turn_count,
+            )
+
+        if affect_tag == "hesitant_skip":
+            return self._compose_skip_pivot_reply(
+                reply_style=reply_style,
+                user_text=user_text,
+                deferred_items=extracted_memories,
+                all_memories=all_memories,
+                prior_assistant_texts=prior_assistant_texts,
+                turn_count=turn_count,
+            )
+
+        if affect_tag == "struggle_conflict":
+            return self._compose_struggle_reply(
+                reply_style=reply_style,
+                anchors=anchors,
+                prior_assistant_texts=prior_assistant_texts,
+                turn_count=turn_count,
+                session=session,
+            )
+
+        if affect_tag == "pride_milestone":
+            return self._compose_pride_reply(
+                reply_style=reply_style,
+                anchors=anchors,
+                prior_assistant_texts=prior_assistant_texts,
+                turn_count=turn_count,
+            )
+
+        if affect_tag == "nostalgia_warm":
+            return self._compose_nostalgia_reply(
+                reply_style=reply_style,
+                anchors=anchors,
+                prior_assistant_texts=prior_assistant_texts,
+                turn_count=turn_count,
+            )
+
+        return self._compose_neutral_reply(
+            reply_style=reply_style,
+            anchors=anchors,
+            prior_assistant_texts=prior_assistant_texts,
+            turn_count=turn_count,
+        )
+
+    def _collect_anchors(
+        self,
+        *,
+        user_text: str,
+        extracted_memories: list[MemoryItemOut],
+        all_memories: list[MemoryItemOut],
+    ) -> dict[str, Any]:
+        blocked_keys = {
+            m.canonical_key
+            for m in all_memories
+            if m.status in ("deferred", "resolved", "archived")
+        }
+
+        people: list[str] = []
+        places: list[str] = []
+        cues: list[str] = []
+        themes: list[str] = []
+        eras: list[str] = []
+        years: list[int] = []
+        known_alias_tokens: set[str] = set()
+
+        for mem in extracted_memories:
+            if mem.canonical_key in blocked_keys:
+                continue
+            for tok in self.language.build_search_aliases(mem.label).split():
+                known_alias_tokens.add(tok.casefold())
+            if mem.item_type == "person":
+                people.append(mem.label)
+            elif mem.item_type == "place":
+                places.append(mem.label)
+            elif mem.item_type == "sensory_cue":
+                cues.append(mem.label)
+            elif mem.item_type == "theme":
+                themes.append(mem.label)
+            elif mem.item_type == "era":
+                eras.append(mem.label)
+
+        for yr_match in _YEAR_RE.finditer(user_text):
+            yr_val = int(yr_match.group(1))
+            if yr_val not in years:
+                years.append(yr_val)
+
+        keywords = _extract_salient_keywords(
+            user_text,
+            self.language,
+            excluded_aliases=known_alias_tokens,
+        )
+
+        # Active unrelated thread available for gentle follow-up if needed
+        active_threads = [
+            m.label
+            for m in all_memories
+            if m.item_type == "open_thread"
+            and m.status in ("active", "explored")
+            and m.canonical_key not in blocked_keys
+        ]
+
+        return {
+            "person": people[0] if people else None,
+            "people": people,
+            "place": places[0] if places else None,
+            "cue": cues[0] if cues else None,
+            "theme": themes[0] if themes else None,
+            "era": eras[0] if eras else None,
+            "year": str(years[0]) if years else None,
+            "keyword": keywords[0] if keywords else None,
+            "keywords": keywords,
+            "active_thread": active_threads[0] if active_threads else None,
+        }
+
+    @staticmethod
+    def _anchor_phrase_hinglish(anchors: dict[str, Any], *, include_cue: bool = True) -> str:
+        bits: list[str] = []
+        if anchors["year"]:
+            bits.append(anchors["year"])
+        elif anchors["era"]:
+            bits.append(anchors["era"])
+        if anchors["place"]:
+            bits.append(anchors["place"])
+        if anchors["person"]:
+            bits.append(anchors["person"])
+        if include_cue and anchors["cue"]:
+            bits.append(anchors["cue"])
+        elif anchors["keyword"] and len(bits) < 2:
+            bits.append(anchors["keyword"])
+
+        if not bits:
+            return "is yaad"
+        if len(bits) == 1:
+            return bits[0]
+        if len(bits) == 2:
+            return f"{bits[0]} aur {bits[1]}"
+        return f"{bits[0]}, {bits[1]} aur {bits[2]}"
+
+    @staticmethod
+    def _anchor_phrase_hindi(anchors: dict[str, Any], *, include_cue: bool = True) -> str:
+        bits: list[str] = []
+        if anchors["year"]:
+            bits.append(anchors["year"])
+        elif anchors["era"]:
+            bits.append(anchors["era"])
+        if anchors["place"]:
+            bits.append(anchors["place"])
+        if anchors["person"]:
+            bits.append(anchors["person"])
+        if include_cue and anchors["cue"]:
+            bits.append(anchors["cue"])
+        elif anchors["keyword"] and len(bits) < 2:
+            bits.append(anchors["keyword"])
+
+        if not bits:
+            return "इस याद"
+        if len(bits) == 1:
+            return bits[0]
+        if len(bits) == 2:
+            return f"{bits[0]} और {bits[1]}"
+        return f"{bits[0]}, {bits[1]} और {bits[2]}"
+
+    @staticmethod
+    def _compose_grief_reply(
+        *,
+        reply_style: str,
+        anchors: dict[str, Any],
+        prior_assistant_texts: list[str],
+        turn_count: int,
+    ) -> str:
+        # Strict INV/AC-1 rule: tender condolence, gentle pacing, aap register, ZERO celebratory words or '!'.
+        person = anchors["person"]
+        place = anchors["place"]
+        if reply_style == "hindi":
+            subj = f"{person} से जुड़ा " if person else ""
+            person_poss = f"{person} की" if person else "उनकी"
+            place_note = f" ({place} के उस समय का)" if place else ""
+            candidates = [
+                (
+                    f"यह सुनकर मन बहुत भारी हो गया — {subj}यह दर्द शब्दों में कह पाना आसान नहीं होता{place_note}। "
+                    "हमें कोई जल्दबाज़ी नहीं है, आप बिल्कुल अपनी गति से चलिए। जब आप सहज महसूस करें, "
+                    "तो क्या आप उनकी कोई शांत, स्नेह भरी आदत साझा करना चाहेंगे, या हम अभी थोड़ा रुककर किसी और बात पर चलें?"
+                ),
+                (
+                    f"आपकी भावनाओं का पूरा सम्मान है — {person or 'अपने प्रियजन'} को खोने का ग़म बहुत गहरा होता है। "
+                    "आप जितना सहज महसूस करें, केवल उतना ही साझा कीजिए। क्या उनकी कोई कोमल याद या सीख आपके मन को सुकून देती है, "
+                    "या आप चाहें तो हम कुछ देर किसी शांत विषय की ओर मुड़ सकते हैं?"
+                ),
+                (
+                    f"{person_poss} कमी आज भी कितनी गहरी महसूस होती होगी, यह आपकी बात में साफ़ दिखता है। "
+                    "कृपया खुद पर कोई दबाव न रखें — अगर आपका मन हो, तो उनकी किस बात को आप हमेशा दिल से लगाए रखना चाहते हैं, "
+                    "या हम आज यहीं विश्राम भी ले सकते हैं?"
+                ),
+            ]
+        else:
+            subj = f"{person} se juda " if person else ""
+            person_poss = f"{person} ki" if person else "Unki"
+            place_note = f" ({place} ke us samay ka)" if place else ""
+            candidates = [
+                (
+                    f"Yeh sunkar dil bhar aaya — {subj}yeh dard shabdon mein kehna aasaan nahi hota{place_note}. "
+                    "Humein koi jaldi nahi hai, aap bilkul apni raftar se chaliye. Jab aap sahaj hon, "
+                    "to kya aap unki koi shant aur sukoon dene wali aadat baantna chahenge, ya hum kisi aur baat par chalein?"
+                ),
+                (
+                    f"Aapke ehsaason aur dukh ka poora sammaan hai — {person or 'kisi apne'} ko khone ka gham bahut gehra hota hai. "
+                    "Aap jitna sahaj mehsoos karein, utna hi baantein. Kya unki koi komal yaad ya seekh aapko aaj bhi sahara deti hai, "
+                    "ya aap chahein to hum thoda ruk kar kisi alag vishay par baat kar sakte hain?"
+                ),
+                (
+                    f"{person_poss} kami aur us waqt ki takleef kitni bhari rahi hogi, yeh aapki baat se mehsoos hota hai. "
+                    "Kripya khud par koi dabav na rakhein — agar aapka mann ho, to unki kaun-si pyaari baat aap hamesha yaad rakhna chahenge?"
+                ),
+            ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=turn_count,
+        )
+
+    def _compose_skip_pivot_reply(
+        self,
+        *,
+        reply_style: str,
+        user_text: str,
+        deferred_items: list[MemoryItemOut],
+        all_memories: list[MemoryItemOut],
+        prior_assistant_texts: list[str],
+        turn_count: int,
+    ) -> str:
+        # Exclude every deferred/resolved/archived item AND anything overlapping skip/deferred tokens
+        deferred_ids = {d.id for d in deferred_items}
+        skip_tokens: set[str] = set()
+        deferred_labels = [
+            m.label
+            for m in all_memories
+            if m.status in ("deferred", "resolved", "archived")
+        ]
+        for item in [user_text, *(d.label for d in deferred_items), *deferred_labels]:
+            for tok in self.language.build_search_aliases(item).split():
+                if len(tok) >= 3:
+                    skip_tokens.add(tok.casefold())
+
+        pivot_label: str | None = None
+        for mem in all_memories:
+            if mem.id in deferred_ids:
+                continue
+            if mem.status not in ("active", "explored"):
+                continue
+            if mem.item_type not in ("open_thread", "place", "person", "era", "theme"):
+                continue
+            mem_tokens = {
+                tok.casefold()
+                for tok in self.language.build_search_aliases(mem.label).split()
+                if len(tok) >= 3
+            }
+            if skip_tokens & mem_tokens:
+                continue
+            pivot_label = mem.label
+            if mem.item_type == "open_thread":
+                break
+
+        if reply_style == "hindi":
+            if pivot_label:
+                candidates = [
+                    (
+                        "बिल्कुल ठीक है, आपकी सहजता सबसे पहले है — हम इस विषय को यहीं छोड़ देते हैं। "
+                        f"अगर आप चाहें, तो क्या हम '{pivot_label}' से जुड़े किसी हल्के या अलग किस्से की ओर चलें?"
+                    ),
+                    (
+                        "आपकी मर्ज़ी का पूरा सम्मान है, इस पर बात करने की कोई ज़रूरत नहीं। "
+                        f"जब आप तैयार हों, तो '{pivot_label}' के बारे में आप क्या साझा करना चाहेंगे?"
+                    ),
+                ]
+            else:
+                candidates = [
+                    (
+                        "बिल्कुल ठीक है, आपकी सहजता सबसे पहले है — हम इस विषय को यहीं छोड़ देते हैं। "
+                        "आप अपनी मर्ज़ी से अपने बचपन, किसी पसंदीदा जगह, त्योहार या पुराने मित्र के बारे में नई बात शुरू कर सकते हैं।"
+                    ),
+                    (
+                        "कोई बात नहीं, हम इस हिस्से को छोड़ देते हैं। "
+                        "आपका मन हो तो अपने किसी अच्छे दोस्त, स्कूल के दिनों या पसंदीदा खाने से जुड़ी याद बताइए।"
+                    ),
+                ]
+        else:
+            if pivot_label:
+                candidates = [
+                    (
+                        "Bilkul theek hai, aapki sahajta sabse pehle hai — hum is baat ko yahin chhod dete hain. "
+                        f"Agar aap chahein, to kya hum '{pivot_label}' se jude kisi alag kisse ki taraf chalein?"
+                    ),
+                    (
+                        "Aapki marzi ka poora sammaan hai, is vishay par baat karne ki koi zaroorat nahi. "
+                        f"Jab aap taiyar hon, to '{pivot_label}' ke baare mein aap kya baantna chahenge?"
+                    ),
+                ]
+            else:
+                candidates = [
+                    (
+                        "Bilkul theek hai, aapki sahajta sabse pehle hai — hum is baat ko yahin chhod dete hain. "
+                        "Aap apni marzi se kisi bhi naye daur, pasandida jagah, tyohar ya kisi purane dost ke baare mein baat shuru kar sakte hain."
+                    ),
+                    (
+                        "Koi baat nahi, hum is hisse ko yahin chhod dete hain. "
+                        "Aap chahein to apne school ke dinon, kisi pasandida shehar ya parivar ke kisi halke-phulke kisse se aage badh sakte hain."
+                    ),
+                ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=turn_count,
+        )
+
+    def _compose_struggle_reply(
+        self,
+        *,
+        reply_style: str,
+        anchors: dict[str, Any],
+        prior_assistant_texts: list[str],
+        turn_count: int,
+        session: SessionOut,
+    ) -> str:
+        del session
+        if reply_style == "hindi":
+            focus = self._anchor_phrase_hindi(anchors, include_cue=False)
+            candidates = [
+                (
+                    f"{focus} के उस कठिन दौर से गुज़रना आसान नहीं था — आपकी हिम्मत और मेहनत साफ दिखती है। "
+                    "उस मुश्किल समय में आपको सबसे ज़्यादा सहारा किस व्यक्ति या किस विचार से मिला?"
+                ),
+                (
+                    f"{focus} में आपने जो संघर्ष झेला, उसने आपके सफ़र को गहराई दी होगी। "
+                    "उस दौर की रोज़मर्रा की सबसे बड़ी चुनौती क्या थी, और आपने उससे कैसे पार पाया?"
+                ),
+                (
+                    f"{focus} से जुड़ी ये परेशानियाँ सुनकर लगता है कि आपने बहुत धैर्य रखा। "
+                    "उस अनुभव के बाद आपकी ज़िंदगी या सोच में क्या बड़ा बदलाव आया?"
+                ),
+                (
+                    f"{focus} के उन मुश्किल दिनों का ज़िक्र करने के लिए धन्यवाद। "
+                    "अगर आप उस समय के अपने आप से आज कुछ कह पाते, तो क्या बात सबसे पहले याद दिलाते?"
+                ),
+            ]
+        else:
+            focus = self._anchor_phrase_hinglish(anchors, include_cue=False)
+            if reply_style == "mixed" and anchors["keyword"]:
+                focus = f"{focus} ({anchors['keyword']})"
+            candidates = [
+                (
+                    f"{focus} ke us mushkil daur se guzarna aasaan nahi tha — aapki himmat aur mehnat saaf jhalakti hai. "
+                    "Us kathin samay mein aapko sabse zyada sahara kis vyakti ya kis baat ne diya?"
+                ),
+                (
+                    f"{focus} mein aapne jo sangharsh jhela, usne aapke safar ko ek alag mazbooti di hogi. "
+                    "Us samay rozmarra ki sabse badi dikkat kya thi, aur aapne usse kaise raasta nikala?"
+                ),
+                (
+                    f"{focus} ki yeh pareshaniyan sunkar lagta hai ki aapne bahut dhairya rakha. "
+                    "Us mushkil padav ke baad aapki zindagi ya nazariye mein kya bada badlav aaya?"
+                ),
+                (
+                    f"{focus} ke un kathin dinon ka zikr baantne ke liye shukriya. "
+                    "Us daur mein kaun-sa ek chhota pal ya ummeed thi jisne aapko aage badhne ki taqat di?"
+                ),
+            ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=turn_count,
+        )
+
+    def _compose_pride_reply(
+        self,
+        *,
+        reply_style: str,
+        anchors: dict[str, Any],
+        prior_assistant_texts: list[str],
+        turn_count: int,
+    ) -> str:
+        if reply_style == "hindi":
+            focus = self._anchor_phrase_hindi(anchors)
+            candidates = [
+                (
+                    f"{focus} से जुड़ा यह पड़ाव आपके जीवन का बहुत गौरवशाली पल रहा होगा। "
+                    "जब यह कामयाबी मिली, तो आपने सबसे पहले किसे खबर दी और घर का माहौल कैसा था?"
+                ),
+                (
+                    f"{focus} पर जो सफलता और गर्व आपको मिला, वह आपकी लगातार मेहनत का फल था। "
+                    "उस दिन की कौन-सी छोटी-सी बात या चेहरे की मुस्कान आपको आज भी याद है?"
+                ),
+                (
+                    f"{focus} का यह अनुभव आपकी कहानी का एक चमकता हुआ अध्याय है। "
+                    "इस उपलब्धि तक पहुँचने में किसकी दुआ या मार्गदर्शन सबसे बड़ा सहारा बना?"
+                ),
+                (
+                    f"{focus} के इस खास मौके के बारे में जानकर बहुत अच्छा लगा। "
+                    "उस पल के बाद आपके अंदर क्या नया विश्वास या सपना जागा?"
+                ),
+            ]
+        else:
+            focus = self._anchor_phrase_hinglish(anchors)
+            candidates = [
+                (
+                    f"{focus} se juda yeh padav aapki zindagi ka behad garv bhara pal raha hoga. "
+                    "Jab yeh kamyabi mili, to aapne sabse pehle yeh khabar kise sunayi aur sabka kya reaction tha?"
+                ),
+                (
+                    f"{focus} par jo safalta aur garv mehsoos hua, woh aapki lagatar mehnat ka nateeja tha. "
+                    "Us din ki kaun-si chhoti-si baat ya muskaan aapko aaj bhi sabse zyada yaad aati hai?"
+                ),
+                (
+                    f"{focus} ka yeh anubhav aapki kahani ka ek roshan mod hai. "
+                    "Is uplabdhi tak pahunchne mein kis ka saath ya seekh aapke liye sabse bada sahara bani?"
+                ),
+                (
+                    f"{focus} ke is khaas mauke ke baare mein jaankar bahut achha laga. "
+                    "Us pal ke baad aapke jeevan aur sapnon mein kya naya badlav aaya?"
+                ),
+            ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=turn_count,
+        )
+
+    def _compose_nostalgia_reply(
+        self,
+        *,
+        reply_style: str,
+        anchors: dict[str, Any],
+        prior_assistant_texts: list[str],
+        turn_count: int,
+    ) -> str:
+        if reply_style == "hindi":
+            focus = self._anchor_phrase_hindi(anchors)
+            person_poss = f"{anchors['person']} की" if anchors["person"] else "उनकी"
+            candidates = [
+                (
+                    f"{focus} से जुड़ी आपकी यह याद बहुत अपनापन और गरमाहट लिए हुए है। "
+                    "उस समय का माहौल, आवाज़ें या कोई खास खुशबू आज भी आपको किस तरह याद आती है?"
+                ),
+                (
+                    f"{focus} के बारे में सुनकर वह पूरा दृश्य आँखों के सामने आ जाता है। "
+                    f"{person_poss} कौन-सी आदत, सीख या कही हुई बात आज भी आपके दिल के सबसे करीब है?"
+                ),
+                (
+                    f"{focus} की इन यादों में एक खूबसूरत सुकून झलकता है। "
+                    "उस दौर में आपके साथ और कौन-कौन शामिल रहता था, और आपका दिन कैसे गुज़रता था?"
+                ),
+                (
+                    f"{focus} से जुड़ा कोई छोटा-सा मज़ेदार या अनकहा किस्सा क्या आप साझा करना चाहेंगे, "
+                    "जिसे सोचकर आज भी आपके चेहरे पर मुस्कान आ जाती है?"
+                ),
+                (
+                    f"{focus} का यह समय आपके दिल में बहुत ख़ास जगह रखता है। "
+                    "उन दिनों की कौन-सी परंपरा या रोज़मर्रा की रीत आप आज भी अपने जीवन में संजोए हुए हैं?"
+                ),
+            ]
+        else:
+            focus = self._anchor_phrase_hinglish(anchors)
+            person_poss = f"{anchors['person']} ki" if anchors["person"] else "Unki"
+            if reply_style == "mixed" and anchors["keyword"] and not _has_devanagari(focus):
+                focus = f"{focus} — {anchors['keyword']}"
+            candidates = [
+                (
+                    f"{focus} se judi aapki yeh yaad bahut apnapan aur garmahat liye hue hai. "
+                    "Us samay ka mahaul, aawazein ya koi khaas khushbu aaj bhi aapko kaise yaad aati hai?"
+                ),
+                (
+                    f"{focus} ke baare mein sunkar woh poora manzar aankhon ke saamne aa jata hai. "
+                    f"{person_poss} kaun-si aadat, seekh ya kahi hui baat aaj bhi aapke dil ke sabse kareeb hai?"
+                ),
+                (
+                    f"{focus} ki in yaadon mein ek pyaara sukoon jhalakta hai. "
+                    "Us daur mein aapke saath aur kaun-kaun shaamil rehta tha, aur aam din kaise guzarte the?"
+                ),
+                (
+                    f"{focus} se juda koi chhota-sa dilchasp ya ankaha kissa aap baantna chahenge, "
+                    "jise yaad karke aaj bhi aapke chehre par muskaan aa jati hai?"
+                ),
+                (
+                    f"{focus} ka yeh waqt aapki kahani mein bahut khaas jagah rakhta hai. "
+                    "Un dinon ki kaun-si chhoti rasm ya aadat aapne aaj bhi apne saath rakhi hui hai?"
+                ),
+            ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=turn_count,
+        )
+
+    def _compose_neutral_reply(
+        self,
+        *,
+        reply_style: str,
+        anchors: dict[str, Any],
+        prior_assistant_texts: list[str],
+        turn_count: int,
+    ) -> str:
+        if reply_style == "hindi":
+            focus = self._anchor_phrase_hindi(anchors)
+            candidates = [
+                (
+                    f"{focus} के बारे में आपने जो जानकारी दी, उससे आपकी कहानी का एक स्पष्ट संदर्भ मिलता है। "
+                    "उस समय आपकी रोज़मर्रा की दिनचर्या कैसी थी और सबसे यादगार अनुभव क्या रहा?"
+                ),
+                (
+                    f"{focus} का यह प्रसंग आपकी जीवन-यात्रा का एक अहम हिस्सा लगता है। "
+                    "उस दौर में किन लोगों का साथ आपके लिए सबसे महत्वपूर्ण था?"
+                ),
+                (
+                    f"{focus} से जुड़ी यह बात आगे की कहानी समझने के लिए बहुत उपयोगी है। "
+                    "वहाँ का माहौल कैसा था और उस समय आपके मन में क्या मुख्य विचार चल रहे थे?"
+                ),
+                (
+                    f"{focus} के बारे में सुनकर उत्सुकता होती है — उस पड़ाव के बाद आपकी कहानी किस नए मोड़ पर पहुँची?"
+                ),
+            ]
+        else:
+            focus = self._anchor_phrase_hinglish(anchors)
+            candidates = [
+                (
+                    f"{focus} ke baare mein aapne ek mahatvapurna shuruat batayi hai. "
+                    "Us samay aapki rozmarra ki zindagi kaisi thi aur wahan ka sabse yaadgar anubhav kya raha?"
+                ),
+                (
+                    f"{focus} ka yeh zikr aapke jeevan ke safar ka ek ahem hissa lagta hai. "
+                    "Us daur mein kin logon ke saath aapne sabse zyada waqt bitaya?"
+                ),
+                (
+                    f"{focus} se judi yeh baat aage ki kahani samajhne ke liye bahut zaroori hai. "
+                    "Us jagah aur samay ka mahaul kaisa tha, aur aapke mann mein kya khayal rehte the?"
+                ),
+                (
+                    f"{focus} ke baare mein jaankar utsukta hoti hai — is padav ke baad aapki kahani kis naye mod par aayi?"
+                ),
+            ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=turn_count,
+        )
 
 
 class BiographerEngine:
@@ -39,24 +1023,617 @@ class BiographerEngine:
         self.language = language
         self.llm_client = llm_client
         self.memory = memory
+        self._local_engine = LocalBiographerEngine(language=language)
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> SessionOut:
+        return SessionOut(
+            id=row["id"],
+            profile_id=row["profile_id"],
+            session_number=int(row["session_number"]),
+            title=row["title"],
+            language_mode=row["language_mode"],
+            session_goal=row["session_goal"],
+            opening_hook=row["opening_hook"],
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_turn(row: sqlite3.Row) -> TurnOut:
+        return TurnOut(
+            id=row["id"],
+            session_id=row["session_id"],
+            profile_id=row["profile_id"],
+            turn_index=int(row["turn_index"]),
+            role=row["role"],
+            text=row["text"],
+            script_mode=row["script_mode"],
+            affect_tag=row["affect_tag"],
+            audio_id=row["audio_id"],
+            transcript_status=row["transcript_status"],
+            engine_used=row["engine_used"],
+            provider=row["provider"],
+            model=row["model"],
+            tts_hints=_safe_json_dict(row["tts_hints_json"]),
+            created_at=row["created_at"],
+        )
+
+    def _build_focus_framing(
+        self,
+        *,
+        session_number: int,
+        language_mode: LanguageMode,
+        focus_chapter: sqlite3.Row | None,
+        focus_annotation: sqlite3.Row | None,
+        prior_hooks: set[str],
+        prior_goals: set[str],
+    ) -> tuple[str, str]:
+        use_hindi = language_mode == "hindi"
+        chapter_title = focus_chapter["title"] if focus_chapter is not None else None
+        chapter_era = focus_chapter["era"] if focus_chapter is not None else None
+
+        if focus_annotation is not None:
+            quote = self.language.normalize_nfc(focus_annotation["selected_quote"]).strip()
+            note = self.language.normalize_nfc(focus_annotation["note_text"]).strip()
+            has_audio = bool(focus_annotation["audio_id"])
+            if use_hindi:
+                goal_base = (
+                    f"सत्र {session_number}: अध्याय '{chapter_title or 'आपकी कहानी'}' में चिह्नित अंश "
+                    f"\"{quote[:60]}\" पर गहराई से विस्तार करना।"
+                )
+                if note:
+                    hook_base = (
+                        f"आपने '{chapter_title or 'अपने अध्याय'}' में \"{quote}\" को चिह्नित करते हुए लिखा है: "
+                        f"\"{note}\" — आइए इसी हिस्से को और विस्तार से सुनते हैं, उस समय का कौन-सा पहलू आप जोड़ना चाहेंगे?"
+                    )
+                elif has_audio:
+                    hook_base = (
+                        f"आपने '{chapter_title or 'अपने अध्याय'}' में \"{quote}\" अंश पर अपना वॉइस नोट जोड़ा है — "
+                        "आइए इस हिस्से पर और बात करते हैं, आप इस याद में कौन-सी नई बात जोड़ना चाहेंगे?"
+                    )
+                else:
+                    hook_base = (
+                        f"आइए '{chapter_title or 'आपके अध्याय'}' के इस खास अंश \"{quote}\" पर थोड़ा और विस्तार से बात करते हैं — "
+                        "उस समय से जुड़ी कौन-सी बात आपको सबसे ज़्यादा याद आती है?"
+                    )
+            else:
+                goal_base = (
+                    f"Session {session_number}: Chapter '{chapter_title or 'aapki kahani'}' ke hisse "
+                    f"\"{quote[:60]}\" par aur gehrai se baat karna."
+                )
+                if note:
+                    hook_base = (
+                        f"Aapne '{chapter_title or 'apne chapter'}' mein \"{quote}\" highlight karke likha hai: "
+                        f"\"{note}\" — aaiye is hisse ko aur vistar se samajhte hain, us pal ke baare mein aap aur kya batana chahenge?"
+                    )
+                elif has_audio:
+                    hook_base = (
+                        f"Aapne '{chapter_title or 'apne chapter'}' mein \"{quote}\" hisse par apna voice note joda hai — "
+                        "aaiye is par aur baat karte hain, aap is yaad mein kaun-sa naya pehlu jodna chahenge?"
+                    )
+                else:
+                    hook_base = (
+                        f"Aaiye '{chapter_title or 'aapke chapter'}' ke is khaas hisse \"{quote}\" ko aur gehrai se dekhte hain — "
+                        "us samay ki kaun-si baat aap aur vistar se baantna chahenge?"
+                    )
+        else:
+            title_label = chapter_title or "aapki kahani"
+            era_note = f" ({chapter_era})" if chapter_era else ""
+            if use_hindi:
+                goal_base = f"सत्र {session_number}: अध्याय '{title_label}'{era_note} की यादों को और विस्तार देना।"
+                hook_base = (
+                    f"आइए आपके अध्याय '{title_label}' को थोड़ा और गहराई से आगे बढ़ाते हैं — "
+                    "इस अध्याय से जुड़ा कौन-सा अनकहा किस्सा या व्यक्ति आज आप जोड़ना चाहेंगे?"
+                )
+            else:
+                goal_base = f"Session {session_number}: Chapter '{title_label}'{era_note} ki yaadon ko aur vistar dena."
+                hook_base = (
+                    f"Aaiye aapke chapter '{title_label}' ko aur gehrai se aage badhate hain — "
+                    "is adhyay se juda kaun-sa ankaha kissa ya vyakti aaj aap jodna chahenge?"
+                )
+
+        goal = goal_base if goal_base not in prior_goals else f"{goal_base} (#{session_number})"
+        hook = hook_base if hook_base not in prior_hooks else f"[Session {session_number}] {hook_base}"
+        return goal, hook
 
     def create_session(self, profile_id: str, payload: SessionCreate) -> SessionOut:
-        # [A-TEAM-STUB:M5-biographer]
-        raise BiographerAppError(
-            501, "STUB_M5", "BiographerEngine.create_session not implemented yet."
-        )
+        profile = self.store.get_profile(profile_id)
+        language_mode: LanguageMode = payload.language_mode or profile.preferred_language or "auto"
+
+        focus_chapter: sqlite3.Row | None = None
+        focus_annotation: sqlite3.Row | None = None
+        prior_hooks: set[str] = set()
+        prior_goals: set[str] = set()
+
+        with closing(get_connection(self.config.db_path)) as conn:
+            if payload.focus_chapter_id:
+                focus_chapter = conn.execute(
+                    """
+                    SELECT id, profile_id, title, era
+                    FROM chapters
+                    WHERE id = ? AND profile_id = ?
+                    """,
+                    (payload.focus_chapter_id, profile_id),
+                ).fetchone()
+                if focus_chapter is None:
+                    raise BiographerAppError(
+                        404,
+                        "CHAPTER_NOT_FOUND",
+                        f"Chapter '{payload.focus_chapter_id}' was not found.",
+                    )
+
+            if payload.focus_annotation_id:
+                focus_annotation = conn.execute(
+                    """
+                    SELECT id, chapter_id, profile_id, selected_quote, note_text, audio_id, intent
+                    FROM annotations
+                    WHERE id = ? AND profile_id = ?
+                    """,
+                    (payload.focus_annotation_id, profile_id),
+                ).fetchone()
+                if focus_annotation is None:
+                    raise BiographerAppError(
+                        404,
+                        "ANNOTATION_NOT_FOUND",
+                        f"Annotation '{payload.focus_annotation_id}' was not found.",
+                    )
+                if (
+                    payload.focus_chapter_id
+                    and focus_annotation["chapter_id"] != payload.focus_chapter_id
+                ):
+                    raise BiographerAppError(
+                        422,
+                        "ANNOTATION_CHAPTER_MISMATCH",
+                        "Annotation does not belong to the specified chapter.",
+                    )
+                if focus_chapter is None:
+                    focus_chapter = conn.execute(
+                        """
+                        SELECT id, profile_id, title, era
+                        FROM chapters
+                        WHERE id = ? AND profile_id = ?
+                        """,
+                        (focus_annotation["chapter_id"], profile_id),
+                    ).fetchone()
+
+            prior_rows = conn.execute(
+                """
+                SELECT session_goal, opening_hook
+                FROM sessions
+                WHERE profile_id = ?
+                """,
+                (profile_id,),
+            ).fetchall()
+            prior_hooks = {r["opening_hook"] for r in prior_rows if r["opening_hook"]}
+            prior_goals = {r["session_goal"] for r in prior_rows if r["session_goal"]}
+
+        plan = self.memory.plan_next_session(profile_id)
+        session_goal = plan.session_goal
+        opening_hook = plan.opening_hook
+        target_thread_ids = list(plan.target_thread_ids)
+
+        if focus_chapter is not None or focus_annotation is not None:
+            session_goal, opening_hook = self._build_focus_framing(
+                session_number=plan.session_number,
+                language_mode=language_mode,
+                focus_chapter=focus_chapter,
+                focus_annotation=focus_annotation,
+                prior_hooks=prior_hooks,
+                prior_goals=prior_goals,
+            )
+        elif payload.language_mode == "hindi" and not _has_devanagari(opening_hook):
+            # Honor explicit Hindi session override even if profile preferred_language was 'auto'/'hinglish'
+            if not target_thread_ids:
+                hindi_hooks = [
+                    "नमस्ते! आपकी जीवन-कथा शुरू करने के लिए, आप अपने बचपन के किस घर या प्यारी याद से शुरुआत करना चाहेंगे?",
+                    "नमस्ते! आज की बातचीत में आप अपने परिवार या पुराने दिनों का कौन-सा किस्सा साझा करना चाहेंगे?",
+                    "नमस्ते! आइए आपकी ज़िंदगी के एक नए पहलू से जुड़ते हैं — कौन-सी याद आज आपके दिल के सबसे करीब है?",
+                ]
+                opening_hook = next((h for h in hindi_hooks if h not in prior_hooks), f"[सत्र {plan.session_number}] {hindi_hooks[0]}")
+                hindi_goal = f"सत्र {plan.session_number}: आपके जीवन के अनकहे पलों और प्रिय यादों को सुनना।"
+                session_goal = hindi_goal if hindi_goal not in prior_goals else f"{hindi_goal} (#{plan.session_number})"
+            else:
+                lead_label, lead_valence = self._lookup_memory_display(
+                    profile_id, target_thread_ids[0], prefer_script="hindi"
+                )
+                display_lead = lead_label or "आपकी पिछली याद"
+                if lead_valence in ("tender_grief", "grief_loss"):
+                    hook_candidates = [
+                        f"सत्र {plan.session_number} में हम बिल्कुल आपकी गति से चलेंगे — अगर आप सहज हों, तो क्या आप '{display_lead}' से जुड़ी कोई कोमल या सुकून देने वाली याद साझा करना चाहेंगे?",
+                        f"'{display_lead}' से जुड़ी भावनाएँ बहुत गहरी हैं। आप जब भी सहज महसूस करें, क्या कोई शांत पल या सीख याद करना चाहेंगे?",
+                    ]
+                else:
+                    hook_candidates = [
+                        f"पिछली बार आपने '{display_lead}' का ज़िक्र किया था — आज आप उससे जुड़े किस पल को सबसे पहले साझा करना चाहेंगे?",
+                        f"सत्र {plan.session_number} की शुरुआत '{display_lead}' से करते हैं — उस समय की कौन-सी बात आपको आज भी याद है?",
+                    ]
+                opening_hook = next(
+                    (h for h in hook_candidates if h not in prior_hooks),
+                    f"[सत्र {plan.session_number}] {hook_candidates[0]}",
+                )
+                cand_goal = f"सत्र {plan.session_number}: '{display_lead}' से जुड़ी यादों को गहराई से जानना।"
+                session_goal = cand_goal if cand_goal not in prior_goals else f"{cand_goal} (#{plan.session_number})"
+        elif payload.language_mode == "hinglish" and (
+            _has_devanagari(opening_hook) or _has_devanagari(session_goal)
+        ):
+            # Honor explicit Hinglish session override across cold-start AND Session 2+ threads
+            if not target_thread_ids:
+                hinglish_hooks = [
+                    "Namaste! Aapki zindagi ki kahani shuru karne ke liye, aap apne bachpan ke kis ghar ya pyaari yaad se shuru karna chahenge?",
+                    "Namaste! Aaj ki baat-cheet mein aap apne parivar ya purane dinon ka kaun-sa kissa batana chahenge?",
+                    "Namaste! Aaiye aapke safar ke ek naye mod par chalte hain — aaj kaun-si yaad aapke dil ke sabse kareeb hai?",
+                ]
+                opening_hook = next((h for h in hinglish_hooks if h not in prior_hooks), f"[Session {plan.session_number}] {hinglish_hooks[0]}")
+                hinglish_goal = f"Session {plan.session_number}: Aapke bachpan, parivar aur shuruati yaadon ko samajhna."
+                session_goal = hinglish_goal if hinglish_goal not in prior_goals else f"{hinglish_goal} (#{plan.session_number})"
+            else:
+                lead_label, lead_valence = self._lookup_memory_display(
+                    profile_id, target_thread_ids[0], prefer_script="hinglish"
+                )
+                display_lead = lead_label or "aapki pichhli yaad"
+                if lead_valence in ("tender_grief", "grief_loss"):
+                    hook_candidates = [
+                        f"Session {plan.session_number} mein hum bilkul aapki raftar se chalenge — agar aap sahaj hon, to kya aap '{display_lead}' se judi koi sukoon dene wali yaad baantna chahenge?",
+                        f"'{display_lead}' se judi bhavnayein bahut gehri hain. Aap jab bhi sahaj mehsoos karein, us samay ki koi pyaari aadat ya seekh baantna chahenge?",
+                    ]
+                else:
+                    hook_candidates = [
+                        f"Pichhli baat-cheet mein aapne '{display_lead}' ka zikr kiya tha — aaj aap usse jude kis pal ko sabse pehle yaad karna chahenge?",
+                        f"Session {plan.session_number} ki shuruat '{display_lead}' se karte hain: us daur ka mahaul aur koi khaas kissa aap kaise yaad karte hain?",
+                        f"Aapki kahani mein '{display_lead}' bahut khaas hai — us samay ki kaun-si chhoti-si baat aaj bhi aapko yaad aati hai?",
+                    ]
+                opening_hook = next(
+                    (h for h in hook_candidates if h not in prior_hooks),
+                    f"[Session {plan.session_number}] {hook_candidates[0]}",
+                )
+                cand_goal = f"Session {plan.session_number}: '{display_lead}' se judi yaadon ko gehrai se samajhna."
+                session_goal = cand_goal if cand_goal not in prior_goals else f"{cand_goal} (#{plan.session_number})"
+
+        clean_title = self.language.normalize_nfc(payload.title).strip() if payload.title else ""
+
+        session_id = str(uuid.uuid4())
+        greeting_turn_id = str(uuid.uuid4())
+        now = _utc_now()
+
+        try:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    max_row = conn.execute(
+                        "SELECT COALESCE(MAX(session_number), 0) AS max_num FROM sessions WHERE profile_id = ?",
+                        (profile_id,),
+                    ).fetchone()
+                    actual_session_number = max(
+                        plan.session_number,
+                        int(max_row["max_num"]) + 1 if max_row else 1,
+                    )
+                    if clean_title:
+                        final_title = clean_title
+                    elif focus_chapter is not None:
+                        final_title = (
+                            f"अध्याय चर्चा: {focus_chapter['title']}"
+                            if language_mode == "hindi"
+                            else f"Explore: {focus_chapter['title']}"
+                        )
+                    else:
+                        final_title = (
+                            f"सत्र {actual_session_number}"
+                            if language_mode == "hindi"
+                            else f"Session {actual_session_number}"
+                        )
+
+                    conn.execute(
+                        """
+                        INSERT INTO sessions (
+                            id, profile_id, session_number, title, language_mode,
+                            session_goal, opening_hook, target_thread_ids_json,
+                            status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                        """,
+                        (
+                            session_id,
+                            profile_id,
+                            actual_session_number,
+                            final_title,
+                            language_mode,
+                            session_goal,
+                            opening_hook,
+                            json.dumps(target_thread_ids),
+                            now,
+                            now,
+                        ),
+                    )
+
+                    # Guardrail 1: Lead-only tracking — set last_prompted_session_id ONLY on lead target
+                    greeting_affect: AffectTag = "nostalgia_warm"
+                    if target_thread_ids and focus_chapter is None and focus_annotation is None:
+                        lead_id = target_thread_ids[0]
+                        conn.execute(
+                            """
+                            UPDATE memory_items
+                            SET last_prompted_session_id = ?, updated_at = ?
+                            WHERE id = ? AND profile_id = ?
+                            """,
+                            (session_id, now, lead_id, profile_id),
+                        )
+                        lead_row = conn.execute(
+                            "SELECT emotional_valence FROM memory_items WHERE id = ? AND profile_id = ?",
+                            (lead_id, profile_id),
+                        ).fetchone()
+                        if lead_row is not None and lead_row["emotional_valence"] in (
+                            "tender_grief",
+                            "grief_loss",
+                        ):
+                            greeting_affect = "grief_loss"
+
+                    greeting_script = self.language.detect_script_mode(
+                        opening_hook, language_mode
+                    )
+                    greeting_tts = self.language.build_tts_hints(
+                        opening_hook, greeting_script, greeting_affect
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO turns (
+                            id, session_id, profile_id, turn_index, role, text,
+                            script_mode, affect_tag, audio_id, transcript_status,
+                            engine_used, provider, model, tts_hints_json, created_at
+                        ) VALUES (?, ?, ?, 0, 'assistant', ?, ?, ?, NULL, 'none', 'local', 'local', ?, ?, ?)
+                        """,
+                        (
+                            greeting_turn_id,
+                            session_id,
+                            profile_id,
+                            opening_hook,
+                            greeting_script,
+                            greeting_affect,
+                            DEFAULT_PROVIDER_MODELS["local"],
+                            json.dumps(greeting_tts),
+                            now,
+                        ),
+                    )
+                    created = conn.execute(
+                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                        (session_id, profile_id),
+                    ).fetchone()
+                    assert created is not None
+                    return self._row_to_session(created)
+        except sqlite3.IntegrityError as exc:
+            raise BiographerAppError(
+                409,
+                "SESSION_CONFLICT",
+                "Concurrent session creation conflict; please retry.",
+            ) from exc
+
+    def _romanize_label(self, label: str) -> str:
+        parts: list[str] = []
+        for token in label.split():
+            if not _has_devanagari(token):
+                parts.append(token)
+                continue
+            aliases = self.language.build_search_aliases(token).split()
+            ascii_forms = [a for a in aliases if a.isascii() and a.isalnum()]
+            if ascii_forms:
+                # Pick shortest clean canonical form or first sorted match and capitalize
+                parts.append(ascii_forms[0].capitalize())
+            else:
+                parts.append(token)
+        return " ".join(parts)
+
+    def _lookup_memory_display(
+        self, profile_id: str, item_id: str, *, prefer_script: str
+    ) -> tuple[str | None, str]:
+        with closing(get_connection(self.config.db_path)) as conn:
+            row = conn.execute(
+                "SELECT label, aliases_json, emotional_valence FROM memory_items WHERE id = ? AND profile_id = ?",
+                (item_id, profile_id),
+            ).fetchone()
+            if row is None:
+                return None, "neutral"
+            label = str(row["label"])
+            aliases = _safe_json_list(row["aliases_json"])
+            valence = str(row["emotional_valence"] or "neutral")
+            if prefer_script == "hinglish":
+                roman_alias = next((a for a in aliases if not _has_devanagari(a)), None)
+                if roman_alias:
+                    return roman_alias, valence
+                return (self._romanize_label(label) if _has_devanagari(label) else label), valence
+            if prefer_script == "hindi":
+                deva_alias = next((a for a in aliases if _has_devanagari(a)), None)
+                if deva_alias:
+                    return deva_alias, valence
+            return label, valence
 
     def list_sessions(self, profile_id: str) -> list[SessionOut]:
-        # [A-TEAM-STUB:M5-biographer]
-        raise BiographerAppError(
-            501, "STUB_M5", "BiographerEngine.list_sessions not implemented yet."
-        )
+        self.store.get_profile(profile_id)
+        with closing(get_connection(self.config.db_path)) as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM sessions
+                WHERE profile_id = ?
+                ORDER BY session_number ASC, created_at ASC, id ASC
+                """,
+                (profile_id,),
+            ).fetchall()
+            return [self._row_to_session(row) for row in rows]
 
     def get_session_detail(self, session_id: str) -> SessionDetailOut:
-        # [A-TEAM-STUB:M5-biographer]
-        raise BiographerAppError(
-            501, "STUB_M5", "BiographerEngine.get_session_detail not implemented yet."
+        with closing(get_connection(self.config.db_path)) as conn:
+            sess_row = conn.execute(
+                "SELECT * FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if sess_row is None:
+                raise BiographerAppError(
+                    404,
+                    "SESSION_NOT_FOUND",
+                    f"Session '{session_id}' was not found.",
+                )
+            session = self._row_to_session(sess_row)
+            turn_rows = conn.execute(
+                """
+                SELECT *
+                FROM turns
+                WHERE session_id = ? AND profile_id = ?
+                ORDER BY turn_index ASC, id ASC
+                """,
+                (session_id, session.profile_id),
+            ).fetchall()
+            turns = [self._row_to_turn(row) for row in turn_rows]
+
+        memories = self.memory.list_memories(session.profile_id)
+        latest_affect: AffectTag = turns[-1].affect_tag if turns else "neutral_detail"
+        suggestions = self._build_adaptive_suggestions(
+            memories=memories,
+            language_mode=session.language_mode,
+            latest_affect=latest_affect,
         )
+        return SessionDetailOut(
+            session=session,
+            turns=turns,
+            adaptive_suggestions=suggestions,
+        )
+
+    def _build_adaptive_suggestions(
+        self,
+        *,
+        memories: list[MemoryItemOut],
+        language_mode: LanguageMode,
+        latest_affect: AffectTag,
+    ) -> list[str]:
+        use_hindi = language_mode == "hindi"
+        blocked_keys = {
+            m.canonical_key
+            for m in memories
+            if m.status in ("deferred", "resolved", "archived")
+        }
+        eligible = [
+            m
+            for m in memories
+            if m.status in ("active", "explored") and m.canonical_key not in blocked_keys
+        ]
+        threads = [m for m in eligible if m.item_type == "open_thread"]
+        cues = [m for m in eligible if m.item_type == "sensory_cue"]
+        pool = threads if threads else [m for m in eligible if m.item_type in ("person", "place", "era", "theme")]
+
+        suggestions: list[str] = []
+        for item in pool[:2]:
+            if latest_affect == "grief_loss" or item.emotional_valence in ("tender_grief", "grief_loss"):
+                if use_hindi:
+                    suggestions.append(
+                        f"'{item.label}' से जुड़ी कोई शांत या स्नेह भरी याद, जिसे आप सहजता से साझा कर सकें।"
+                    )
+                else:
+                    suggestions.append(
+                        f"'{item.label}' se judi koi shant ya sneh bhari yaad, jise aap sahajta se baant sakein."
+                    )
+            else:
+                if use_hindi:
+                    suggestions.append(
+                        f"'{item.label}' से जुड़ा कोई अनकहा किस्सा या उस दौर का अनुभव बताइए।"
+                    )
+                else:
+                    suggestions.append(
+                        f"'{item.label}' ke baare mein koi ankaha kissa ya us daur ka ehsaas batayein."
+                    )
+
+        if cues and latest_affect != "grief_loss":
+            cue_label = cues[0].label
+            if use_hindi:
+                suggestions.append(f"'{cue_label}' की खुशबू, स्वाद या उससे जुड़ा दृश्य याद कीजिए।")
+            else:
+                suggestions.append(f"'{cue_label}' ki khushbu, swaad ya usse juda mahaul yaad kijiye.")
+
+        if not suggestions:
+            if latest_affect == "grief_loss":
+                if use_hindi:
+                    suggestions.append("आप बिना किसी दबाव के किसी शांत और सुकून देने वाली याद पर बात कर सकते हैं।")
+                    suggestions.append("अगर आप चाहें, तो हम अभी थोड़ा रुककर किसी हल्के विषय की ओर बढ़ सकते हैं।")
+                else:
+                    suggestions.append("Aap bina kisi dabav ke kisi shant aur sukoon dene wali yaad par baat kar sakte hain.")
+                    suggestions.append("Agar aap chahein, to hum abhi thoda ruk kar kisi halke vishay par ja sakte hain.")
+            elif use_hindi:
+                suggestions.extend(
+                    [
+                        "बचपन के घर या मोहल्ले की कोई खास याद साझा कीजिए।",
+                        "परिवार या मित्रों में किस व्यक्ति का आपके जीवन पर गहरा असर रहा?",
+                    ]
+                )
+            else:
+                suggestions.extend(
+                    [
+                        "Apne bachpan ke ghar ya mohalle ki koi khaas yaad batayein.",
+                        "Parivar ya doston mein kis vyakti ka aapke jeevan par gehra asar raha?",
+                    ]
+                )
+        return suggestions[:3]
+
+    def _build_live_system_prompt(
+        self,
+        *,
+        session: SessionOut,
+        requested_lang: LanguageMode,
+        user_affect: AffectTag,
+        memories: list[MemoryItemOut],
+    ) -> str:
+        active_anchors = [
+            f"{m.item_type}: {m.label}"
+            for m in memories
+            if m.status in ("active", "explored")
+        ][:8]
+        deferred_labels = [
+            m.label
+            for m in memories
+            if m.status in ("deferred", "resolved")
+        ][:6]
+
+        lang_guidance = {
+            "hindi": "Respond in warm, natural Devanagari Hindi.",
+            "hinglish": "Respond in warm, natural Romanized Hinglish.",
+            "auto": "Match the user's script smoothly (Hinglish, Devanagari Hindi, or code-mixed).",
+        }[requested_lang]
+
+        affect_guidance = {
+            "grief_loss": (
+                "The user is sharing grief or loss. Offer tender condolence, gentle pacing, and "
+                "ZERO celebratory or upbeat phrasing."
+            ),
+            "hesitant_skip": (
+                "The user wants to skip or defer this topic. Respect the boundary immediately without "
+                "probing further, and gently pivot to an unrelated topic."
+            ),
+            "struggle_conflict": (
+                "The user is describing hardship or struggle. Validate their resilience warmly without minimizing."
+            ),
+            "pride_milestone": (
+                "The user is sharing a proud milestone. Appreciate it warmly in respectful 'aap' register."
+            ),
+            "nostalgia_warm": (
+                "The user is sharing a warm memory. Reflect sensory/emotional details and ask one focused follow-up."
+            ),
+            "neutral_detail": (
+                "Acknowledge the concrete details warmly and ask one focused, curious follow-up question."
+            ),
+        }[user_affect]
+
+        lines = [
+            "You are an empathetic, culturally attuned Indian life biographer.",
+            "ALWAYS use respectful 'aap' honorific register (never 'tum' or 'tu').",
+            lang_guidance,
+            affect_guidance,
+            f"Current session goal: {session.session_goal}",
+            "Keep replies concise (2-4 sentences) ending with at most one gentle question, never repeating earlier questions.",
+        ]
+        if active_anchors:
+            lines.append("Known profile memories: " + "; ".join(active_anchors))
+        if deferred_labels:
+            lines.append(
+                "DO NOT bring up or ask about these deferred/resolved topics: "
+                + "; ".join(deferred_labels)
+            )
+        return "\n".join(lines)
 
     def submit_turn(
         self,
@@ -66,7 +1643,403 @@ class BiographerEngine:
         ephemeral_api_key: str | None = None,
         ephemeral_model: str | None = None,
     ) -> TurnPairOut:
-        # [A-TEAM-STUB:M5-biographer]
-        raise BiographerAppError(
-            501, "STUB_M5", "BiographerEngine.submit_turn not implemented yet."
+        with closing(get_connection(self.config.db_path)) as conn:
+            sess_row = conn.execute(
+                "SELECT * FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if sess_row is None:
+                raise BiographerAppError(
+                    404,
+                    "SESSION_NOT_FOUND",
+                    f"Session '{session_id}' was not found.",
+                )
+            session = self._row_to_session(sess_row)
+            turn_rows = conn.execute(
+                """
+                SELECT *
+                FROM turns
+                WHERE session_id = ? AND profile_id = ?
+                ORDER BY turn_index ASC, id ASC
+                """,
+                (session_id, session.profile_id),
+            ).fetchall()
+            prior_turns = [self._row_to_turn(r) for r in turn_rows]
+
+        profile = self.store.get_profile(session.profile_id)
+        requested_lang: LanguageMode = (
+            payload.language_mode or session.language_mode or profile.preferred_language or "auto"
+        )
+
+        # TL INV-2 Watchpoint: strictly verify audio_id belongs to session.profile_id
+        audio_id = payload.audio_id.strip() if payload.audio_id and payload.audio_id.strip() else None
+        audio_meta = None
+        if audio_id is not None:
+            audio_meta = self.audio.get_asset_meta(audio_id)
+            if audio_meta.profile_id != session.profile_id:
+                raise BiographerAppError(
+                    404,
+                    "AUDIO_NOT_FOUND",
+                    f"Audio asset '{audio_id}' was not found.",
+                )
+
+        raw_user_text = self.language.normalize_nfc(payload.user_text).strip() if payload.user_text else ""
+        if not raw_user_text and audio_id is None:
+            raise BiographerAppError(
+                422,
+                "EMPTY_TURN",
+                "Either user_text or audio_id must be provided.",
+            )
+
+        # Resolve provider precedence: ephemeral header -> payload -> stored settings -> local
+        stored = self.store.get_settings_with_secret(session.profile_id)
+        resolved_provider: ProviderName = (
+            ephemeral_provider or payload.provider or stored.provider or "local"
+        )
+        clean_ephemeral_model = (
+            ephemeral_model.strip() if ephemeral_model and ephemeral_model.strip() else None
+        )
+        clean_payload_model = (
+            payload.model.strip() if payload.model and payload.model.strip() else None
+        )
+        resolved_model: str = (
+            clean_ephemeral_model
+            or clean_payload_model
+            or (stored.model if stored.provider == resolved_provider else None)
+            or DEFAULT_PROVIDER_MODELS[resolved_provider]
+        )
+
+        resolved_api_key: str | None = None
+        resolved_base_url: str | None = None
+        if resolved_provider != "local":
+            clean_ephemeral_key = (
+                ephemeral_api_key.strip()
+                if ephemeral_api_key and ephemeral_api_key.strip() and not is_masked_hint(ephemeral_api_key)
+                else None
+            )
+            stored_key = stored.api_key if stored.provider == resolved_provider else None
+            resolved_api_key = clean_ephemeral_key or stored_key or resolve_env_key(resolved_provider)
+            if not resolved_api_key:
+                raise BiographerAppError(
+                    401,
+                    "LLM_AUTH_ERROR",
+                    f"API key is required for live provider '{resolved_provider}'.",
+                    details={"provider": resolved_provider},
+                )
+            resolved_base_url = stored.base_url if stored.provider == resolved_provider else None
+
+        # Pre-check audio bytes if live provider needs audio payload (always close handle via try/finally)
+        audio_bytes: bytes | None = None
+        audio_mime: str | None = None
+        if resolved_provider != "local" and audio_id is not None and audio_meta is not None:
+            _status, _headers, fp, _offset, _length = self.audio.open_range_stream(audio_id, None)
+            try:
+                audio_bytes = fp.read()
+            finally:
+                fp.close()
+            audio_mime = audio_meta.mime_type
+
+        extracted_memories: list[MemoryItemOut] = []
+        effective_user_text = raw_user_text
+        effective_transcript_status: TranscriptStatus
+
+        if resolved_provider == "local":
+            engine_used = "local"
+            if not raw_user_text and audio_id is not None:
+                # Guardrail 3 & INV-8: Never fabricate transcript text for local audio-only turns
+                effective_user_text = ""
+                effective_transcript_status = "none"
+                user_script_mode = self.language.detect_script_mode("", requested_lang)
+                user_affect: AffectTag = "neutral_detail"
+                assistant_text = self._local_engine.compose_audio_only_reply(
+                    requested_lang=requested_lang,
+                    prior_assistant_texts=[t.text for t in prior_turns if t.role == "assistant"],
+                    session_turn_count=len(prior_turns),
+                )
+                assistant_script_mode = self.language.detect_script_mode(
+                    assistant_text, requested_lang
+                )
+                assistant_affect: AffectTag = "neutral_detail"
+            else:
+                effective_transcript_status = (
+                    payload.transcript_status
+                    if payload.transcript_status is not None
+                    else ("user_edited" if audio_id is not None else "none")
+                )
+                user_script_mode = self.language.detect_script_mode(
+                    effective_user_text, requested_lang
+                )
+                user_affect = self.language.classify_affect(effective_user_text)
+                extracted_memories = self.memory.extract_and_upsert(
+                    session.profile_id,
+                    session_id,
+                    effective_user_text,
+                    user_affect,
+                )
+                fresh_memories = self.memory.list_memories(session.profile_id)
+                assistant_text = self._local_engine.compose_reply(
+                    user_text=effective_user_text,
+                    user_script_mode=user_script_mode,
+                    requested_lang=requested_lang,
+                    affect_tag=user_affect,
+                    extracted_memories=extracted_memories,
+                    all_memories=fresh_memories,
+                    prior_turns=prior_turns,
+                    session=session,
+                )
+                assistant_script_mode = self.language.detect_script_mode(
+                    assistant_text, requested_lang
+                )
+                assistant_affect = user_affect
+        else:
+            assert resolved_api_key is not None
+            engine_used = "live_llm"
+            memories_snapshot = self.memory.list_memories(session.profile_id)
+
+            if not raw_user_text and audio_id is not None:
+                assert audio_bytes is not None and audio_mime is not None
+                if resolved_provider == "anthropic":
+                    # Anthropic does not support audio transcription -> raises 422 UNSUPPORTED_AUDIO_PROVIDER
+                    try:
+                        self.llm_client.transcribe_audio(
+                            provider="anthropic",
+                            api_key=resolved_api_key,
+                            model=resolved_model,
+                            audio_bytes=audio_bytes,
+                            audio_mime=audio_mime,
+                            language_hint=requested_lang,
+                            base_url=resolved_base_url,
+                        )
+                    except BiographerAppError:
+                        raise
+                    except Exception as exc:
+                        raise BiographerAppError(
+                            502,
+                            "LLM_UPSTREAM_ERROR",
+                            redact_secrets(
+                                f"Live provider '{resolved_provider}' failed: {exc}",
+                                [resolved_api_key],
+                            ),
+                        ) from exc
+                if resolved_provider == "gemini":
+                    try:
+                        tx = self.llm_client.transcribe_audio(
+                            provider="gemini",
+                            api_key=resolved_api_key,
+                            model=resolved_model,
+                            audio_bytes=audio_bytes,
+                            audio_mime=audio_mime,
+                            language_hint=requested_lang,
+                            base_url=resolved_base_url,
+                        )
+                    except BiographerAppError:
+                        raise
+                    except Exception as exc:
+                        raise BiographerAppError(
+                            502,
+                            "LLM_UPSTREAM_ERROR",
+                            redact_secrets(
+                                f"Live provider '{resolved_provider}' failed: {exc}",
+                                [resolved_api_key],
+                            ),
+                        ) from exc
+                    effective_user_text = self.language.normalize_nfc(tx.text).strip()
+                    effective_transcript_status = "transcribed" if effective_user_text else "none"
+                else:
+                    effective_transcript_status = "none"
+            else:
+                effective_transcript_status = (
+                    payload.transcript_status
+                    if payload.transcript_status is not None
+                    else ("user_edited" if audio_id is not None else "none")
+                )
+
+            user_script_mode = self.language.detect_script_mode(
+                effective_user_text, requested_lang
+            )
+            user_affect = self.language.classify_affect(effective_user_text)
+            system_prompt = self._build_live_system_prompt(
+                session=session,
+                requested_lang=requested_lang,
+                user_affect=user_affect,
+                memories=memories_snapshot,
+            )
+            messages: list[dict[str, str]] = [
+                {"role": t.role, "content": t.text}
+                for t in prior_turns
+                if t.text.strip()
+            ]
+            if effective_user_text:
+                messages.append({"role": "user", "content": effective_user_text})
+            elif resolved_provider == "openai":
+                messages.append({"role": "user", "content": ""})
+
+            send_audio_bytes: bytes | None = None
+            send_audio_mime: str | None = None
+            if audio_bytes is not None and (
+                (resolved_provider == "openai" and not raw_user_text)
+                or (resolved_provider == "gemini" and (bool(raw_user_text) or not effective_user_text))
+            ):
+                send_audio_bytes = audio_bytes
+                send_audio_mime = audio_mime
+
+            try:
+                provider_res = self.llm_client.generate_reply(
+                    provider=resolved_provider,
+                    api_key=resolved_api_key,
+                    model=resolved_model,
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    audio_bytes=send_audio_bytes,
+                    audio_mime=send_audio_mime,
+                    base_url=resolved_base_url,
+                )
+            except BiographerAppError:
+                raise
+            except Exception as exc:  # pragma: no cover - defensive secret scrub
+                raise BiographerAppError(
+                    502,
+                    "LLM_UPSTREAM_ERROR",
+                    redact_secrets(
+                        f"Live provider '{resolved_provider}' failed: {exc}",
+                        [resolved_api_key],
+                    ),
+                ) from exc
+
+            if (
+                resolved_provider == "openai"
+                and not raw_user_text
+                and provider_res.transcript_text
+            ):
+                effective_user_text = self.language.normalize_nfc(
+                    provider_res.transcript_text
+                ).strip()
+                effective_transcript_status = (
+                    "transcribed" if effective_user_text else "none"
+                )
+                user_script_mode = self.language.detect_script_mode(
+                    effective_user_text, requested_lang
+                )
+                user_affect = self.language.classify_affect(effective_user_text)
+
+            assistant_text = self.language.normalize_nfc(provider_res.text).strip()
+            resolved_model = provider_res.model or resolved_model
+            assistant_script_mode = self.language.detect_script_mode(
+                assistant_text, requested_lang
+            )
+            assistant_affect = user_affect
+
+        user_tts = self.language.build_tts_hints(
+            effective_user_text, user_script_mode, user_affect
+        )
+        assistant_tts = self.language.build_tts_hints(
+            assistant_text, assistant_script_mode, assistant_affect
+        )
+        now = _utc_now()
+        user_turn_id = str(uuid.uuid4())
+        assistant_turn_id = str(uuid.uuid4())
+
+        try:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    max_row = conn.execute(
+                        "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    next_idx = int(max_row["max_idx"]) + 1 if max_row is not None else 0
+                    user_idx = next_idx
+                    assistant_idx = next_idx + 1
+
+                    conn.execute(
+                        """
+                        INSERT INTO turns (
+                            id, session_id, profile_id, turn_index, role, text,
+                            script_mode, affect_tag, audio_id, transcript_status,
+                            engine_used, provider, model, tts_hints_json, created_at
+                        ) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            user_turn_id,
+                            session_id,
+                            session.profile_id,
+                            user_idx,
+                            effective_user_text,
+                            user_script_mode,
+                            user_affect,
+                            audio_id,
+                            effective_transcript_status,
+                            engine_used,
+                            resolved_provider,
+                            resolved_model,
+                            json.dumps(user_tts),
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO turns (
+                            id, session_id, profile_id, turn_index, role, text,
+                            script_mode, affect_tag, audio_id, transcript_status,
+                            engine_used, provider, model, tts_hints_json, created_at
+                        ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            assistant_turn_id,
+                            session_id,
+                            session.profile_id,
+                            assistant_idx,
+                            assistant_text,
+                            assistant_script_mode,
+                            assistant_affect,
+                            engine_used,
+                            resolved_provider,
+                            resolved_model,
+                            json.dumps(assistant_tts),
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                        (now, session_id),
+                    )
+                    u_row = conn.execute(
+                        "SELECT * FROM turns WHERE id = ?",
+                        (user_turn_id,),
+                    ).fetchone()
+                    a_row = conn.execute(
+                        "SELECT * FROM turns WHERE id = ?",
+                        (assistant_turn_id,),
+                    ).fetchone()
+                    assert u_row is not None and a_row is not None
+                    user_turn_out = self._row_to_turn(u_row)
+                    assistant_turn_out = self._row_to_turn(a_row)
+        except sqlite3.IntegrityError as exc:
+            raise BiographerAppError(
+                409,
+                "TURN_CONFLICT",
+                "Concurrent turn submission conflict; please retry.",
+            ) from exc
+
+        # Extract memories after committing turns when live provider produced/received text
+        if resolved_provider != "local" and effective_user_text:
+            extracted_memories = self.memory.extract_and_upsert(
+                session.profile_id,
+                session_id,
+                effective_user_text,
+                user_affect,
+            )
+
+        updated_memories = self.memory.list_memories(session.profile_id)
+        suggestions = self._build_adaptive_suggestions(
+            memories=updated_memories,
+            language_mode=requested_lang,
+            latest_affect=user_affect,
+        )
+        return TurnPairOut(
+            session_id=session_id,
+            user_turn=user_turn_out,
+            assistant_turn=assistant_turn_out,
+            extracted_memories=extracted_memories,
+            adaptive_suggestions=suggestions,
+            session_goal=session.session_goal,
         )

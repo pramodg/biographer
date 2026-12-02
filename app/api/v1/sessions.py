@@ -19,7 +19,6 @@ router = APIRouter(tags=["sessions"])
 
 @router.get("/profiles/{profile_id}/sessions", response_model=SessionListOut)
 def list_sessions(request: Request, profile_id: str) -> SessionListOut:
-    # [A-TEAM-STUB:M5-biographer]
     sessions = request.app.state.container.biographer.list_sessions(profile_id)
     return SessionListOut(sessions=sessions)
 
@@ -30,13 +29,11 @@ def list_sessions(request: Request, profile_id: str) -> SessionListOut:
     status_code=status.HTTP_201_CREATED,
 )
 def create_session(request: Request, profile_id: str, payload: SessionCreate) -> SessionOut:
-    # [A-TEAM-STUB:M5-biographer]
     return request.app.state.container.biographer.create_session(profile_id, payload)
 
 
 @router.get("/sessions/{session_id}", response_model=SessionDetailOut)
 def get_session_detail(request: Request, session_id: str) -> SessionDetailOut:
-    # [A-TEAM-STUB:M5-biographer]
     return request.app.state.container.biographer.get_session_detail(session_id)
 
 
@@ -53,7 +50,6 @@ def submit_turn(
     x_llm_api_key: str | None = Header(default=None, alias="X-LLM-Api-Key"),
     x_llm_model: str | None = Header(default=None, alias="X-LLM-Model"),
 ) -> TurnPairOut:
-    # [A-TEAM-STUB:M5-biographer]
     return request.app.state.container.biographer.submit_turn(
         session_id=session_id,
         payload=payload,
