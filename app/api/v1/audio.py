@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, File, Form, Header, Request, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, File, Form, Header, Request, Response, UploadFile, status
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.schemas.api import AudioAssetOut
+from app.schemas.api import AudioAssetOut, BiographerAppError, ErrorDetail, ErrorEnvelope
 
 router = APIRouter(tags=["audio"])
 
@@ -17,9 +17,10 @@ def upload_audio(
     file: UploadFile = File(...),
     duration_ms: int | None = Form(default=None),
 ) -> AudioAssetOut:
-    # [A-TEAM-STUB:M2-audio]
-    raw = file.file.read()
-    return request.app.state.container.audio.save_upload(
+    container = request.app.state.container
+    max_bytes = container.config.max_audio_bytes
+    raw = file.file.read(max_bytes + 1)
+    return container.audio.save_upload(
         profile_id=profile_id,
         filename=file.filename,
         content_type=file.content_type,
@@ -30,7 +31,6 @@ def upload_audio(
 
 @router.get("/audio/{audio_id}/meta", response_model=AudioAssetOut)
 def get_audio_meta(request: Request, audio_id: str) -> AudioAssetOut:
-    # [A-TEAM-STUB:M2-audio]
     return request.app.state.container.audio.get_asset_meta(audio_id)
 
 
@@ -39,11 +39,35 @@ def stream_audio(
     request: Request,
     audio_id: str,
     range_header: str | None = Header(default=None, alias="Range"),
-) -> StreamingResponse:
-    # [A-TEAM-STUB:M2-audio]
-    status_code, headers, fp, start, length = (
-        request.app.state.container.audio.open_range_stream(audio_id, range_header)
-    )
+) -> Response:
+    try:
+        status_code, headers, fp, start, length = (
+            request.app.state.container.audio.open_range_stream(audio_id, range_header)
+        )
+    except BiographerAppError as exc:
+        if exc.status_code == status.HTTP_416_RANGE_NOT_SATISFIABLE:
+            total = (
+                exc.details.get("total_bytes")
+                if isinstance(exc.details, dict)
+                else None
+            )
+            content_range = f"bytes */{total}" if total is not None else "bytes */*"
+            envelope = ErrorEnvelope(
+                error=ErrorDetail(
+                    code="RANGE_NOT_SATISFIABLE",
+                    message=exc.message,
+                    details=exc.details,
+                )
+            )
+            return JSONResponse(
+                status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+                content=envelope.model_dump(),
+                headers={
+                    "Content-Range": content_range,
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        raise
 
     def _iter_chunks():
         try:
