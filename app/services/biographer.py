@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from app.config import (
+    DEFAULT_LIVE_MODELS,
     DEFAULT_PROVIDER_MODELS,
     AppConfig,
     is_masked_hint,
@@ -48,6 +49,51 @@ from app.services.interfaces import (
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _TOKEN_RE = re.compile(r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+|[A-Za-z0-9]+")
 _YEAR_RE = re.compile(r"\b(19[3-9]\d|20[0-2]\d)\b")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[।?!.])\s+")
+
+_BLOCKED_WEAK_TOKENS: frozenset[str] = frozenset(
+    {
+        "an",
+        "at",
+        "baat",
+        "din",
+        "ghar",
+        "hain",
+        "ka",
+        "kahani",
+        "kahaani",
+        "ke",
+        "ki",
+        "ko",
+        "makaan",
+        "me",
+        "mein",
+        "of",
+        "par",
+        "samay",
+        "se",
+        "tha",
+        "the",
+        "thi",
+        "waqt",
+        "yaad",
+        "yaadein",
+        "कहानी",
+        "का",
+        "की",
+        "के",
+        "को",
+        "घर",
+        "दिन",
+        "बात",
+        "मकान",
+        "में",
+        "याद",
+        "यादें",
+        "समय",
+        "से",
+    }
+)
 
 _KEYWORD_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -1674,6 +1720,138 @@ class BiographerEngine:
             )
         return "\n".join(lines)
 
+    @staticmethod
+    def _session_not_active_error(status: str, session_id: str) -> BiographerAppError:
+        if status == "completed":
+            return BiographerAppError(
+                409,
+                "SESSION_COMPLETED",
+                f"Session '{session_id}' is already completed.",
+            )
+        return BiographerAppError(
+            409,
+            "SESSION_PAUSED",
+            f"Session '{session_id}' is paused. Resume before adding turns.",
+        )
+
+    def _insert_turn_pair_locked(
+        self,
+        *,
+        session_id: str,
+        profile_id: str,
+        user_text: str,
+        user_script_mode: str,
+        user_affect: AffectTag,
+        audio_id: str | None,
+        transcript_status: TranscriptStatus,
+        user_tts: dict[str, Any],
+        assistant_text: str,
+        assistant_script_mode: str,
+        assistant_affect: AffectTag,
+        assistant_tts: dict[str, Any],
+        engine_used: str,
+        provider: ProviderName,
+        model: str | None,
+    ) -> tuple[TurnOut, TurnOut]:
+        now = _utc_now()
+        user_turn_id = str(uuid.uuid4())
+        assistant_turn_id = str(uuid.uuid4())
+
+        try:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    fresh_sess = conn.execute(
+                        "SELECT profile_id, status FROM sessions WHERE id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    if fresh_sess is None or fresh_sess["profile_id"] != profile_id:
+                        raise BiographerAppError(
+                            404,
+                            "SESSION_NOT_FOUND",
+                            f"Session '{session_id}' was not found.",
+                        )
+                    if fresh_sess["status"] != "active":
+                        raise self._session_not_active_error(
+                            str(fresh_sess["status"]), session_id
+                        )
+
+                    max_row = conn.execute(
+                        "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    next_idx = int(max_row["max_idx"]) + 1 if max_row is not None else 0
+                    user_idx = next_idx
+                    assistant_idx = next_idx + 1
+
+                    conn.execute(
+                        """
+                        INSERT INTO turns (
+                            id, session_id, profile_id, turn_index, role, text,
+                            script_mode, affect_tag, audio_id, transcript_status,
+                            engine_used, provider, model, tts_hints_json, created_at
+                        ) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            user_turn_id,
+                            session_id,
+                            profile_id,
+                            user_idx,
+                            user_text,
+                            user_script_mode,
+                            user_affect,
+                            audio_id,
+                            transcript_status,
+                            engine_used,
+                            provider,
+                            model,
+                            json.dumps(user_tts),
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO turns (
+                            id, session_id, profile_id, turn_index, role, text,
+                            script_mode, affect_tag, audio_id, transcript_status,
+                            engine_used, provider, model, tts_hints_json, created_at
+                        ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            assistant_turn_id,
+                            session_id,
+                            profile_id,
+                            assistant_idx,
+                            assistant_text,
+                            assistant_script_mode,
+                            assistant_affect,
+                            engine_used,
+                            provider,
+                            model,
+                            json.dumps(assistant_tts),
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE sessions SET updated_at = ? WHERE id = ? AND profile_id = ?",
+                        (now, session_id, profile_id),
+                    )
+                    u_row = conn.execute(
+                        "SELECT * FROM turns WHERE id = ?",
+                        (user_turn_id,),
+                    ).fetchone()
+                    a_row = conn.execute(
+                        "SELECT * FROM turns WHERE id = ?",
+                        (assistant_turn_id,),
+                    ).fetchone()
+                    assert u_row is not None and a_row is not None
+                    return self._row_to_turn(u_row), self._row_to_turn(a_row)
+        except sqlite3.IntegrityError as exc:
+            raise BiographerAppError(
+                409,
+                "TURN_CONFLICT",
+                "Concurrent turn submission conflict; please retry.",
+            ) from exc
+
     def submit_turn(
         self,
         session_id: str,
@@ -1694,6 +1872,8 @@ class BiographerEngine:
                     f"Session '{session_id}' was not found.",
                 )
             session = self._row_to_session(sess_row)
+            if session.status != "active":
+                raise self._session_not_active_error(session.status, session_id)
             turn_rows = conn.execute(
                 """
                 SELECT *
@@ -1784,52 +1964,102 @@ class BiographerEngine:
 
         if resolved_provider == "local":
             engine_used = "local"
-            if not raw_user_text and audio_id is not None:
-                # Guardrail 3 & INV-8: Never fabricate transcript text for local audio-only turns
-                effective_user_text = ""
-                effective_transcript_status = "none"
-                user_script_mode = self.language.detect_script_mode("", requested_lang)
-                user_affect: AffectTag = "neutral_detail"
-                assistant_text = self._local_engine.compose_audio_only_reply(
-                    requested_lang=requested_lang,
-                    prior_assistant_texts=[t.text for t in prior_turns if t.role == "assistant"],
-                    session_turn_count=len(prior_turns),
+            with self.lock_registry.acquire(session_id):
+                with closing(get_connection(self.config.db_path)) as conn:
+                    fresh_row = conn.execute(
+                        "SELECT * FROM sessions WHERE id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    if fresh_row is None:
+                        raise BiographerAppError(
+                            404,
+                            "SESSION_NOT_FOUND",
+                            f"Session '{session_id}' was not found.",
+                        )
+                    session = self._row_to_session(fresh_row)
+                    if session.status != "active":
+                        raise self._session_not_active_error(session.status, session_id)
+                    fresh_turn_rows = conn.execute(
+                        """
+                        SELECT *
+                        FROM turns
+                        WHERE session_id = ? AND profile_id = ?
+                        ORDER BY turn_index ASC, id ASC
+                        """,
+                        (session_id, session.profile_id),
+                    ).fetchall()
+                    prior_turns = [self._row_to_turn(r) for r in fresh_turn_rows]
+
+                if not raw_user_text and audio_id is not None:
+                    # Guardrail 3 & INV-8: Never fabricate transcript text for local audio-only turns
+                    effective_user_text = ""
+                    effective_transcript_status = "none"
+                    user_script_mode = self.language.detect_script_mode("", requested_lang)
+                    user_affect: AffectTag = "neutral_detail"
+                    assistant_text = self._local_engine.compose_audio_only_reply(
+                        requested_lang=requested_lang,
+                        prior_assistant_texts=[t.text for t in prior_turns if t.role == "assistant"],
+                        session_turn_count=len(prior_turns),
+                    )
+                    assistant_script_mode = self.language.detect_script_mode(
+                        assistant_text, requested_lang
+                    )
+                    assistant_affect: AffectTag = "neutral_detail"
+                else:
+                    effective_transcript_status = (
+                        payload.transcript_status
+                        if payload.transcript_status is not None
+                        else ("user_edited" if audio_id is not None else "none")
+                    )
+                    user_script_mode = self.language.detect_script_mode(
+                        effective_user_text, requested_lang
+                    )
+                    user_affect = self.language.classify_affect(effective_user_text)
+                    extracted_memories = self.memory.extract_and_upsert(
+                        session.profile_id,
+                        session_id,
+                        effective_user_text,
+                        user_affect,
+                    )
+                    fresh_memories = self.memory.list_memories(session.profile_id)
+                    assistant_text = self._local_engine.compose_reply(
+                        user_text=effective_user_text,
+                        user_script_mode=user_script_mode,
+                        requested_lang=requested_lang,
+                        affect_tag=user_affect,
+                        extracted_memories=extracted_memories,
+                        all_memories=fresh_memories,
+                        prior_turns=prior_turns,
+                        session=session,
+                    )
+                    assistant_script_mode = self.language.detect_script_mode(
+                        assistant_text, requested_lang
+                    )
+                    assistant_affect = user_affect
+
+                user_tts = self.language.build_tts_hints(
+                    effective_user_text, user_script_mode, user_affect
                 )
-                assistant_script_mode = self.language.detect_script_mode(
-                    assistant_text, requested_lang
+                assistant_tts = self.language.build_tts_hints(
+                    assistant_text, assistant_script_mode, assistant_affect
                 )
-                assistant_affect: AffectTag = "neutral_detail"
-            else:
-                effective_transcript_status = (
-                    payload.transcript_status
-                    if payload.transcript_status is not None
-                    else ("user_edited" if audio_id is not None else "none")
-                )
-                user_script_mode = self.language.detect_script_mode(
-                    effective_user_text, requested_lang
-                )
-                user_affect = self.language.classify_affect(effective_user_text)
-                extracted_memories = self.memory.extract_and_upsert(
-                    session.profile_id,
-                    session_id,
-                    effective_user_text,
-                    user_affect,
-                )
-                fresh_memories = self.memory.list_memories(session.profile_id)
-                assistant_text = self._local_engine.compose_reply(
+                user_turn_out, assistant_turn_out = self._insert_turn_pair_locked(
+                    session_id=session_id,
+                    profile_id=session.profile_id,
                     user_text=effective_user_text,
                     user_script_mode=user_script_mode,
-                    requested_lang=requested_lang,
-                    affect_tag=user_affect,
-                    extracted_memories=extracted_memories,
-                    all_memories=fresh_memories,
-                    prior_turns=prior_turns,
-                    session=session,
+                    user_affect=user_affect,
+                    audio_id=audio_id,
+                    transcript_status=effective_transcript_status,
+                    user_tts=user_tts,
+                    assistant_text=assistant_text,
+                    assistant_script_mode=assistant_script_mode,
+                    assistant_affect=assistant_affect,
+                    assistant_tts=assistant_tts,
+                    engine_used=engine_used,
+                    provider=resolved_provider,
+                    model=resolved_model,
                 )
-                assistant_script_mode = self.language.detect_script_mode(
-                    assistant_text, requested_lang
-                )
-                assistant_affect = user_affect
         else:
             assert resolved_api_key is not None
             engine_used = "live_llm"
@@ -1968,105 +2198,38 @@ class BiographerEngine:
             )
             assistant_affect = user_affect
 
-        user_tts = self.language.build_tts_hints(
-            effective_user_text, user_script_mode, user_affect
-        )
-        assistant_tts = self.language.build_tts_hints(
-            assistant_text, assistant_script_mode, assistant_affect
-        )
-        now = _utc_now()
-        user_turn_id = str(uuid.uuid4())
-        assistant_turn_id = str(uuid.uuid4())
-
-        try:
-            with closing(get_connection(self.config.db_path)) as conn:
-                with begin_immediate(conn):
-                    max_row = conn.execute(
-                        "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
-                        (session_id,),
-                    ).fetchone()
-                    next_idx = int(max_row["max_idx"]) + 1 if max_row is not None else 0
-                    user_idx = next_idx
-                    assistant_idx = next_idx + 1
-
-                    conn.execute(
-                        """
-                        INSERT INTO turns (
-                            id, session_id, profile_id, turn_index, role, text,
-                            script_mode, affect_tag, audio_id, transcript_status,
-                            engine_used, provider, model, tts_hints_json, created_at
-                        ) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            user_turn_id,
-                            session_id,
-                            session.profile_id,
-                            user_idx,
-                            effective_user_text,
-                            user_script_mode,
-                            user_affect,
-                            audio_id,
-                            effective_transcript_status,
-                            engine_used,
-                            resolved_provider,
-                            resolved_model,
-                            json.dumps(user_tts),
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO turns (
-                            id, session_id, profile_id, turn_index, role, text,
-                            script_mode, affect_tag, audio_id, transcript_status,
-                            engine_used, provider, model, tts_hints_json, created_at
-                        ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            assistant_turn_id,
-                            session_id,
-                            session.profile_id,
-                            assistant_idx,
-                            assistant_text,
-                            assistant_script_mode,
-                            assistant_affect,
-                            engine_used,
-                            resolved_provider,
-                            resolved_model,
-                            json.dumps(assistant_tts),
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        "UPDATE sessions SET updated_at = ? WHERE id = ?",
-                        (now, session_id),
-                    )
-                    u_row = conn.execute(
-                        "SELECT * FROM turns WHERE id = ?",
-                        (user_turn_id,),
-                    ).fetchone()
-                    a_row = conn.execute(
-                        "SELECT * FROM turns WHERE id = ?",
-                        (assistant_turn_id,),
-                    ).fetchone()
-                    assert u_row is not None and a_row is not None
-                    user_turn_out = self._row_to_turn(u_row)
-                    assistant_turn_out = self._row_to_turn(a_row)
-        except sqlite3.IntegrityError as exc:
-            raise BiographerAppError(
-                409,
-                "TURN_CONFLICT",
-                "Concurrent turn submission conflict; please retry.",
-            ) from exc
-
-        # Extract memories after committing turns when live provider produced/received text
-        if resolved_provider != "local" and effective_user_text:
-            extracted_memories = self.memory.extract_and_upsert(
-                session.profile_id,
-                session_id,
-                effective_user_text,
-                user_affect,
+            user_tts = self.language.build_tts_hints(
+                effective_user_text, user_script_mode, user_affect
             )
+            assistant_tts = self.language.build_tts_hints(
+                assistant_text, assistant_script_mode, assistant_affect
+            )
+            with self.lock_registry.acquire(session_id):
+                user_turn_out, assistant_turn_out = self._insert_turn_pair_locked(
+                    session_id=session_id,
+                    profile_id=session.profile_id,
+                    user_text=effective_user_text,
+                    user_script_mode=user_script_mode,
+                    user_affect=user_affect,
+                    audio_id=audio_id,
+                    transcript_status=effective_transcript_status,
+                    user_tts=user_tts,
+                    assistant_text=assistant_text,
+                    assistant_script_mode=assistant_script_mode,
+                    assistant_affect=assistant_affect,
+                    assistant_tts=assistant_tts,
+                    engine_used=engine_used,
+                    provider=resolved_provider,
+                    model=resolved_model,
+                )
+                # Extract memories after committing turns when live provider produced/received text
+                if effective_user_text:
+                    extracted_memories = self.memory.extract_and_upsert(
+                        session.profile_id,
+                        session_id,
+                        effective_user_text,
+                        user_affect,
+                    )
 
         updated_memories = self.memory.list_memories(session.profile_id)
         suggestions = self._build_adaptive_suggestions(
@@ -2083,25 +2246,713 @@ class BiographerEngine:
             session_goal=session.session_goal,
         )
 
+    def _build_blocked_memory_filter(
+        self, memories: list[MemoryItemOut]
+    ) -> tuple[set[str], set[str], set[str]]:
+        blocked_keys: set[str] = set()
+        blocked_exact_forms: set[str] = set()
+        blocked_tokens: set[str] = set()
+
+        for mem in memories:
+            if mem.status not in ("deferred", "resolved", "archived"):
+                continue
+            if mem.canonical_key:
+                blocked_keys.add(mem.canonical_key.strip().casefold())
+            strong_tokens: set[str] = set()
+            weak_tokens: set[str] = set()
+            forms = [mem.label, *mem.aliases, mem.canonical_key.replace("_", " ")]
+            for form in forms:
+                nfc_form = self.language.normalize_nfc(form).strip()
+                if not nfc_form:
+                    continue
+                blocked_exact_forms.add(nfc_form.casefold())
+                cand_tokens = set(_TOKEN_RE.findall(nfc_form))
+                cand_tokens.update(self.language.build_search_aliases(nfc_form).split())
+                for tok in cand_tokens:
+                    low = tok.casefold()
+                    if low in _KEYWORD_STOPWORDS:
+                        continue
+                    if len(low) < 3 and (low.isascii() or len(low) < 2):
+                        continue
+                    if low in _BLOCKED_WEAK_TOKENS:
+                        weak_tokens.add(low)
+                    else:
+                        strong_tokens.add(low)
+            blocked_tokens.update(strong_tokens if strong_tokens else weak_tokens)
+
+        return blocked_keys, blocked_exact_forms, blocked_tokens
+
+    def _text_mentions_blocked(
+        self,
+        text: str | None,
+        blocked_keys: set[str],
+        blocked_exact_forms: set[str],
+        blocked_tokens: set[str],
+    ) -> bool:
+        if not text:
+            return False
+        nfc = self.language.normalize_nfc(text).strip()
+        if not nfc:
+            return False
+        fold = nfc.casefold()
+        if fold in blocked_exact_forms or fold in blocked_keys:
+            return True
+
+        normalized_for_tokens = nfc.replace("_", " ")
+        tokens: set[str] = {t.casefold() for t in _TOKEN_RE.findall(normalized_for_tokens)}
+        tokens.update(
+            t.casefold()
+            for t in self.language.build_search_aliases(normalized_for_tokens).split()
+        )
+        return bool(tokens & blocked_tokens)
+
+    def _is_memory_blocked(
+        self,
+        mem: MemoryItemOut,
+        blocked_keys: set[str],
+        blocked_exact_forms: set[str],
+        blocked_tokens: set[str],
+    ) -> bool:
+        if mem.status in ("deferred", "resolved", "archived"):
+            return True
+        if mem.canonical_key and mem.canonical_key.strip().casefold() in blocked_keys:
+            return True
+        if self._text_mentions_blocked(
+            mem.label, blocked_keys, blocked_exact_forms, blocked_tokens
+        ):
+            return True
+        return any(
+            self._text_mentions_blocked(
+                alias, blocked_keys, blocked_exact_forms, blocked_tokens
+            )
+            for alias in mem.aliases
+        )
+
+    def _extract_last_question(self, text: str) -> str | None:
+        nfc = self.language.normalize_nfc(text).strip()
+        if not nfc:
+            return None
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(nfc) if s.strip()]
+        chosen = ""
+        for sent in reversed(sentences):
+            if "?" in sent:
+                chosen = sent
+                break
+        if not chosen:
+            chosen = sentences[-1] if sentences else nfc
+        if len(chosen) > 180:
+            chosen = chosen[:177].rstrip() + "..."
+        return chosen
+
+    def _resolve_use_hindi(
+        self, session: SessionOut, turns: list[TurnOut]
+    ) -> bool:
+        if session.language_mode == "hindi":
+            return True
+        if session.language_mode == "hinglish":
+            return False
+        for turn in reversed(turns):
+            if turn.role == "user" and turn.text.strip():
+                return turn.script_mode == "hindi"
+        return False
+
+    def _build_thread_snapshot(
+        self,
+        *,
+        turns: list[TurnOut],
+        memories: list[MemoryItemOut],
+        draft_user_text: str | None = None,
+        interrupted_assistant_text: str | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+            memories
+        )
+        eligible = [
+            m
+            for m in memories
+            if m.status in ("active", "explored")
+            and not self._is_memory_blocked(m, blocked_keys, blocked_exact, blocked_tokens)
+        ]
+
+        seen_labels: set[str] = set()
+        open_threads: list[str] = []
+        entity_threads: list[str] = []
+        for mem in eligible:
+            clean_label = self.language.normalize_nfc(mem.label).strip()
+            if not clean_label:
+                continue
+            fold = clean_label.casefold()
+            if mem.item_type == "open_thread":
+                if fold not in seen_labels:
+                    seen_labels.add(fold)
+                    open_threads.append(clean_label)
+            elif mem.item_type in ("person", "place", "era", "theme"):
+                if fold not in seen_labels:
+                    seen_labels.add(fold)
+                    entity_threads.append(clean_label)
+
+        active_threads = (open_threads[:3] if open_threads else entity_threads[:3])
+
+        paused_affect: AffectTag = "neutral_detail"
+        for turn in reversed(turns):
+            if turn.role == "user":
+                paused_affect = turn.affect_tag
+                break
+        else:
+            if turns:
+                paused_affect = turns[-1].affect_tag
+
+        last_user_snippet: str | None = None
+        for turn in reversed(turns):
+            if turn.role != "user":
+                continue
+            if turn.affect_tag == "hesitant_skip":
+                continue
+            txt = self.language.normalize_nfc(turn.text).strip()
+            if not txt:
+                continue
+            if self._text_mentions_blocked(
+                txt, blocked_keys, blocked_exact, blocked_tokens
+            ):
+                continue
+            last_user_snippet = txt[:157].rstrip() + "..." if len(txt) > 160 else txt
+            break
+
+        last_biographer_question: str | None = None
+        for turn in reversed(turns):
+            if turn.role != "assistant":
+                continue
+            txt = self.language.normalize_nfc(turn.text).strip()
+            if not txt:
+                continue
+            if self._text_mentions_blocked(
+                txt, blocked_keys, blocked_exact, blocked_tokens
+            ):
+                continue
+            last_biographer_question = self._extract_last_question(txt)
+            if last_biographer_question:
+                break
+
+        last_topic_label: str | None = None
+        if last_user_snippet:
+            snippet_tokens = {
+                t.casefold()
+                for t in self.language.build_search_aliases(last_user_snippet).split()
+            }
+            for pool in (
+                [m for m in eligible if m.item_type == "open_thread"],
+                [
+                    m
+                    for m in eligible
+                    if m.item_type in ("person", "place", "era", "theme")
+                ],
+            ):
+                for mem in pool:
+                    mem_tokens = {
+                        t.casefold()
+                        for t in self.language.build_search_aliases(mem.label).split()
+                        if t.casefold() not in _KEYWORD_STOPWORDS
+                    }
+                    if snippet_tokens & mem_tokens:
+                        last_topic_label = self.language.normalize_nfc(mem.label).strip()
+                        break
+                if last_topic_label:
+                    break
+        if not last_topic_label and active_threads:
+            last_topic_label = active_threads[0]
+
+        safe_draft: str | None = None
+        if draft_user_text is not None:
+            cand = self.language.normalize_nfc(draft_user_text).strip()
+            if cand and not self._text_mentions_blocked(
+                cand, blocked_keys, blocked_exact, blocked_tokens
+            ):
+                safe_draft = cand
+
+        safe_interrupted: str | None = None
+        if interrupted_assistant_text is not None:
+            cand_int = self.language.normalize_nfc(interrupted_assistant_text).strip()
+            if cand_int and not self._text_mentions_blocked(
+                cand_int, blocked_keys, blocked_exact, blocked_tokens
+            ):
+                safe_interrupted = cand_int
+
+        snapshot: dict[str, Any] = {
+            "last_topic_label": last_topic_label,
+            "last_user_snippet": last_user_snippet,
+            "last_biographer_question": last_biographer_question,
+            "active_threads": active_threads,
+            "draft_user_text": safe_draft,
+            "interrupted_assistant_text": safe_interrupted,
+            "paused_affect": paused_affect,
+        }
+        if reason is not None:
+            clean_reason = self.language.normalize_nfc(reason).strip()
+            if clean_reason and not self._text_mentions_blocked(
+                clean_reason, blocked_keys, blocked_exact, blocked_tokens
+            ):
+                snapshot["reason"] = clean_reason
+        return snapshot
+
+    @staticmethod
+    def _compose_pause_summary(
+        *,
+        use_hindi: bool,
+        paused_affect: AffectTag,
+        topic: str | None,
+        has_draft: bool,
+    ) -> str:
+        if paused_affect == "grief_loss":
+            if use_hindi:
+                if topic:
+                    return (
+                        f"हमने '{topic}' से जुड़ी आपकी संवेदनशील बातचीत को यहीं सुरक्षित विराम दिया है। "
+                        "आप बिल्कुल अपनी गति से विश्राम कीजिए — जब आप सहज महसूस करें, हम यहीं से शांति से आगे बढ़ेंगे।"
+                    )
+                return (
+                    "हमने आपकी इस संवेदनशील बातचीत को यहीं सुरक्षित विराम दिया है। "
+                    "आप बिना किसी जल्दबाज़ी के विश्राम कीजिए — जब आप सहज हों, हम यहीं से शांति से आगे बढ़ेंगे।"
+                )
+            if topic:
+                return (
+                    f"Humne '{topic}' se judi aapki sanvedansheel baat ko yahin surakshit vishram diya hai. "
+                    "Aap bilkul apni raftar se samay lijiye — jab aap sahaj mehsoos karein, hum yahin se shanti se aage badhenge."
+                )
+            return (
+                "Humne aapki is sanvedansheel baat-cheet ko yahin surakshit save kar liya hai. "
+                "Aap bina kisi jaldi ke vishram kijiye — jab aap sahaj hon, hum yahin se shanti se aage badhenge."
+            )
+
+        if use_hindi:
+            if topic and has_draft:
+                return (
+                    f"आपकी बातचीत '{topic}' के पास सुरक्षित सहेज ली गई है और आपका अधूरा संदेश भी संजोया गया है। "
+                    "जब आप लौटेंगे, हम यहीं से आपकी कहानी आगे बढ़ाएंगे।"
+                )
+            if topic:
+                return (
+                    f"आपकी कहानी '{topic}' के पास सुरक्षित सहेज ली गई है। "
+                    "जब आप तैयार हों, हम यहीं से आगे बढ़ेंगे।"
+                )
+            return (
+                "आपकी बातचीत सुरक्षित सहेज ली गई है। "
+                "जब आप तैयार हों, हम यहीं से आपकी कहानी आगे बढ़ाएंगे।"
+            )
+
+        if topic and has_draft:
+            return (
+                f"Aapki baat-cheet '{topic}' ke paas surakshit save ho gayi hai aur aapka adhoora sandesh bhi surakshit hai. "
+                "Jab aap lautenge, hum yahin se aapki kahani aage badhayenge."
+            )
+        if topic:
+            return (
+                f"Aapki kahani '{topic}' ke paas surakshit save ho gayi hai. "
+                "Jab aap taiyar hon, hum yahin se aage badhenge."
+            )
+        return (
+            "Aapki baat-cheet surakshit save ho gayi hai. "
+            "Jab aap taiyar hon, hum yahin se aapki kahani aage badhayenge."
+        )
+
+    @staticmethod
+    def _compose_resume_recap(
+        *,
+        use_hindi: bool,
+        paused_affect: AffectTag,
+        topic: str | None,
+        last_user_snippet: str | None,
+        last_question: str | None,
+        draft_user_text: str | None,
+    ) -> str:
+        if paused_affect == "grief_loss":
+            if use_hindi:
+                if topic:
+                    return (
+                        f"वापस जुड़ने के लिए धन्यवाद — हम बिल्कुल आपकी गति से चलेंगे। पिछली बार हम '{topic}' के बारे में बात कर रहे थे। "
+                        "जब आप सहज हों, क्या आप इसी से जुड़ी कोई शांत और स्नेह भरी बात साझा करना चाहेंगे, या हम किसी हल्के विषय पर चलें?"
+                    )
+                return (
+                    "वापस जुड़ने के लिए धन्यवाद — आप बिल्कुल अपनी गति से चलिए। "
+                    "जब आप सहज महसूस करें, हम किसी शांत या सुकून देने वाली याद से आगे बढ़ सकते हैं।"
+                )
+            if topic:
+                return (
+                    f"Wapas judne ke liye shukriya — hum bilkul aapki raftar se chalenge. Pichhli baar hum '{topic}' ke baare mein baat kar rahe the. "
+                    "Jab aap sahaj hon, kya aap isse judi koi shant aur sukoon dene wali baat baantna chahenge, ya kisi alag vishay par chalein?"
+                )
+            return (
+                "Wapas judne ke liye shukriya — aap bilkul apni raftar se chaliye. "
+                "Jab aap sahaj mehsoos karein, hum kisi shant ya sukoon dene wali yaad se aage badh sakte hain."
+            )
+
+        safe_u = (
+            last_user_snippet.replace("!", "।").strip() if last_user_snippet else None
+        )
+        safe_q = last_question.replace("!", "।").strip() if last_question else None
+        safe_d = draft_user_text.replace("!", "।").strip() if draft_user_text else None
+
+        if use_hindi:
+            if topic and safe_u:
+                base = (
+                    f"वापसी पर आपका स्वागत है — पिछली बार आप '{topic}' के बारे में साझा कर रहे थे (\"{safe_u[:80]}\")। "
+                    "आइए यहीं से अपनी कहानी आगे बढ़ाते हैं, आप आगे क्या जोड़ना चाहेंगे?"
+                )
+            elif topic and safe_q:
+                base = f"वापसी पर आपका स्वागत है — हम '{topic}' के प्रसंग पर थे। {safe_q}"
+            elif topic:
+                base = (
+                    f"वापसी पर आपका स्वागत है — आइए '{topic}' से जुड़ी अपनी कहानी को यहीं से आगे बढ़ाते हैं। "
+                    "इस बारे में आप आगे क्या बताना चाहेंगे?"
+                )
+            elif safe_u:
+                base = (
+                    f"वापसी पर आपका स्वागत है — पिछली बार आपने साझा किया था: \"{safe_u[:80]}\"। "
+                    "आइए यहीं से आगे बढ़ते हैं, उस समय की कौन-सी बात आप आगे जोड़ना चाहेंगे?"
+                )
+            else:
+                base = (
+                    "वापसी पर आपका स्वागत है — आइए अपनी बातचीत यहीं से आगे बढ़ाते हैं। "
+                    "अभी आपके मन में कौन-सी याद आ रही है?"
+                )
+            if safe_d:
+                base = f"{base} आपका अधूरा संदेश (\"{safe_d[:60]}\") भी तैयार है।"
+            return base
+
+        if topic and safe_u:
+            base = (
+                f"Wapas aane par aapka swagat hai — pichhli baar aap '{topic}' ke baare mein bata rahe the (\"{safe_u[:80]}\"). "
+                "Aaiye yahin se apni kahani aage badhate hain, aap is yaad mein aage kya jodna chahenge?"
+            )
+        elif topic and safe_q:
+            base = f"Wapas aane par aapka swagat hai — hum '{topic}' ke baare mein baat kar rahe the. {safe_q}"
+        elif topic:
+            base = (
+                f"Wapas aane par aapka swagat hai — aaiye '{topic}' se judi aapki kahani ko yahin se aage badhate hain. "
+                "Iske baare mein aap aage kya batana chahenge?"
+            )
+        elif safe_u:
+            base = (
+                f"Wapas aane par aapka swagat hai — pichhli baar aapne bataya tha: \"{safe_u[:80]}\". "
+                "Aaiye yahin se aage badhte hain, aap iske baare mein aage kya jodna chahenge?"
+            )
+        else:
+            base = (
+                "Wapas aane par aapka swagat hai — aaiye apni baat-cheet yahin se aage badhate hain. "
+                "Abhi aapke mann mein kaun-si yaad aa rahi hai?"
+            )
+        if safe_d:
+            base = f"{base} Aapka adhoora sandesh (\"{safe_d[:60]}\") bhi taiyar hai."
+        return base
+
+    @staticmethod
+    def _build_resume_chips(
+        *,
+        active_threads: list[str],
+        use_hindi: bool,
+        paused_affect: AffectTag,
+    ) -> list[str]:
+        if active_threads:
+            return active_threads[:3]
+        if paused_affect == "grief_loss":
+            if use_hindi:
+                return [
+                    "कोई शांत या सुकून देने वाली याद",
+                    "उनकी कोई कोमल आदत या सीख",
+                ]
+            return [
+                "Koi shant ya sukoon dene wali yaad",
+                "Unki koi komal aadat ya seekh",
+            ]
+        if use_hindi:
+            return [
+                "बचपन के घर की कोई याद",
+                "परिवार या मित्रों का कोई किस्सा",
+                "स्कूल या कॉलेज के दिन",
+            ]
+        return [
+            "Bachpan ke ghar ki koi yaad",
+            "Parivar ya doston ka koi kissa",
+            "School ya college ke din",
+        ]
+
     def pause_session(
         self, session_id: str, payload: SessionPauseRequest
     ) -> SessionPauseOut:
-        # [A-TEAM-STUB:M2] Implement atomic pause snapshot, deferred-thread exclusion, and status='paused'
-        raise BiographerAppError(
-            501,
-            "STUB_NOT_IMPLEMENTED",
-            "BiographerEngine.pause_session is not implemented yet.",
-        )
+        with self.lock_registry.acquire(session_id):
+            with closing(get_connection(self.config.db_path)) as conn:
+                sess_row = conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                if sess_row is None or sess_row["profile_id"] != payload.profile_id:
+                    raise BiographerAppError(
+                        404,
+                        "SESSION_NOT_FOUND",
+                        f"Session '{session_id}' was not found.",
+                    )
+                if sess_row["status"] == "completed":
+                    raise BiographerAppError(
+                        409,
+                        "SESSION_COMPLETED",
+                        f"Session '{session_id}' is already completed.",
+                    )
+                session = self._row_to_session(sess_row)
+                turn_rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM turns
+                    WHERE session_id = ? AND profile_id = ?
+                    ORDER BY turn_index ASC, id ASC
+                    """,
+                    (session_id, session.profile_id),
+                ).fetchall()
+                turns = [self._row_to_turn(r) for r in turn_rows]
+
+            memories = self.memory.list_memories(session.profile_id)
+            prev_snapshot = session.active_thread_snapshot
+            draft_input = (
+                payload.draft_user_text
+                if "draft_user_text" in payload.model_fields_set
+                else prev_snapshot.get("draft_user_text")
+            )
+            interrupted_input = (
+                payload.interrupted_assistant_text
+                if "interrupted_assistant_text" in payload.model_fields_set
+                else prev_snapshot.get("interrupted_assistant_text")
+            )
+            reason_input = (
+                payload.reason
+                if "reason" in payload.model_fields_set
+                else prev_snapshot.get("reason")
+            )
+            snapshot = self._build_thread_snapshot(
+                turns=turns,
+                memories=memories,
+                draft_user_text=draft_input,
+                interrupted_assistant_text=interrupted_input,
+                reason=reason_input,
+            )
+            use_hindi = self._resolve_use_hindi(session, turns)
+            paused_affect: AffectTag = snapshot["paused_affect"]
+            pause_summary = self._compose_pause_summary(
+                use_hindi=use_hindi,
+                paused_affect=paused_affect,
+                topic=snapshot["last_topic_label"],
+                has_draft=bool(snapshot["draft_user_text"]),
+            )
+            now = _utc_now()
+
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    fresh_row = conn.execute(
+                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                        (session_id, payload.profile_id),
+                    ).fetchone()
+                    if fresh_row is None:
+                        raise BiographerAppError(
+                            404,
+                            "SESSION_NOT_FOUND",
+                            f"Session '{session_id}' was not found.",
+                        )
+                    if fresh_row["status"] == "completed":
+                        raise BiographerAppError(
+                            409,
+                            "SESSION_COMPLETED",
+                            f"Session '{session_id}' is already completed.",
+                        )
+                    paused_at = (
+                        str(fresh_row["paused_at"])
+                        if fresh_row["status"] == "paused" and fresh_row["paused_at"]
+                        else now
+                    )
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET status = 'paused',
+                            paused_at = ?,
+                            pause_summary = ?,
+                            active_thread_snapshot_json = ?,
+                            updated_at = ?
+                        WHERE id = ? AND profile_id = ?
+                        """,
+                        (
+                            paused_at,
+                            pause_summary,
+                            json.dumps(snapshot, ensure_ascii=False),
+                            now,
+                            session_id,
+                            payload.profile_id,
+                        ),
+                    )
+                    updated_row = conn.execute(
+                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                        (session_id, payload.profile_id),
+                    ).fetchone()
+                    assert updated_row is not None
+                    updated_session = self._row_to_session(updated_row)
+
+            return SessionPauseOut(
+                session=updated_session,
+                pause_summary=pause_summary,
+                thread_snapshot=snapshot,
+                paused_at=paused_at,
+            )
 
     def resume_session(
         self, session_id: str, payload: SessionResumeRequest
     ) -> SessionResumeOut:
-        # [A-TEAM-STUB:M2] Implement atomic paused->active transition (rowcount==1) & Back-in-Flow recap
-        raise BiographerAppError(
-            501,
-            "STUB_NOT_IMPLEMENTED",
-            "BiographerEngine.resume_session is not implemented yet.",
-        )
+        with self.lock_registry.acquire(session_id):
+            with closing(get_connection(self.config.db_path)) as conn:
+                sess_row = conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                if sess_row is None or sess_row["profile_id"] != payload.profile_id:
+                    raise BiographerAppError(
+                        404,
+                        "SESSION_NOT_FOUND",
+                        f"Session '{session_id}' was not found.",
+                    )
+                if sess_row["status"] == "completed":
+                    raise BiographerAppError(
+                        409,
+                        "SESSION_COMPLETED",
+                        f"Session '{session_id}' is already completed.",
+                    )
+                session = self._row_to_session(sess_row)
+                turn_rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM turns
+                    WHERE session_id = ? AND profile_id = ?
+                    ORDER BY turn_index ASC, id ASC
+                    """,
+                    (session_id, session.profile_id),
+                ).fetchall()
+                turns = [self._row_to_turn(r) for r in turn_rows]
+
+            memories = self.memory.list_memories(session.profile_id)
+            blocked_keys, blocked_exact, blocked_tokens = (
+                self._build_blocked_memory_filter(memories)
+            )
+            prev_snapshot = session.active_thread_snapshot
+            snapshot = self._build_thread_snapshot(
+                turns=turns,
+                memories=memories,
+                draft_user_text=prev_snapshot.get("draft_user_text"),
+                interrupted_assistant_text=prev_snapshot.get("interrupted_assistant_text"),
+                reason=prev_snapshot.get("reason"),
+            )
+
+            safe_selected_thread: str | None = None
+            if payload.selected_thread:
+                cand_selected = self.language.normalize_nfc(
+                    payload.selected_thread
+                ).strip()
+                if cand_selected and not self._text_mentions_blocked(
+                    cand_selected, blocked_keys, blocked_exact, blocked_tokens
+                ):
+                    safe_selected_thread = cand_selected
+
+            use_hindi = self._resolve_use_hindi(session, turns)
+            paused_affect: AffectTag = snapshot["paused_affect"]
+            active_threads: list[str] = list(snapshot["active_threads"])
+            chosen_topic = (
+                safe_selected_thread
+                or snapshot["last_topic_label"]
+                or (active_threads[0] if active_threads else None)
+            )
+            resume_prompt = self._compose_resume_recap(
+                use_hindi=use_hindi,
+                paused_affect=paused_affect,
+                topic=chosen_topic,
+                last_user_snippet=snapshot["last_user_snippet"],
+                last_question=snapshot["last_biographer_question"],
+                draft_user_text=snapshot["draft_user_text"],
+            )
+            resume_chips = self._build_resume_chips(
+                active_threads=active_threads,
+                use_hindi=use_hindi,
+                paused_affect=paused_affect,
+            )
+
+            requested_lang: LanguageMode = session.language_mode or "auto"
+            recap_script = self.language.detect_script_mode(
+                resume_prompt, requested_lang
+            )
+            recap_affect: AffectTag = paused_affect
+            tts_hints = self.language.build_tts_hints(
+                resume_prompt, recap_script, recap_affect
+            )
+
+            now = _utc_now()
+            was_paused = False
+            resume_turn: TurnOut | None = None
+            resume_turn_id = str(uuid.uuid4())
+
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    cur = conn.execute(
+                        """
+                        UPDATE sessions
+                        SET status = 'active', updated_at = ?
+                        WHERE id = ? AND profile_id = ? AND status = 'paused'
+                        """,
+                        (now, session_id, payload.profile_id),
+                    )
+                    if cur.rowcount == 1:
+                        was_paused = True
+                        max_row = conn.execute(
+                            "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
+                            (session_id,),
+                        ).fetchone()
+                        next_idx = (
+                            int(max_row["max_idx"]) + 1 if max_row is not None else 0
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO turns (
+                                id, session_id, profile_id, turn_index, role, text,
+                                script_mode, affect_tag, audio_id, transcript_status,
+                                engine_used, provider, model, tts_hints_json, created_at
+                            ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', 'local', 'local', ?, ?, ?)
+                            """,
+                            (
+                                resume_turn_id,
+                                session_id,
+                                session.profile_id,
+                                next_idx,
+                                resume_prompt,
+                                recap_script,
+                                recap_affect,
+                                DEFAULT_PROVIDER_MODELS["local"],
+                                json.dumps(tts_hints),
+                                now,
+                            ),
+                        )
+                        t_row = conn.execute(
+                            "SELECT * FROM turns WHERE id = ?",
+                            (resume_turn_id,),
+                        ).fetchone()
+                        assert t_row is not None
+                        resume_turn = self._row_to_turn(t_row)
+
+                    updated_row = conn.execute(
+                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                        (session_id, payload.profile_id),
+                    ).fetchone()
+                    assert updated_row is not None
+                    updated_session = self._row_to_session(updated_row)
+
+            return SessionResumeOut(
+                session=updated_session,
+                resume_prompt=resume_prompt,
+                resume_chips=resume_chips,
+                thread_snapshot=snapshot,
+                resume_turn=resume_turn,
+                was_paused=was_paused,
+            )
 
     def commit_live_turn(
         self,
@@ -2117,9 +2968,131 @@ class BiographerEngine:
         provider: ProviderName = "local",
         model: str | None = None,
     ) -> TurnPairOut:
-        # [A-TEAM-STUB:M2] Implement lock-guarded live turn commit rejecting paused sessions with 409
-        raise BiographerAppError(
-            501,
-            "STUB_NOT_IMPLEMENTED",
-            "BiographerEngine.commit_live_turn is not implemented yet.",
-        )
+        with self.lock_registry.acquire(session_id):
+            with closing(get_connection(self.config.db_path)) as conn:
+                sess_row = conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                if sess_row is None or sess_row["profile_id"] != profile_id:
+                    raise BiographerAppError(
+                        404,
+                        "SESSION_NOT_FOUND",
+                        f"Session '{session_id}' was not found.",
+                    )
+                session = self._row_to_session(sess_row)
+                if session.status != "active":
+                    raise self._session_not_active_error(session.status, session_id)
+
+            clean_audio_id = (
+                audio_id.strip() if audio_id and audio_id.strip() else None
+            )
+            if clean_audio_id is not None:
+                audio_meta = self.audio.get_asset_meta(clean_audio_id)
+                if audio_meta.profile_id != profile_id:
+                    raise BiographerAppError(
+                        404,
+                        "AUDIO_NOT_FOUND",
+                        f"Audio asset '{clean_audio_id}' was not found.",
+                    )
+
+            clean_assistant_text = (
+                self.language.normalize_nfc(assistant_text).strip()
+                if assistant_text
+                else ""
+            )
+            if not clean_assistant_text:
+                raise BiographerAppError(
+                    422,
+                    "EMPTY_ASSISTANT_TURN",
+                    "Assistant response text must not be empty.",
+                )
+
+            clean_user_text = (
+                self.language.normalize_nfc(user_text).strip() if user_text else ""
+            )
+
+            profile = self.store.get_profile(profile_id)
+            requested_lang: LanguageMode = (
+                language_mode
+                or session.language_mode
+                or profile.preferred_language
+                or "auto"
+            )
+
+            if not clean_user_text:
+                effective_transcript_status: TranscriptStatus = "none"
+                user_script_mode = self.language.detect_script_mode("", requested_lang)
+                user_affect: AffectTag = "neutral_detail"
+            else:
+                effective_transcript_status = transcript_status
+                user_script_mode = self.language.detect_script_mode(
+                    clean_user_text, requested_lang
+                )
+                user_affect = self.language.classify_affect(clean_user_text)
+
+            assistant_script_mode = self.language.detect_script_mode(
+                clean_assistant_text, requested_lang
+            )
+            assistant_affect: AffectTag = (
+                user_affect if clean_user_text else "neutral_detail"
+            )
+
+            user_tts = self.language.build_tts_hints(
+                clean_user_text, user_script_mode, user_affect
+            )
+            assistant_tts = self.language.build_tts_hints(
+                clean_assistant_text, assistant_script_mode, assistant_affect
+            )
+            if assistant_interrupted:
+                assistant_tts["interrupted"] = True
+
+            engine_used = "local" if provider == "local" else "live_llm"
+            resolved_model: str | None = (
+                model.strip()
+                if model and model.strip()
+                else DEFAULT_LIVE_MODELS.get(provider)
+                or DEFAULT_PROVIDER_MODELS.get(provider)
+            )
+
+            user_turn_out, assistant_turn_out = self._insert_turn_pair_locked(
+                session_id=session_id,
+                profile_id=profile_id,
+                user_text=clean_user_text,
+                user_script_mode=user_script_mode,
+                user_affect=user_affect,
+                audio_id=clean_audio_id,
+                transcript_status=effective_transcript_status,
+                user_tts=user_tts,
+                assistant_text=clean_assistant_text,
+                assistant_script_mode=assistant_script_mode,
+                assistant_affect=assistant_affect,
+                assistant_tts=assistant_tts,
+                engine_used=engine_used,
+                provider=provider,
+                model=resolved_model,
+            )
+
+            extracted_memories: list[MemoryItemOut] = []
+            if clean_user_text:
+                extracted_memories = self.memory.extract_and_upsert(
+                    profile_id,
+                    session_id,
+                    clean_user_text,
+                    user_affect,
+                )
+
+            updated_memories = self.memory.list_memories(profile_id)
+            suggestions = self._build_adaptive_suggestions(
+                memories=updated_memories,
+                language_mode=requested_lang,
+                latest_affect=user_affect,
+            )
+            return TurnPairOut(
+                session_id=session_id,
+                user_turn=user_turn_out,
+                assistant_turn=assistant_turn_out,
+                extracted_memories=extracted_memories,
+                adaptive_suggestions=suggestions,
+                session_goal=session.session_goal,
+            )

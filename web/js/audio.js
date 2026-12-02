@@ -203,6 +203,69 @@ export function createAudioController() {
     return Boolean(getSpeechRecognitionCtor());
   }
 
+  let cachedVoices = [];
+  const voiceListeners = new Set();
+
+  function refreshVoices() {
+    if (
+      typeof window.speechSynthesis === "undefined" ||
+      typeof window.speechSynthesis.getVoices !== "function"
+    ) {
+      cachedVoices = [];
+      return cachedVoices;
+    }
+    try {
+      const current = window.speechSynthesis.getVoices() || [];
+      if (Array.isArray(current)) {
+        cachedVoices = current;
+      }
+    } catch {
+      // Preserve existing cache on browser speech errors
+    }
+    return cachedVoices;
+  }
+
+  function handleVoicesChanged() {
+    const voices = refreshVoices();
+    for (const cb of voiceListeners) {
+      try {
+        cb([...voices]);
+      } catch {
+        // Ignore subscriber callback errors
+      }
+    }
+  }
+
+  if (
+    typeof window.speechSynthesis !== "undefined" &&
+    typeof window.speechSynthesis.addEventListener === "function"
+  ) {
+    try {
+      window.speechSynthesis.addEventListener("voiceschanged", handleVoicesChanged);
+    } catch {
+      // Ignore if browser does not support EventTarget on speechSynthesis
+    }
+  }
+  refreshVoices();
+
+  function hasVoicesReady() {
+    return refreshVoices().length > 0;
+  }
+
+  function getVoices() {
+    return [...refreshVoices()];
+  }
+
+  function onVoicesChanged(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    voiceListeners.add(callback);
+    return () => {
+      voiceListeners.delete(callback);
+    };
+  }
+
   function speakText(text, hints = {}) {
     if (
       !text ||
@@ -211,7 +274,7 @@ export function createAudioController() {
     ) {
       return false;
     }
-    const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+    const voices = refreshVoices();
     if (!voices || voices.length === 0) {
       return false;
     }
@@ -239,8 +302,6 @@ export function createAudioController() {
     }
   }
 
-  // [A-TEAM-STUB:M4] Add voiceschanged listener & readiness helper without blocking headless Chrome
-
   return {
     isSupported,
     isRecording,
@@ -248,5 +309,8 @@ export function createAudioController() {
     startRecording,
     stopRecording,
     speakText,
+    hasVoicesReady,
+    getVoices,
+    onVoicesChanged,
   };
 }

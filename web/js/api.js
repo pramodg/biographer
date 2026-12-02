@@ -165,20 +165,35 @@ export async function submitTurn(sessionId, payload, ephemeralHeaders = {}) {
   );
 }
 
-export async function pauseSession(sessionId, payload) {
-  // [A-TEAM-STUB:M4] Wire POST /api/v1/sessions/{sessionId}/pause
+export async function pauseSession(sessionId, payload = {}) {
+  if (!sessionId) {
+    throw new Error("sessionId is required to pause a session.");
+  }
   return jsonRequest(`/api/v1/sessions/${enc(sessionId)}/pause`, "POST", payload);
 }
 
-export async function resumeSession(sessionId, payload) {
-  // [A-TEAM-STUB:M4] Wire POST /api/v1/sessions/{sessionId}/resume
+export async function resumeSession(sessionId, payload = {}) {
+  if (!sessionId) {
+    throw new Error("sessionId is required to resume a session.");
+  }
   return jsonRequest(`/api/v1/sessions/${enc(sessionId)}/resume`, "POST", payload);
 }
 
-export function buildLiveWsUrl(sessionId) {
-  // [A-TEAM-STUB:M4] Derive ws:// or wss:// URL for /api/v1/sessions/{sessionId}/live
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${location.host}/api/v1/sessions/${enc(sessionId)}/live`;
+export function buildLiveWsUrl(sessionId, baseOrigin = null) {
+  if (!sessionId) {
+    throw new Error("sessionId is required to build live WebSocket URL.");
+  }
+  let proto;
+  let host;
+  if (baseOrigin) {
+    const parsed = new URL(String(baseOrigin));
+    proto = parsed.protocol === "https:" ? "wss:" : "ws:";
+    host = parsed.host;
+  } else {
+    proto = location.protocol === "https:" ? "wss:" : "ws:";
+    host = location.host;
+  }
+  return `${proto}//${host}/api/v1/sessions/${enc(sessionId)}/live`;
 }
 
 /* Book, Timeline, FTS5 Search, Annotations & Revisions */
