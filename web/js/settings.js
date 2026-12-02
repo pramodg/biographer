@@ -3,6 +3,7 @@
  */
 
 import { getProfile, getSettings, updateProfile, updateSettings } from "./api.js";
+import { formatFriendlyError } from "./ui_labels.js";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -41,28 +42,61 @@ export function mountSettingsView(container, state) {
 
   const grid = el("div", "grid-2");
 
-  // Left card: BYOK LLM Provider & Secret Settings (INV-3)
+  // Left card: Language, Interaction Mode & BYOK Provider Settings (INV-3)
   const llmCard = el("form", "card");
   llmCard.id = "byok-settings-form";
-  llmCard.appendChild(el("h2", null, "Intelligence & BYOK Settings"));
+  llmCard.appendChild(el("h2", null, "सेटिंग्स व भाषा · Intelligence & Settings"));
   llmCard.appendChild(
     el(
       "p",
       "muted-text",
-      "Works offline with the zero-key Local Engine, or configure a profile-scoped live LLM key. Keys are masked at rest (INV-3)."
+      "बिना किसी कुंजी के Local Mode (No Key) में ऑफ़लाइन चलती है, या आप अपनी क्लाउड API कुंजी सुरक्षित रूप से जोड़ सकते हैं। Works offline in Local Mode (No Key), or configure a profile-scoped cloud key (masked at rest)."
     )
   );
 
   const formStack = el("div", "settings-form");
 
+  const modeGroup = el("div", "field-group");
+  const modeLbl = el("label", null, "बातचीत का तरीका · Interaction Mode");
+  modeLbl.htmlFor = "settings-interaction-mode";
+  const modeSel = el("select");
+  modeSel.id = "settings-interaction-mode";
+  for (const [val, lbl] of [
+    ["live_audio", "Live Voice + Interrupt"],
+    ["text_fallback", "Text & Voice Clips"],
+  ]) {
+    const opt = el("option", null, lbl);
+    opt.value = val;
+    modeSel.appendChild(opt);
+  }
+  modeGroup.appendChild(modeLbl);
+  modeGroup.appendChild(modeSel);
+
+  const langGroup = el("div", "field-group");
+  const langLbl = el("label", null, "पसंदीदा भाषा · Preferred Language");
+  langLbl.htmlFor = "settings-lang";
+  const langSel = el("select");
+  langSel.id = "settings-lang";
+  for (const [val, lbl] of [
+    ["auto", "Auto (Hindi & Hinglish)"],
+    ["hinglish", "Hinglish (Roman)"],
+    ["hindi", "Hindi (देवनागरी)"],
+  ]) {
+    const opt = el("option", null, lbl);
+    opt.value = val;
+    langSel.appendChild(opt);
+  }
+  langGroup.appendChild(langLbl);
+  langGroup.appendChild(langSel);
+
   const provGroup = el("div", "field-group");
-  const provLbl = el("label", null, "LLM Provider");
+  const provLbl = el("label", null, "AI सेवा · Provider");
   provLbl.htmlFor = "settings-provider";
   const provSel = el("select");
   provSel.id = "settings-provider";
   for (const [val, lbl] of [
-    ["local", "Local Biographer Engine (Zero-Key Default)"],
-    ["gemini", "Google Gemini (v1beta)"],
+    ["local", "Local Mode (No Key)"],
+    ["gemini", "Google Gemini"],
     ["openai", "OpenAI"],
     ["anthropic", "Anthropic Claude"],
   ]) {
@@ -73,6 +107,24 @@ export function mountSettingsView(container, state) {
   provGroup.appendChild(provLbl);
   provGroup.appendChild(provSel);
 
+  const keyStatusRow = el("div", "pill-list");
+  const keyBadge = el("span", "badge badge-muted", "No API key stored");
+  keyBadge.id = "settings-key-status";
+  keyStatusRow.appendChild(keyBadge);
+
+  // Progressive disclosure drawer for cloud provider fields (closed in Local Mode)
+  const cloudDetails = document.createElement("details");
+  cloudDetails.id = "settings-cloud-details";
+  cloudDetails.className = "settings-cloud-details";
+  const cloudSummary = el(
+    "summary",
+    "settings-cloud-summary",
+    "क्लाउड मॉडल व API कुंजी · Cloud Model & API Key Settings"
+  );
+  cloudDetails.appendChild(cloudSummary);
+
+  const cloudBody = el("div", "settings-cloud-body");
+
   const modelGroup = el("div", "field-group");
   const modelLbl = el("label", null, "REST / Book Model Name (optional)");
   modelLbl.htmlFor = "settings-model";
@@ -82,22 +134,6 @@ export function mountSettingsView(container, state) {
   modelInput.placeholder = "e.g. gemini-2.5-flash";
   modelGroup.appendChild(modelLbl);
   modelGroup.appendChild(modelInput);
-
-  const modeGroup = el("div", "field-group");
-  const modeLbl = el("label", null, "Interview Interaction Mode");
-  modeLbl.htmlFor = "settings-interaction-mode";
-  const modeSel = el("select");
-  modeSel.id = "settings-interaction-mode";
-  for (const [val, lbl] of [
-    ["live_audio", "Live Audio (Default — Full-Duplex Voice + Barge-In)"],
-    ["text_fallback", "Text & Clip Fallback"],
-  ]) {
-    const opt = el("option", null, lbl);
-    opt.value = val;
-    modeSel.appendChild(opt);
-  }
-  modeGroup.appendChild(modeLbl);
-  modeGroup.appendChild(modeSel);
 
   const liveModelGroup = el("div", "field-group");
   const liveModelLbl = el("label", null, "Live Audio Model (optional)");
@@ -119,11 +155,6 @@ export function mountSettingsView(container, state) {
   liveVoiceGroup.appendChild(liveVoiceLbl);
   liveVoiceGroup.appendChild(liveVoiceInput);
 
-  const keyStatusRow = el("div", "pill-list");
-  const keyBadge = el("span", "badge badge-muted", "Not configured");
-  keyBadge.id = "settings-key-status";
-  keyStatusRow.appendChild(keyBadge);
-
   const keyGroup = el("div", "field-group");
   const keyLbl = el("label", null, "API Key (leave blank to preserve existing key)");
   keyLbl.htmlFor = "settings-api-key";
@@ -140,52 +171,42 @@ export function mountSettingsView(container, state) {
   clearCheck.id = "settings-clear-key";
   clearCheck.type = "checkbox";
   clearRow.appendChild(clearCheck);
-  clearRow.appendChild(el("span", null, "Clear stored API key"));
+  clearRow.appendChild(el("span", null, "पुरानी API कुंजी हटाएं · Clear stored API key"));
 
-  const langGroup = el("div", "field-group");
-  const langLbl = el("label", null, "Preferred Language Mode");
-  langLbl.htmlFor = "settings-lang";
-  const langSel = el("select");
-  langSel.id = "settings-lang";
-  for (const [val, lbl] of [
-    ["auto", "Auto / Code-Mixed"],
-    ["hinglish", "Hinglish (Roman)"],
-    ["hindi", "Hindi (देवनागरी)"],
-  ]) {
-    const opt = el("option", null, lbl);
-    opt.value = val;
-    langSel.appendChild(opt);
-  }
-  langGroup.appendChild(langLbl);
-  langGroup.appendChild(langSel);
+  cloudBody.appendChild(modelGroup);
+  cloudBody.appendChild(liveModelGroup);
+  cloudBody.appendChild(liveVoiceGroup);
+  cloudBody.appendChild(keyGroup);
+  cloudBody.appendChild(clearRow);
+  cloudDetails.appendChild(cloudBody);
 
-  const saveSettingsBtn = el("button", "btn-primary", "Save BYOK Settings");
+  const saveSettingsBtn = el("button", "btn-primary", "सेटिंग्स सहेजें · Save Settings");
   saveSettingsBtn.id = "settings-save-btn";
   saveSettingsBtn.type = "submit";
 
-  formStack.appendChild(provGroup);
-  formStack.appendChild(modelGroup);
   formStack.appendChild(modeGroup);
-  formStack.appendChild(liveModelGroup);
-  formStack.appendChild(liveVoiceGroup);
-  formStack.appendChild(keyStatusRow);
-  formStack.appendChild(keyGroup);
-  formStack.appendChild(clearRow);
   formStack.appendChild(langGroup);
+  formStack.appendChild(provGroup);
+  formStack.appendChild(keyStatusRow);
+  formStack.appendChild(cloudDetails);
   formStack.appendChild(saveSettingsBtn);
   llmCard.appendChild(formStack);
 
   // Right card: Profile Details
   const profileCard = el("form", "card");
   profileCard.id = "profile-edit-form";
-  profileCard.appendChild(el("h2", null, "Storyteller Profile"));
+  profileCard.appendChild(el("h2", null, "कहानीकार प्रोफ़ाइल · Storyteller Profile"));
   profileCard.appendChild(
-    el("p", "muted-text", "Each profile keeps its own isolated sessions, book, memory graph, and BYOK settings.")
+    el(
+      "p",
+      "muted-text",
+      "हर प्रोफ़ाइल के अपने अलग सत्र, किताब, यादें और सेटिंग्स सुरक्षित रहती हैं। Each profile keeps its own isolated sessions, book, memory graph, and settings."
+    )
   );
 
   const profStack = el("div", "settings-form");
   const pNameGroup = el("div", "field-group");
-  const pNameLbl = el("label", null, "Display Name");
+  const pNameLbl = el("label", null, "नाम · Display Name");
   pNameLbl.htmlFor = "profile-edit-name";
   const pNameInput = el("input");
   pNameInput.id = "profile-edit-name";
@@ -195,7 +216,7 @@ export function mountSettingsView(container, state) {
   pNameGroup.appendChild(pNameInput);
 
   const pBioGroup = el("div", "field-group");
-  const pBioLbl = el("label", null, "Bio Note");
+  const pBioLbl = el("label", null, "संक्षिप्त परिचय · Bio Note");
   pBioLbl.htmlFor = "profile-edit-bio";
   const pBioInput = el("textarea");
   pBioInput.id = "profile-edit-bio";
@@ -203,7 +224,7 @@ export function mountSettingsView(container, state) {
   pBioGroup.appendChild(pBioLbl);
   pBioGroup.appendChild(pBioInput);
 
-  const saveProfBtn = el("button", "btn-secondary", "Update Profile");
+  const saveProfBtn = el("button", "btn-secondary", "प्रोफ़ाइल अपडेट करें · Update Profile");
   saveProfBtn.id = "profile-save-btn";
   saveProfBtn.type = "submit";
 
@@ -224,10 +245,12 @@ export function mountSettingsView(container, state) {
 
   provSel.addEventListener("change", () => {
     syncPlaceholders(provSel.value);
+    cloudDetails.open = provSel.value !== "local";
   });
 
   function renderSettingsData(settings, profile) {
     provSel.value = settings.provider || "local";
+    cloudDetails.open = provSel.value !== "local";
     modelInput.value = settings.model || "";
     modeSel.value = settings.interaction_mode || "live_audio";
     liveModelInput.value = settings.live_model || "";
@@ -238,11 +261,14 @@ export function mountSettingsView(container, state) {
     clearCheck.checked = false;
 
     if (settings.configured && settings.key_hint) {
-      keyBadge.textContent = `Key configured: ${settings.key_hint}`;
+      keyBadge.textContent = `Key saved: ${settings.key_hint}`;
       keyBadge.className = "badge badge-sage";
     } else if (settings.configured) {
-      keyBadge.textContent = "Key configured";
+      keyBadge.textContent = "Configured via environment";
       keyBadge.className = "badge badge-sage";
+    } else if (settings.key_hint) {
+      keyBadge.textContent = `Local mode (saved cloud key ${settings.key_hint} inactive)`;
+      keyBadge.className = "badge badge-muted";
     } else {
       keyBadge.textContent = "No API key stored";
       keyBadge.className = "badge badge-muted";
@@ -281,10 +307,13 @@ export function mountSettingsView(container, state) {
         state.onDataChanged("settings");
       }
       state.notifyStatus(
-        `Settings saved (provider: ${updated.provider}, mode: ${updated.interaction_mode}, hint: ${updated.key_hint || "none"}).`
+        `सेटिंग्स सहेजी गईं · Settings saved (provider: ${updated.provider}, mode: ${updated.interaction_mode}, hint: ${updated.key_hint || "none"}).`
       );
     } catch (err) {
-      state.notifyStatus(`Failed to save settings: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Failed to save settings."),
+        true
+      );
     } finally {
       saveSettingsBtn.disabled = false;
     }
@@ -303,14 +332,17 @@ export function mountSettingsView(container, state) {
     try {
       await updateProfile(state.profileId, {
         display_name: name,
-        bio_note: pBioInput.value,
+        bio_note: pBioInput.value.trim(),
       });
       if (typeof state.reloadProfiles === "function") {
         await state.reloadProfiles(state.profileId);
       }
-      state.notifyStatus("Profile details updated.");
+      state.notifyStatus("प्रोफ़ाइल अपडेट हो गई · Profile details updated.");
     } catch (err) {
-      state.notifyStatus(`Profile update failed: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Profile update failed."),
+        true
+      );
     } finally {
       saveProfBtn.disabled = false;
     }
@@ -327,7 +359,10 @@ export function mountSettingsView(container, state) {
       ]);
       renderSettingsData(settings, profile);
     } catch (err) {
-      state.notifyStatus(`Could not load settings: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Could not load settings."),
+        true
+      );
     }
   }
 

@@ -541,12 +541,27 @@ export function createLiveSessionClient(options = {}) {
     }
   }
 
+  function resolveSpeechLang() {
+    try {
+      if (typeof options.getSpeechLang === "function") {
+        const dynamicLang = options.getSpeechLang();
+        if (dynamicLang) {
+          return String(dynamicLang);
+        }
+      }
+    } catch {
+      // Fall back to static speechLang if dynamic getter fails
+    }
+    return (options.speechLang && String(options.speechLang)) || "hi-IN";
+  }
+
   function speakFallbackText(text, hints = {}) {
     if (!text || !hasVoicesReady()) {
       return false;
     }
+    const targetLang = (hints && hints.lang ? String(hints.lang) : null) || resolveSpeechLang();
     if (audioController && typeof audioController.speakText === "function") {
-      return audioController.speakText(text, hints);
+      return audioController.speakText(text, { ...hints, lang: targetLang });
     }
     if (typeof window.SpeechSynthesisUtterance === "undefined") {
       return false;
@@ -554,7 +569,6 @@ export function createLiveSessionClient(options = {}) {
     try {
       cancelSpeechSynthesis();
       const utterance = new SpeechSynthesisUtterance(String(text));
-      const targetLang = hints && hints.lang ? String(hints.lang) : "hi-IN";
       utterance.lang = targetLang;
       if (hints && typeof hints.rate === "number") {
         utterance.rate = hints.rate;
@@ -1073,8 +1087,9 @@ export function createLiveSessionClient(options = {}) {
         window.SpeechRecognition || window.webkitSpeechRecognition || null;
       if (SpeechRec) {
         try {
+          const speechLang = resolveSpeechLang();
           recognition = new SpeechRec();
-          recognition.lang = options.speechLang || "hi-IN";
+          recognition.lang = speechLang;
           recognition.interimResults = true;
           recognition.continuous = true;
           recognition.onresult = (evt) => {
@@ -1567,6 +1582,13 @@ export function createLiveSessionClient(options = {}) {
         track.enabled = !isMuted;
       }
     }
+    if (recognition) {
+      try {
+        recognition.lang = resolveSpeechLang();
+      } catch {
+        // Ignore if browser disallows updating lang on active recognition
+      }
+    }
     resetVadCounters();
     clientState = "listening";
     const payload = {
@@ -1590,6 +1612,18 @@ export function createLiveSessionClient(options = {}) {
     return isMuted;
   }
 
+  function refreshSpeechLang() {
+    const speechLang = resolveSpeechLang();
+    if (recognition) {
+      try {
+        recognition.lang = speechLang;
+      } catch {
+        // Ignore if browser disallows updating lang on active recognition
+      }
+    }
+    return speechLang;
+  }
+
   function getDiagnostics() {
     const trackCount = micStream
       ? micStream.getTracks().filter((t) => t.readyState !== "ended").length
@@ -1608,6 +1642,7 @@ export function createLiveSessionClient(options = {}) {
       micAvailable,
       sessionId: currentSessionId,
       activeResponseId: currentServerResponseId,
+      speechLang: resolveSpeechLang(),
     };
   }
 
@@ -1620,6 +1655,7 @@ export function createLiveSessionClient(options = {}) {
     pause,
     resume,
     setMuted,
+    refreshSpeechLang,
     getDiagnostics,
     teardown,
   };

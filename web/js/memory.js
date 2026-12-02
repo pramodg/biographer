@@ -9,6 +9,11 @@ import {
   listMemories,
   updateMemory,
 } from "./api.js";
+import {
+  formatFriendlyError,
+  formatMemoryTypeLabel,
+  formatMemoryValenceLabel,
+} from "./ui_labels.js";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -34,6 +39,34 @@ const ITEM_TYPES = [
 const STATUSES = ["active", "explored", "resolved", "deferred", "archived"];
 const ERAS = ["", "bachpan", "youth", "career", "family", "milestones", "reflections"];
 
+const STATUS_LABELS = Object.freeze({
+  active: "सक्रिय · Active",
+  explored: "बात हो चुकी · Explored",
+  resolved: "पूरा हुआ · Resolved",
+  deferred: "टाला गया · Deferred",
+  archived: "संग्रहित · Archived",
+});
+
+const ERA_LABELS = Object.freeze({
+  "": "कोई नहीं · (none)",
+  bachpan: "बचपन · Bachpan",
+  youth: "जवानी · Youth",
+  career: "कामकाज · Career",
+  family: "परिवार · Family",
+  milestones: "ख़ास पड़ाव · Milestones",
+  reflections: "सोच और सीख · Reflections",
+});
+
+function formatStatusLabel(status) {
+  const key = String(status || "").trim();
+  return STATUS_LABELS[key] || key;
+}
+
+function formatEraLabel(era) {
+  const key = String(era || "").trim();
+  return ERA_LABELS[key] || key;
+}
+
 export function mountMemoryView(container, state) {
   let items = [];
   let preview = null;
@@ -51,18 +84,18 @@ export function mountMemoryView(container, state) {
   const addCard = el("form", "card");
   addCard.id = "memory-add-form";
   addCard.style.marginBottom = "1rem";
-  addCard.appendChild(el("h3", null, "Add Memory Node / Open Thread"));
+  addCard.appendChild(el("h3", null, "नई याद या विषय जोड़ें · Add Memory Node / Open Thread"));
 
   const addGrid = el("div", "inline-form");
   addGrid.style.marginTop = "0.6rem";
 
   const typeGroup = el("div", "field-group");
-  const typeLbl = el("label", null, "Type");
+  const typeLbl = el("label", null, "प्रकार · Type");
   typeLbl.htmlFor = "memory-add-type";
   const typeSel = el("select");
   typeSel.id = "memory-add-type";
   for (const t of ITEM_TYPES) {
-    const opt = el("option", null, t);
+    const opt = el("option", null, formatMemoryTypeLabel(t));
     opt.value = t;
     typeSel.appendChild(opt);
   }
@@ -70,24 +103,24 @@ export function mountMemoryView(container, state) {
   typeGroup.appendChild(typeSel);
 
   const labelGroup = el("div", "field-group field-grow");
-  const labelLbl = el("label", null, "Label (Hinglish or हिंदी)");
+  const labelLbl = el("label", null, "याद का नाम (हिंदी या हिंग्लिश) · Label");
   labelLbl.htmlFor = "memory-add-label";
   const labelInput = el("input");
   labelInput.id = "memory-add-label";
   labelInput.type = "text";
   labelInput.required = true;
   labelInput.maxLength = 240;
-  labelInput.placeholder = "e.g. Nani / नानी / Lucknow ki galiyan";
+  labelInput.placeholder = "जैसे: नानी / Nani / लखनऊ की गलियाँ";
   labelGroup.appendChild(labelLbl);
   labelGroup.appendChild(labelInput);
 
   const eraGroup = el("div", "field-group");
-  const eraLbl = el("label", null, "Life Era");
+  const eraLbl = el("label", null, "जीवन का दौर · Life Era");
   eraLbl.htmlFor = "memory-add-era";
   const eraSel = el("select");
   eraSel.id = "memory-add-era";
   for (const er of ERAS) {
-    const opt = el("option", null, er || "(none)");
+    const opt = el("option", null, formatEraLabel(er));
     opt.value = er;
     eraSel.appendChild(opt);
   }
@@ -95,7 +128,7 @@ export function mountMemoryView(container, state) {
   eraGroup.appendChild(eraSel);
 
   const valGroup = el("div", "field-group");
-  const valLbl = el("label", null, "Valence");
+  const valLbl = el("label", null, "भावना · Emotional Tone");
   valLbl.htmlFor = "memory-add-valence";
   const valInput = el("input");
   valInput.id = "memory-add-valence";
@@ -105,7 +138,7 @@ export function mountMemoryView(container, state) {
   valGroup.appendChild(valLbl);
   valGroup.appendChild(valInput);
 
-  const addBtn = el("button", "btn-primary", "Add Memory");
+  const addBtn = el("button", "btn-primary", "याद जोड़ें · Add Memory");
   addBtn.id = "memory-add-btn";
   addBtn.type = "submit";
 
@@ -121,14 +154,15 @@ export function mountMemoryView(container, state) {
   const filterRow = el("div", "inline-form");
   filterRow.style.marginBottom = "1rem";
   const fTypeGroup = el("div", "field-group");
-  const fTypeLbl = el("label", null, "Filter Type");
+  const fTypeLbl = el("label", null, "प्रकार से छांटें · Filter Type");
   fTypeLbl.htmlFor = "memory-filter-type";
   const fTypeSel = el("select");
   fTypeSel.id = "memory-filter-type";
-  fTypeSel.appendChild(el("option", null, "All types"));
-  fTypeSel.firstChild.value = "";
+  const allTypesOpt = el("option", null, "सभी प्रकार · All types");
+  allTypesOpt.value = "";
+  fTypeSel.appendChild(allTypesOpt);
   for (const t of ITEM_TYPES) {
-    const opt = el("option", null, t);
+    const opt = el("option", null, formatMemoryTypeLabel(t));
     opt.value = t;
     fTypeSel.appendChild(opt);
   }
@@ -136,14 +170,15 @@ export function mountMemoryView(container, state) {
   fTypeGroup.appendChild(fTypeSel);
 
   const fStatusGroup = el("div", "field-group");
-  const fStatusLbl = el("label", null, "Filter Status");
+  const fStatusLbl = el("label", null, "स्थिति से छांटें · Filter Status");
   fStatusLbl.htmlFor = "memory-filter-status";
   const fStatusSel = el("select");
   fStatusSel.id = "memory-filter-status";
-  fStatusSel.appendChild(el("option", null, "All statuses"));
-  fStatusSel.firstChild.value = "";
+  const allStatusesOpt = el("option", null, "सभी स्थितियाँ · All statuses");
+  allStatusesOpt.value = "";
+  fStatusSel.appendChild(allStatusesOpt);
   for (const st of STATUSES) {
-    const opt = el("option", null, st);
+    const opt = el("option", null, formatStatusLabel(st));
     opt.value = st;
     fStatusSel.appendChild(opt);
   }
@@ -162,15 +197,21 @@ export function mountMemoryView(container, state) {
   function renderPreview() {
     previewCard.replaceChildren();
     if (!preview) {
-      previewCard.appendChild(el("h3", null, "Next Session Goal Plan"));
-      previewCard.appendChild(el("p", "muted-text", "Select a profile to inspect session goals."));
+      previewCard.appendChild(el("h3", null, "अगली बातचीत की योजना · Next Session Plan"));
+      previewCard.appendChild(
+        el("p", "muted-text", "योजना देखने के लिए ऊपर प्रोफ़ाइल चुनें। Select a profile to inspect session goals.")
+      );
       return;
     }
     previewCard.appendChild(
-      el("h3", null, `Next Session Plan — Session ${preview.session_number}`)
+      el(
+        "h3",
+        null,
+        `अगली बातचीत की योजना · Next Session Plan — सत्र ${preview.session_number}`
+      )
     );
-    previewCard.appendChild(el("div", null, `Goal: ${preview.session_goal}`));
-    const hookP = el("div", "muted-text", `Opening Hook: ${preview.opening_hook}`);
+    previewCard.appendChild(el("div", null, `लक्ष्य · Goal: ${preview.session_goal}`));
+    const hookP = el("div", "muted-text", `शुरुआती सवाल · Opening Hook: ${preview.opening_hook}`);
     hookP.style.marginTop = "0.25rem";
     previewCard.appendChild(hookP);
 
@@ -180,7 +221,7 @@ export function mountMemoryView(container, state) {
       el(
         "span",
         "badge badge-muted",
-        `Skipped deferred threads: ${preview.skipped_deferred_count}`
+        `टाले गए विषय · Skipped deferred threads: ${preview.skipped_deferred_count}`
       )
     );
     for (const sug of preview.adaptive_suggestions || []) {
@@ -193,7 +234,11 @@ export function mountMemoryView(container, state) {
     listEl.replaceChildren();
     if (!items || items.length === 0) {
       listEl.appendChild(
-        el("p", "muted-text", "No memory items yet. Interview turns automatically populate your memory graph.")
+        el(
+          "p",
+          "muted-text",
+          "अभी कोई याद सूची में नहीं है — बातचीत के दौरान ये अपने आप जुड़ जाएँगी। No memory items yet."
+        )
       );
       return;
     }
@@ -206,42 +251,55 @@ export function mountMemoryView(container, state) {
       titleGroup.appendChild(el("strong", null, item.label));
       const metaPills = el("div", "pill-list");
       metaPills.style.marginTop = "0.25rem";
-      metaPills.appendChild(el("span", "badge", item.item_type));
-      metaPills.appendChild(
-        el(
-          "span",
-          item.status === "deferred" || item.status === "archived"
-            ? "badge badge-muted"
-            : "badge badge-sage",
-          item.status
-        )
+
+      const typeBadge = el("span", "badge");
+      typeBadge.appendChild(document.createTextNode(formatMemoryTypeLabel(item.item_type)));
+      typeBadge.appendChild(el("span", "sr-only", ` ${item.item_type}`));
+      metaPills.appendChild(typeBadge);
+
+      const statusBadge = el(
+        "span",
+        item.status === "deferred" || item.status === "archived"
+          ? "badge badge-muted"
+          : "badge badge-sage"
       );
-      metaPills.appendChild(
-        el("span", "badge badge-muted", `mentions: ${item.mention_count}`)
-      );
-      metaPills.appendChild(
-        el("span", "badge badge-muted", `key: ${item.canonical_key}`)
-      );
+      statusBadge.appendChild(document.createTextNode(formatStatusLabel(item.status)));
+      statusBadge.appendChild(el("span", "sr-only", ` ${item.status}`));
+      metaPills.appendChild(statusBadge);
+
+      const mentionBadge = el("span", "badge badge-muted");
+      mentionBadge.appendChild(document.createTextNode(`चर्चा · ${item.mention_count} बार`));
+      mentionBadge.appendChild(el("span", "sr-only", ` mentions: ${item.mention_count}`));
+      metaPills.appendChild(mentionBadge);
+
+      metaPills.appendChild(el("span", "sr-only", `key: ${item.canonical_key}`));
+
       if (item.era) {
-        metaPills.appendChild(el("span", "badge", item.era));
+        metaPills.appendChild(el("span", "badge", formatEraLabel(item.era)));
       }
       if (item.emotional_valence) {
-        metaPills.appendChild(el("span", "badge badge-muted", item.emotional_valence));
+        const valBadge = el("span", "badge badge-muted");
+        valBadge.appendChild(
+          document.createTextNode(formatMemoryValenceLabel(item.emotional_valence))
+        );
+        valBadge.appendChild(el("span", "sr-only", ` ${item.emotional_valence}`));
+        metaPills.appendChild(valBadge);
       }
       titleGroup.appendChild(metaPills);
 
       const actions = el("div", "form-actions");
 
-      const editBtn = el("button", "btn-ghost btn-sm", "Edit");
+      const editBtn = el("button", "btn-ghost btn-sm", "बदलें · Edit");
       editBtn.type = "button";
-      const resolveBtn = el("button", "btn-secondary btn-sm", "Resolve");
+      const resolveBtn = el("button", "btn-secondary btn-sm", "पूरा हुआ · Resolve");
       resolveBtn.type = "button";
-      const deferBtn = el("button", "btn-ghost btn-sm", "Defer");
+      const deferBtn = el("button", "btn-ghost btn-sm", "अभी नहीं · Defer");
       deferBtn.type = "button";
-      const activateBtn = el("button", "btn-ghost btn-sm", "Activate");
+      const activateBtn = el("button", "btn-ghost btn-sm", "चालू करें · Activate");
       activateBtn.type = "button";
-      const delBtn = el("button", "btn-danger btn-sm", "Delete");
+      const delBtn = el("button", "btn-danger btn-sm", "हटाएं · Delete");
       delBtn.type = "button";
+      delBtn.setAttribute("aria-expanded", "false");
 
       resolveBtn.addEventListener("click", async () => {
         await changeStatus(item.id, "resolved");
@@ -251,18 +309,6 @@ export function mountMemoryView(container, state) {
       });
       activateBtn.addEventListener("click", async () => {
         await changeStatus(item.id, "active");
-      });
-      delBtn.addEventListener("click", async () => {
-        if (!state.profileId) {
-          return;
-        }
-        try {
-          await deleteMemory(state.profileId, item.id);
-          await refresh();
-          state.notifyStatus(`Deleted memory "${item.label}".`);
-        } catch (err) {
-          state.notifyStatus(`Delete failed: ${err.message}`, true);
-        }
       });
 
       actions.appendChild(editBtn);
@@ -281,32 +327,108 @@ export function mountMemoryView(container, state) {
       hdr.appendChild(actions);
       card.appendChild(hdr);
 
+      // Inline 2-step Safe Delete confirmation bar (REQ-10, AC-4(g))
+      const safeDeleteBar = el("div", "safe-delete-confirm hidden");
+      safeDeleteBar.setAttribute("role", "alertdialog");
+      safeDeleteBar.setAttribute("aria-label", `हटाने की पुष्टि · Confirm delete ${item.label}`);
+      const confirmPrompt = el(
+        "span",
+        "muted-text",
+        `क्या आप "${item.label}" को हटाना चाहते हैं? · Confirm removing "${item.label}"?`
+      );
+      const confirmActions = el("div", "form-actions");
+      const confirmDelBtn = el("button", "btn-danger btn-sm", "हटाएं · Confirm Delete");
+      confirmDelBtn.type = "button";
+      const cancelDelBtn = el("button", "btn-ghost btn-sm", "रद्द करें · Cancel");
+      cancelDelBtn.type = "button";
+      confirmActions.appendChild(confirmDelBtn);
+      confirmActions.appendChild(cancelDelBtn);
+      safeDeleteBar.appendChild(confirmPrompt);
+      safeDeleteBar.appendChild(confirmActions);
+
+      delBtn.addEventListener("click", () => {
+        editForm.classList.add("hidden");
+        const willShow = safeDeleteBar.classList.contains("hidden");
+        safeDeleteBar.classList.toggle("hidden", !willShow);
+        delBtn.setAttribute("aria-expanded", willShow ? "true" : "false");
+        if (willShow && typeof cancelDelBtn.focus === "function") {
+          cancelDelBtn.focus();
+        }
+      });
+
+      cancelDelBtn.addEventListener("click", () => {
+        safeDeleteBar.classList.add("hidden");
+        delBtn.setAttribute("aria-expanded", "false");
+      });
+
+      confirmDelBtn.addEventListener("click", async () => {
+        if (!state.profileId) {
+          return;
+        }
+        confirmDelBtn.disabled = true;
+        cancelDelBtn.disabled = true;
+        try {
+          await deleteMemory(state.profileId, item.id);
+          await refresh();
+          state.notifyStatus(`याद हटाई गई · Deleted memory "${item.label}".`);
+        } catch (err) {
+          confirmDelBtn.disabled = false;
+          cancelDelBtn.disabled = false;
+          state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+        }
+      });
+
+      card.appendChild(safeDeleteBar);
+
       if (item.aliases && item.aliases.length > 0) {
         const aliasLine = el(
           "div",
           "muted-text",
-          `Cross-script aliases: ${item.aliases.join(", ")}`
+          `अन्य नाम · Related names: ${item.aliases.join(", ")}`
         );
         aliasLine.style.marginTop = "0.35rem";
         card.appendChild(aliasLine);
       }
 
-      // Inline edit form (hidden until Edit clicked)
+      // Inline edit form (hidden until Edit clicked) with explicit accessible <label>s
+      const safeDomId = String(item.id).replace(/[^a-zA-Z0-9_-]/g, "");
       const editForm = el("form", "inline-form hidden");
       editForm.style.marginTop = "0.65rem";
+
+      const editLabelGroup = el("div", "field-group field-grow");
+      const editLabelLbl = el("label", null, "याद का नाम · Label");
+      const editLabelId = `memory-edit-label-${safeDomId}`;
+      editLabelLbl.htmlFor = editLabelId;
       const eLabel = el("input");
+      eLabel.id = editLabelId;
       eLabel.type = "text";
       eLabel.value = item.label;
       eLabel.required = true;
+      editLabelGroup.appendChild(editLabelLbl);
+      editLabelGroup.appendChild(eLabel);
+
+      const editValGroup = el("div", "field-group");
+      const editValLbl = el("label", null, "भावना · Emotional Tone");
+      const editValId = `memory-edit-valence-${safeDomId}`;
+      editValLbl.htmlFor = editValId;
       const eValence = el("input");
+      eValence.id = editValId;
       eValence.type = "text";
       eValence.value = item.emotional_valence || "neutral";
-      const eSave = el("button", "btn-primary btn-sm", "Save");
+      editValGroup.appendChild(editValLbl);
+      editValGroup.appendChild(eValence);
+
+      const editActions = el("div", "form-actions");
+      const eSave = el("button", "btn-primary btn-sm", "सहेजें · Save");
       eSave.type = "submit";
-      const eCancel = el("button", "btn-ghost btn-sm", "Cancel");
+      const eCancel = el("button", "btn-ghost btn-sm", "रद्द करें · Cancel");
       eCancel.type = "button";
+      editActions.appendChild(eSave);
+      editActions.appendChild(eCancel);
 
       editBtn.addEventListener("click", () => {
+        safeDeleteBar.classList.add("hidden");
+        delBtn.setAttribute("aria-expanded", "false");
         editForm.classList.toggle("hidden");
       });
       eCancel.addEventListener("click", () => {
@@ -323,16 +445,15 @@ export function mountMemoryView(container, state) {
             emotional_valence: eValence.value.trim(),
           });
           await refresh();
-          state.notifyStatus("Memory item updated.");
+          state.notifyStatus("याद अद्यतन हो गई · Memory item updated.");
         } catch (err) {
-          state.notifyStatus(`Update failed: ${err.message}`, true);
+          state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
         }
       });
 
-      editForm.appendChild(eLabel);
-      editForm.appendChild(eValence);
-      editForm.appendChild(eSave);
-      editForm.appendChild(eCancel);
+      editForm.appendChild(editLabelGroup);
+      editForm.appendChild(editValGroup);
+      editForm.appendChild(editActions);
       card.appendChild(editForm);
 
       listEl.appendChild(card);
@@ -346,9 +467,9 @@ export function mountMemoryView(container, state) {
     try {
       await updateMemory(state.profileId, itemId, { status });
       await refresh();
-      state.notifyStatus(`Memory status set to ${status}.`);
+      state.notifyStatus(`स्थिति बदली गई · Memory status set to ${formatStatusLabel(status)}.`);
     } catch (err) {
-      state.notifyStatus(`Could not update memory: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     }
   }
 
@@ -372,9 +493,9 @@ export function mountMemoryView(container, state) {
       });
       labelInput.value = "";
       await refresh();
-      state.notifyStatus(`Added memory "${label}".`);
+      state.notifyStatus(`याद जोड़ी गई · Added memory "${label}".`);
     } catch (err) {
-      state.notifyStatus(`Failed to add memory: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     } finally {
       addBtn.disabled = false;
     }
@@ -411,9 +532,10 @@ export function mountMemoryView(container, state) {
       renderPreview();
       renderList();
     } catch (err) {
-      state.notifyStatus(`Could not load memory graph: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     }
   }
 
   return { refresh };
 }
+

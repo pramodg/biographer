@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import uuid
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any
@@ -906,14 +907,13 @@ class MemoryService:
                         f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
                     )
 
-    def _defer_matching_threads(
+    def _match_threads_to_defer(
         self,
         conn: sqlite3.Connection,
         profile_id: str,
         session_id: str,
         nfc_text: str,
-    ) -> list[MemoryItemOut]:
-        now = _utc_now()
+    ) -> list[sqlite3.Row]:
         text_ascii, text_other = self._alias_tokens(nfc_text)
         text_content = {t for t in text_ascii if t not in _GRAMMATICAL_JOINERS}
 
@@ -931,6 +931,7 @@ class MemoryService:
         if not threads:
             return []
 
+        thread_by_id = {row["id"]: row for row in threads}
         matched_ids: list[str] = []
         # 1. Explicit entity/topic overlap with user's skip utterance
         for row in threads:
@@ -947,7 +948,6 @@ class MemoryService:
 
         # 2. Lead thread targeted or prompted in the current session (defer lead only, never bulk)
         if not matched_ids:
-            thread_by_id = {row["id"]: row for row in threads}
             sess_row = conn.execute(
                 """
                 SELECT target_thread_ids_json
@@ -977,8 +977,23 @@ class MemoryService:
             ]
             matched_ids.append(prompted_any[0] if prompted_any else threads[0]["id"])
 
+        return [thread_by_id[tid] for tid in matched_ids if tid in thread_by_id]
+
+    def _defer_matching_threads(
+        self,
+        conn: sqlite3.Connection,
+        profile_id: str,
+        session_id: str,
+        nfc_text: str,
+    ) -> list[MemoryItemOut]:
+        matched_rows = self._match_threads_to_defer(conn, profile_id, session_id, nfc_text)
+        if not matched_rows:
+            return []
+
+        now = _utc_now()
         deferred_out: list[MemoryItemOut] = []
-        for tid in matched_ids:
+        for row in matched_rows:
+            tid = row["id"]
             conn.execute(
                 """
                 UPDATE memory_items
@@ -1228,6 +1243,63 @@ class MemoryService:
 
                 return upserted
 
+    def _build_blocked_entity_matcher(
+        self, memories: list[MemoryItemOut]
+    ) -> Callable[[MemoryItemType, str, str, list[str] | None], bool]:
+        blocked_items = [
+            m for m in memories if m.status in ("resolved", "deferred", "archived")
+        ]
+        blocked_keys = {(m.item_type, m.canonical_key) for m in blocked_items}
+        blocked_canonical_keys = {m.canonical_key for m in blocked_items}
+        blocked_labels_fold = {m.label.casefold() for m in blocked_items}
+        blocked_thread_groups: list[set[str]] = []
+        blocked_item_group_lists: list[tuple[MemoryItemOut, list[list[set[str]]]]] = []
+        for bm in blocked_items:
+            form_groups: list[list[set[str]]] = []
+            for form in [bm.label, *bm.aliases]:
+                fg = self._content_token_alias_groups(form)
+                if fg:
+                    form_groups.append(fg)
+                    if bm.item_type == "open_thread":
+                        blocked_thread_groups.extend(fg)
+            blocked_item_group_lists.append((bm, form_groups))
+
+        def _is_blocked(
+            item_type: MemoryItemType,
+            canonical_key: str,
+            label: str,
+            aliases: list[str] | None = None,
+        ) -> bool:
+            if (item_type, canonical_key) in blocked_keys:
+                return True
+            if canonical_key in blocked_canonical_keys:
+                return True
+            forms = [label, *(aliases or [])]
+            for form in forms:
+                clean = form.strip()
+                if not clean:
+                    continue
+                if clean.casefold() in blocked_labels_fold:
+                    return True
+                item_groups = self._content_token_alias_groups(clean)
+                if not item_groups:
+                    continue
+                for bm, bm_form_groups in blocked_item_group_lists:
+                    if bm.item_type == item_type and any(
+                        self._groups_match_bijective(item_groups, fg)
+                        for fg in bm_form_groups
+                    ):
+                        return True
+                if item_type != "open_thread" and blocked_thread_groups:
+                    if all(
+                        any(ig & bg for bg in blocked_thread_groups)
+                        for ig in item_groups
+                    ):
+                        return True
+            return False
+
+        return _is_blocked
+
     def preview_turn_memories(
         self,
         profile_id: str,
@@ -1235,9 +1307,160 @@ class MemoryService:
         text: str,
         affect_tag: AffectTag,
     ) -> list[MemoryItemOut]:
-        # [A-TEAM-STUB:M1] Read-only candidate memory preview (implemented in Wave 1 M1)
-        _ = (profile_id, session_id, text, affect_tag)
-        return []
+        """Read-only candidate memory preview (or matching open_threads on hesitant_skip)."""
+        nfc_text = self.language.normalize_nfc(text).strip()
+        valence = _AFFECT_TO_VALENCE.get(affect_tag, "neutral")
+
+        with closing(get_connection(self.config.db_path)) as conn:
+            self._ensure_profile_exists(conn, profile_id)
+            sess_row = conn.execute(
+                "SELECT id FROM sessions WHERE id = ? AND profile_id = ?",
+                (session_id, profile_id),
+            ).fetchone()
+            if sess_row is None:
+                raise BiographerAppError(
+                    404,
+                    "SESSION_NOT_FOUND",
+                    f"Session '{session_id}' was not found for profile '{profile_id}'.",
+                )
+
+            if not nfc_text:
+                return []
+
+            if affect_tag == "hesitant_skip":
+                matched_rows = self._match_threads_to_defer(
+                    conn, profile_id, session_id, nfc_text
+                )
+                return [self._row_to_memory(row) for row in matched_rows]
+
+            existing_rows = conn.execute(
+                """
+                SELECT *
+                FROM memory_items
+                WHERE profile_id = ?
+                ORDER BY mention_count DESC, created_at ASC, id ASC
+                """,
+                (profile_id,),
+            ).fetchall()
+            all_memories = [self._row_to_memory(row) for row in existing_rows]
+            is_blocked = self._build_blocked_entity_matcher(all_memories)
+
+            candidates, detected_era, years = self._extract_candidates(
+                nfc_text, affect_tag
+            )
+            attrs: dict[str, Any] = {"last_session_id": session_id}
+            if years:
+                attrs["years"] = years
+
+            now = _utc_now()
+            previewed: list[MemoryItemOut] = []
+            people: list[MemoryItemOut] = []
+            places: list[MemoryItemOut] = []
+            cues: list[MemoryItemOut] = []
+            themes: list[MemoryItemOut] = []
+
+            def _preview_candidate(
+                item_type: MemoryItemType,
+                surface: str,
+                explicit_key: str | None = None,
+            ) -> MemoryItemOut | None:
+                clean_label = self.language.normalize_nfc(surface).strip()
+                if not clean_label:
+                    return None
+                derived_key = self._derive_canonical_key(clean_label, explicit_key)
+                existing = self._find_matching_row(
+                    conn, profile_id, item_type, derived_key, clean_label
+                )
+                if existing is not None:
+                    item = self._row_to_memory(existing)
+                    if item.status in ("deferred", "resolved", "archived") or is_blocked(
+                        item.item_type, item.canonical_key, item.label, item.aliases
+                    ):
+                        return None
+                    merged_aliases = self._merge_aliases(
+                        item.aliases, [item.label, clean_label]
+                    )
+                    merged_attrs = dict(item.attributes)
+                    merged_attrs["last_session_id"] = session_id
+                    if years:
+                        prev_years = merged_attrs.get("years")
+                        if isinstance(prev_years, list):
+                            merged_attrs["years"] = sorted({*prev_years, *years})
+                        else:
+                            merged_attrs["years"] = list(years)
+                    new_era = detected_era if detected_era is not None else item.era
+                    new_valence = (
+                        valence if valence != "neutral" else item.emotional_valence
+                    )
+                    return item.model_copy(
+                        update={
+                            "aliases": merged_aliases,
+                            "era": new_era,
+                            "emotional_valence": new_valence,
+                            "attributes": merged_attrs,
+                        }
+                    )
+
+                if is_blocked(item_type, derived_key, clean_label, [clean_label]):
+                    return None
+                return MemoryItemOut(
+                    id=str(
+                        uuid.uuid5(
+                            uuid.NAMESPACE_DNS,
+                            f"preview:{profile_id}:{item_type}:{derived_key}",
+                        )
+                    ),
+                    profile_id=profile_id,
+                    item_type=item_type,
+                    canonical_key=derived_key,
+                    label=clean_label,
+                    aliases=[clean_label],
+                    era=detected_era,
+                    emotional_valence=valence,
+                    mention_count=1,
+                    status="active",
+                    last_prompted_session_id=None,
+                    attributes=dict(attrs),
+                    created_at=now,
+                    updated_at=now,
+                )
+
+            for item_type, surface, explicit_key in candidates:
+                item = _preview_candidate(item_type, surface, explicit_key)
+                if item is None:
+                    continue
+                previewed.append(item)
+                if item.item_type == "person":
+                    people.append(item)
+                elif item.item_type == "place":
+                    places.append(item)
+                elif item.item_type == "sensory_cue":
+                    cues.append(item)
+                elif item.item_type == "theme":
+                    themes.append(item)
+
+            thread_label: str | None = None
+            if people and places:
+                thread_label = f"{people[0].label} — {places[0].label}"
+            elif people and cues:
+                thread_label = f"{people[0].label} — {cues[0].label}"
+            elif places and themes:
+                thread_label = f"{places[0].label} — {themes[0].label}"
+            elif people:
+                thread_label = people[0].label
+            elif places:
+                thread_label = places[0].label
+            elif themes:
+                thread_label = themes[0].label
+            elif cues:
+                thread_label = cues[0].label
+
+            if thread_label:
+                thread_item = _preview_candidate("open_thread", thread_label)
+                if thread_item is not None:
+                    previewed.append(thread_item)
+
+            return previewed
 
     def plan_next_session(self, profile_id: str) -> SessionGoalPlanOut:
         with closing(get_connection(self.config.db_path)) as conn:
@@ -1288,48 +1511,13 @@ class MemoryService:
 
             memories = [self._row_to_memory(r) for r in memory_rows]
             skipped_deferred_count = sum(1 for m in memories if m.status == "deferred")
-            blocked_items = [
-                m for m in memories if m.status in ("resolved", "deferred", "archived")
-            ]
-            blocked_keys = {(m.item_type, m.canonical_key) for m in blocked_items}
-            blocked_canonical_keys = {m.canonical_key for m in blocked_items}
-            blocked_labels_fold = {m.label.casefold() for m in blocked_items}
-            blocked_thread_groups: list[set[str]] = []
-            blocked_item_group_lists: list[tuple[MemoryItemOut, list[list[set[str]]]]] = []
-            for bm in blocked_items:
-                form_groups: list[list[set[str]]] = []
-                for form in [bm.label, *bm.aliases]:
-                    fg = self._content_token_alias_groups(form)
-                    if fg:
-                        form_groups.append(fg)
-                        if bm.item_type == "open_thread":
-                            blocked_thread_groups.extend(fg)
-                blocked_item_group_lists.append((bm, form_groups))
-
-            def _is_entity_blocked(item: MemoryItemOut) -> bool:
-                if (item.item_type, item.canonical_key) in blocked_keys:
-                    return True
-                if item.canonical_key in blocked_canonical_keys:
-                    return True
-                if item.label.casefold() in blocked_labels_fold:
-                    return True
-                item_groups = self._content_token_alias_groups(item.label)
-                if not item_groups:
-                    return False
-                for bm, bm_form_groups in blocked_item_group_lists:
-                    if bm.item_type == item.item_type and any(
-                        self._groups_match_bijective(item_groups, fg) for fg in bm_form_groups
-                    ):
-                        return True
-                if item.item_type != "open_thread" and blocked_thread_groups:
-                    if all(any(ig & bg for bg in blocked_thread_groups) for ig in item_groups):
-                        return True
-                return False
+            is_entity_blocked = self._build_blocked_entity_matcher(memories)
 
             eligible = [
                 m
                 for m in memories
-                if m.status in ("active", "explored") and not _is_entity_blocked(m)
+                if m.status in ("active", "explored")
+                and not is_entity_blocked(m.item_type, m.canonical_key, m.label, None)
             ]
 
             open_threads = [m for m in eligible if m.item_type == "open_thread"]

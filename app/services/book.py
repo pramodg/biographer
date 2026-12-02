@@ -12,7 +12,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any
 
-from app.config import AppConfig, redact_secrets, resolve_env_key
+from app.config import AppConfig, is_masked_hint, redact_secrets, resolve_env_key
 from app.db.schema import begin_immediate, get_connection
 from app.schemas.api import (
     AnnotationCreate,
@@ -714,6 +714,19 @@ class BookService:
             "place_tags": places,
         }
 
+    def _format_entry_paragraph(self, entry: StoryEntryOut, use_hindi: bool) -> str:
+        body = _ensure_sentence_end(
+            self.language.normalize_nfc(entry.narrative_text), use_hindi=use_hindi
+        )
+        if entry.year_start is not None and str(entry.year_start) not in body:
+            if use_hindi:
+                para = f"{entry.year_start} के दौर में, {body}"
+            else:
+                para = f"{entry.year_start} ke daur mein, {body}"
+        else:
+            para = body
+        return self.language.normalize_nfc(para)
+
     def _compose_chapter_content(
         self,
         era: LifeEra,
@@ -737,17 +750,7 @@ class BookService:
 
         paragraphs: list[str] = [self.language.normalize_nfc(intro_para)]
         for entry in entries:
-            body = _ensure_sentence_end(
-                self.language.normalize_nfc(entry.narrative_text), use_hindi=use_hindi
-            )
-            if entry.year_start is not None and str(entry.year_start) not in body:
-                if use_hindi:
-                    para = f"{entry.year_start} के दौर में, {body}"
-                else:
-                    para = f"{entry.year_start} ke daur mein, {body}"
-            else:
-                para = body
-            paragraphs.append(self.language.normalize_nfc(para))
+            paragraphs.append(self._format_entry_paragraph(entry, use_hindi=use_hindi))
 
         full_text = _strip_markdown_syntax("\n\n".join(paragraphs))
         return self.language.normalize_nfc(chapter_title), self.language.normalize_nfc(full_text)
@@ -1244,12 +1247,13 @@ class BookService:
                                         else bool(_DEVANAGARI_RE.search(cur_content))
                                     )
                                 )
+                                sorted_added = sorted(
+                                    added_for_era,
+                                    key=lambda e: (e.year_start or 9999, e.created_at, e.id),
+                                )
                                 extra_paras = [
-                                    _ensure_sentence_end(
-                                        self.language.normalize_nfc(e.narrative_text),
-                                        use_hindi=use_hi,
-                                    )
-                                    for e in added_for_era
+                                    self._format_entry_paragraph(e, use_hindi=use_hi)
+                                    for e in sorted_added
                                 ]
                                 next_content = self.language.normalize_nfc(
                                     _strip_markdown_syntax(
@@ -2097,7 +2101,6 @@ class BookService:
                 matched_entries = [best_row] if best_row is not None else [entries[0]]
 
             note_years = sorted({int(m.group(1)) for m in _YEAR_RE.finditer(note)})
-            quote_years = sorted({int(m.group(1)) for m in _YEAR_RE.finditer(quote)})
 
             for row in matched_entries:
                 cur_narrative = self.language.normalize_nfc(row["narrative_text"])
@@ -2114,7 +2117,7 @@ class BookService:
                         new_title = cur_title.replace(quote, note, 1)
                     else:
                         new_title = cur_title
-                    if note_years and (quote_years or row["year_start"] is not None):
+                    if note_years:
                         new_year_start = note_years[0]
                         new_year_end = note_years[-1] if len(note_years) > 1 else note_years[0]
                 else:
@@ -2255,14 +2258,13 @@ class BookService:
                 ).fetchall()
 
             # Defense-in-depth INV-2 check on annotation audio_ids
-            ann_audio_payload: tuple[bytes, str] | None = None
+            ann_audios: list[tuple[str, bytes, str]] = []
             for ann in selected_anns:
                 if ann["audio_id"] is not None:
                     a_bytes, a_mime = self._load_audio_bytes_contained(
                         conn, ann["audio_id"], profile_id
                     )
-                    if ann_audio_payload is None:
-                        ann_audio_payload = (a_bytes, a_mime)
+                    ann_audios.append((ann["id"], a_bytes, a_mime))
 
         if not selected_anns and not custom_instruction and not payload.audio_id:
             raise BiographerAppError(
@@ -2300,7 +2302,9 @@ class BookService:
         if provider != "local":
             clean_ephemeral_key = (
                 ephemeral_api_key.strip()
-                if isinstance(ephemeral_api_key, str) and ephemeral_api_key.strip()
+                if isinstance(ephemeral_api_key, str)
+                and ephemeral_api_key.strip()
+                and not is_masked_hint(ephemeral_api_key)
                 else None
             )
             stored_key = (
@@ -2315,18 +2319,88 @@ class BookService:
                     "LLM_AUTH_ERROR",
                     f"Missing API key for live provider '{provider}'.",
                 )
+            clean_ephemeral_model = (
+                ephemeral_model.strip()
+                if isinstance(ephemeral_model, str) and ephemeral_model.strip()
+                else None
+            )
+            clean_payload_model = (
+                payload.model.strip()
+                if isinstance(payload.model, str) and payload.model.strip()
+                else None
+            )
+            clean_stored_model = (
+                stored_settings.model.strip()
+                if stored_settings.provider == provider
+                and isinstance(stored_settings.model, str)
+                and stored_settings.model.strip()
+                else None
+            )
             resolved_model = (
-                ephemeral_model
-                or payload.model
-                or (stored_settings.model if stored_settings.provider == provider else None)
+                clean_ephemeral_model
+                or clean_payload_model
+                or clean_stored_model
             )
             resolved_base_url = (
                 stored_settings.base_url if stored_settings.provider == provider else None
             )
 
+            audio_bytes_for_llm: bytes | None = None
+            audio_mime_for_llm: str | None = None
+            if req_audio_bytes is not None:
+                audio_bytes_for_llm, audio_mime_for_llm = req_audio_bytes, req_audio_mime
+                extra_ann_audios = ann_audios
+            elif ann_audios:
+                audio_bytes_for_llm, audio_mime_for_llm = ann_audios[0][1], ann_audios[0][2]
+                extra_ann_audios = ann_audios[1:]
+            else:
+                extra_ann_audios = []
+
+            if provider == "anthropic" and (audio_bytes_for_llm is not None or extra_ann_audios):
+                raise BiographerAppError(
+                    422,
+                    "UNSUPPORTED_AUDIO_PROVIDER",
+                    "Anthropic does not support audio attachments or transcription.",
+                )
+
+            ann_transcripts: dict[str, str] = {}
+            for ann_id, a_bytes, a_mime in extra_ann_audios:
+                try:
+                    tx = self.llm_client.transcribe_audio(
+                        provider=provider,
+                        api_key=resolved_key,
+                        model=None if provider == "openai" else resolved_model,
+                        audio_bytes=a_bytes,
+                        audio_mime=a_mime,
+                        language_hint=target_lang,
+                        base_url=resolved_base_url,
+                    )
+                except BiographerAppError:
+                    raise
+                except Exception as exc:
+                    raise BiographerAppError(
+                        502,
+                        "LLM_UPSTREAM_ERROR",
+                        redact_secrets(
+                            f"Live provider '{provider}' failed: {exc}", [resolved_key]
+                        ),
+                    ) from exc
+                tx_text = self.language.normalize_nfc(tx.text).strip()
+                if tx_text:
+                    ann_transcripts[ann_id] = tx_text
+
             feedback_lines: list[str] = []
             for ann in selected_anns:
-                note_part = ann["note_text"] or f"[Audio feedback #{ann['audio_id'][:8]}]"
+                note_part = ann["note_text"] or (
+                    f"[Audio feedback #{ann['audio_id'][:8]}]" if ann["audio_id"] else ""
+                )
+                tx_text = ann_transcripts.get(ann["id"], "")
+                if tx_text:
+                    note_part = (
+                        f"{note_part} (Audio transcript: {tx_text})"
+                        if note_part
+                        else tx_text
+                    )
                 feedback_lines.append(
                     f"- Intent={ann['intent']} | Passage='{ann['selected_quote']}' | Feedback={note_part}"
                 )
@@ -2345,13 +2419,6 @@ class BookService:
                 f"Current chapter prose (v{base_version}):\n\n{current_content}\n\n"
                 f"Feedback to apply:\n" + "\n".join(feedback_lines)
             )
-
-            audio_bytes_for_llm: bytes | None = None
-            audio_mime_for_llm: str | None = None
-            if req_audio_bytes is not None:
-                audio_bytes_for_llm, audio_mime_for_llm = req_audio_bytes, req_audio_mime
-            elif ann_audio_payload is not None:
-                audio_bytes_for_llm, audio_mime_for_llm = ann_audio_payload
 
             try:
                 result = self.llm_client.generate_reply(

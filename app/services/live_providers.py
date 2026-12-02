@@ -238,6 +238,26 @@ class PcmResampler:
         self._phase_num = -self._step_den + self._step_num
 
 
+def _transport_accepts_provider(transport: Any) -> bool:
+    """Return True if transport.connect accepts a 'provider' argument or **kwargs."""
+    connect_fn = getattr(transport, "connect", None)
+    if connect_fn is None:
+        return False
+    try:
+        sig = inspect.signature(connect_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "provider" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 class WsprotoUpstreamConnection:
     """Async outbound WSS client connection built on stdlib asyncio + wsproto."""
 
@@ -245,6 +265,7 @@ class WsprotoUpstreamConnection:
         self,
         *,
         idle_timeout: float = 60.0,
+        drain_timeout: float | None = None,
         extra_secrets: Iterable[str] = (),
         reader: asyncio.StreamReader | None = None,
         writer: asyncio.StreamWriter | None = None,
@@ -252,6 +273,7 @@ class WsprotoUpstreamConnection:
         pending_events: deque[Any] | None = None,
     ) -> None:
         self.idle_timeout = idle_timeout
+        self.drain_timeout = drain_timeout
         self.extra_secrets = tuple(extra_secrets)
         self._reader = reader
         self._writer = writer
@@ -260,6 +282,13 @@ class WsprotoUpstreamConnection:
         self._write_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
         self._closed = False
+
+    def _effective_drain_timeout(self, cap: float = 5.0) -> float:
+        if self.drain_timeout is not None:
+            return max(0.01, float(self.drain_timeout))
+        if self.idle_timeout is not None:
+            return min(cap, max(0.01, float(self.idle_timeout)))
+        return cap
 
     @classmethod
     async def connect(
@@ -505,14 +534,20 @@ class WsprotoUpstreamConnection:
         return res
 
     @staticmethod
-    async def _safe_close_writer(writer: asyncio.StreamWriter | None) -> None:
+    async def _safe_close_writer(
+        writer: asyncio.StreamWriter | None,
+        timeout: float = 2.0,
+    ) -> None:
         if writer is None:
             return
         try:
             if not writer.is_closing():
                 writer.close()
-            await writer.wait_closed()
-        except Exception:
+            await asyncio.wait_for(
+                writer.wait_closed(),
+                timeout=max(0.01, float(timeout)),
+            )
+        except (TimeoutError, Exception):
             pass
 
     async def send_json(self, payload: dict[str, Any]) -> None:
@@ -532,6 +567,8 @@ class WsprotoUpstreamConnection:
                 redact_secrets(f"Failed to serialize WebSocket JSON payload: {exc}", self.extra_secrets),
             ) from exc
 
+        close_writer_on_error = False
+        send_error: Exception | None = None
         async with self._write_lock:
             if self._closed or self._ws_conn.state != ConnectionState.OPEN:
                 raise BiographerAppError(
@@ -542,15 +579,28 @@ class WsprotoUpstreamConnection:
             try:
                 frame = self._ws_conn.send(TextMessage(data=serialized))
                 self._writer.write(frame)
-                await self._writer.drain()
-            except (OSError, ssl.SSLError, LocalProtocolError, ConnectionError) as exc:
+                await asyncio.wait_for(
+                    self._writer.drain(),
+                    timeout=self._effective_drain_timeout(),
+                )
+            except (
+                TimeoutError,
+                OSError,
+                ssl.SSLError,
+                LocalProtocolError,
+                ConnectionError,
+            ) as exc:
                 self._closed = True
-                await self._safe_close_writer(self._writer)
-                raise BiographerAppError(
-                    502,
-                    "LLM_UPSTREAM_ERROR",
-                    redact_secrets(f"Upstream WebSocket send failed: {exc}", self.extra_secrets),
-                ) from exc
+                close_writer_on_error = True
+                send_error = exc
+
+        if close_writer_on_error:
+            await self._safe_close_writer(self._writer)
+            raise BiographerAppError(
+                502,
+                "LLM_UPSTREAM_ERROR",
+                redact_secrets(f"Upstream WebSocket send failed: {send_error}", self.extra_secrets),
+            ) from send_error
 
     async def recv_json(self, timeout: float | None = None) -> dict[str, Any] | None:
         """Reassemble fragmented WS frames, reply Ping->Pong, and return parsed JSON or None on Close."""
@@ -696,15 +746,28 @@ class WsprotoUpstreamConnection:
     async def _send_pong(self, ping_ev: Ping) -> None:
         if self._ws_conn is None or self._writer is None:
             return
+        should_close = False
         async with self._write_lock:
             if self._closed or self._ws_conn.state != ConnectionState.OPEN:
                 return
             try:
                 pong_bytes = self._ws_conn.send(ping_ev.response())
                 self._writer.write(pong_bytes)
-                await self._writer.drain()
-            except (OSError, ssl.SSLError, LocalProtocolError):
-                pass
+                await asyncio.wait_for(
+                    self._writer.drain(),
+                    timeout=self._effective_drain_timeout(),
+                )
+            except (
+                TimeoutError,
+                OSError,
+                ssl.SSLError,
+                LocalProtocolError,
+                ConnectionError,
+            ):
+                self._closed = True
+                should_close = True
+        if should_close:
+            await self._safe_close_writer(self._writer)
 
     async def _handle_remote_close(self, close_ev: CloseConnection) -> None:
         if self._ws_conn is not None and self._writer is not None:
@@ -713,8 +776,17 @@ class WsprotoUpstreamConnection:
                     try:
                         ack = self._ws_conn.send(close_ev.response())
                         self._writer.write(ack)
-                        await self._writer.drain()
-                    except (OSError, ssl.SSLError, LocalProtocolError):
+                        await asyncio.wait_for(
+                            self._writer.drain(),
+                            timeout=self._effective_drain_timeout(cap=2.0),
+                        )
+                    except (
+                        TimeoutError,
+                        OSError,
+                        ssl.SSLError,
+                        LocalProtocolError,
+                        ConnectionError,
+                    ):
                         pass
                 self._closed = True
         else:
@@ -739,8 +811,17 @@ class WsprotoUpstreamConnection:
                     try:
                         frame = self._ws_conn.send(CloseConnection(code=code, reason=reason))
                         self._writer.write(frame)
-                        await self._writer.drain()
-                    except (OSError, ssl.SSLError, LocalProtocolError):
+                        await asyncio.wait_for(
+                            self._writer.drain(),
+                            timeout=self._effective_drain_timeout(cap=2.0),
+                        )
+                    except (
+                        TimeoutError,
+                        OSError,
+                        ssl.SSLError,
+                        LocalProtocolError,
+                        ConnectionError,
+                    ):
                         pass
         await self._safe_close_writer(self._writer)
 
@@ -765,11 +846,12 @@ class DefaultLiveUpstreamTransport:
         connect_timeout: float = 10.0,
         idle_timeout: float = 60.0,
         extra_secrets: Iterable[str] = (),
+        provider: str | None = None,
     ) -> LiveUpstreamConnection:
         """Validate WSS URL and dial WsprotoUpstreamConnection."""
         secrets = _extract_header_secrets(headers, extra_secrets)
         try:
-            safe_url = validate_provider_ws_url(url)
+            safe_url = validate_provider_ws_url(url, provider=provider)
         except ValueError as exc:
             raise BiographerAppError(
                 422,
@@ -840,13 +922,15 @@ class GeminiLiveAdapter:
         )
         ws_url = self._build_ws_url(base_url, cleaned_key)
 
-        conn = await self.transport.connect(
-            ws_url,
-            headers={"x-goog-api-key": cleaned_key},
-            connect_timeout=self.config.live_connect_timeout_seconds,
-            idle_timeout=self.config.live_idle_timeout_seconds,
-            extra_secrets=(cleaned_key,),
-        )
+        connect_kwargs: dict[str, Any] = {
+            "headers": {"x-goog-api-key": cleaned_key},
+            "connect_timeout": self.config.live_connect_timeout_seconds,
+            "idle_timeout": self.config.live_idle_timeout_seconds,
+            "extra_secrets": (cleaned_key,),
+        }
+        if _transport_accepts_provider(self.transport):
+            connect_kwargs["provider"] = "gemini"
+        conn = await self.transport.connect(ws_url, **connect_kwargs)
 
         generation_config: dict[str, Any] = {
             "responseModalities": ["AUDIO"],
@@ -1163,13 +1247,15 @@ class OpenAIRealtimeAdapter:
             )
 
         ws_url = self._build_ws_url(base_url, resolved_model, cleaned_key)
-        conn = await self.transport.connect(
-            ws_url,
-            headers={"Authorization": f"Bearer {cleaned_key}"},
-            connect_timeout=self.config.live_connect_timeout_seconds,
-            idle_timeout=self.config.live_idle_timeout_seconds,
-            extra_secrets=(cleaned_key,),
-        )
+        connect_kwargs: dict[str, Any] = {
+            "headers": {"Authorization": f"Bearer {cleaned_key}"},
+            "connect_timeout": self.config.live_connect_timeout_seconds,
+            "idle_timeout": self.config.live_idle_timeout_seconds,
+            "extra_secrets": (cleaned_key,),
+        }
+        if _transport_accepts_provider(self.transport):
+            connect_kwargs["provider"] = "openai"
+        conn = await self.transport.connect(ws_url, **connect_kwargs)
 
         session_update = {
             "type": "session.update",

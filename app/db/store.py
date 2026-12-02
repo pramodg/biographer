@@ -209,7 +209,8 @@ class SqliteStore:
 
             provider = row["provider"] or "local"
             configured = bool(
-                row["api_key"] or (provider != "local" and resolve_env_key(provider))
+                provider != "local"
+                and (row["api_key"] or resolve_env_key(provider))
             )
             return SettingsOut(
                 profile_id=row["profile_id"],
@@ -402,8 +403,8 @@ class SqliteStore:
                     )
 
                 configured = bool(
-                    new_api_key
-                    or (payload.provider != "local" and resolve_env_key(payload.provider))
+                    payload.provider != "local"
+                    and (new_api_key or resolve_env_key(payload.provider))
                 )
                 return SettingsOut(
                     profile_id=profile_id,

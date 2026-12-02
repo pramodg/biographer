@@ -17,6 +17,12 @@ import {
 } from "./api.js";
 import { createAudioController } from "./audio.js";
 import { createLiveSessionClient } from "./live_audio.js";
+import {
+  formatAffectLabel,
+  formatFriendlyError,
+  formatLiveStateLabel,
+  syncDocumentLang,
+} from "./ui_labels.js";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -28,17 +34,6 @@ function el(tag, className, text) {
   }
   return node;
 }
-
-const LIVE_STATE_LABELS = {
-  idle: "Live Ready",
-  connecting: "Connecting...",
-  greeting_and_chatting: "Greeting & Chatting",
-  assistant_speaking: "Biographer Speaking",
-  listening: "Listening",
-  user_speaking: "You Speaking",
-  paused: "Paused",
-  text_fallback: "Text & Clip Fallback",
-};
 
 function defaultResumeChips(languageMode, pausedAffect) {
   const useHindi = languageMode === "hindi";
@@ -67,6 +62,7 @@ export function mountInterviewView(container, state) {
   let pendingAudio = null; // { id, playback_url, caption, hadBrowserCaption }
   let isBusy = false;
   let isPauseResumeBusy = false;
+  let isModeToggleBusy = false;
   let liveUiState = "idle";
   let isInitialGreeting = false;
   let audioBlocked = false;
@@ -82,8 +78,8 @@ export function mountInterviewView(container, state) {
   // Left sidebar: Language + Session List
   const sidebar = el("aside", "sidebar-card");
   const sideHeader = el("div", "section-header");
-  sideHeader.appendChild(el("h2", null, "Sessions"));
-  const newSessionBtn = el("button", "btn-primary btn-sm", "+ New Session");
+  sideHeader.appendChild(el("h2", null, "बातचीत · Sessions"));
+  const newSessionBtn = el("button", "btn-primary btn-sm", "नया सत्र · + New Session");
   newSessionBtn.id = "new-session-btn";
   newSessionBtn.type = "button";
   sideHeader.appendChild(newSessionBtn);
@@ -91,12 +87,12 @@ export function mountInterviewView(container, state) {
 
   const langGroup = el("div", "field-group");
   langGroup.style.marginBottom = "0.8rem";
-  const langLabel = el("label", null, "Language / Script Mode");
+  const langLabel = el("label", null, "भाषा · Language Mode");
   langLabel.htmlFor = "interview-lang-select";
   const langSelect = el("select");
   langSelect.id = "interview-lang-select";
   for (const [val, label] of [
-    ["auto", "Auto (Code-Mixed)"],
+    ["auto", "Auto (Hindi & Hinglish)"],
     ["hinglish", "Hinglish (Roman)"],
     ["hindi", "Hindi (देवनागरी)"],
   ]) {
@@ -104,6 +100,10 @@ export function mountInterviewView(container, state) {
     opt.value = val;
     langSelect.appendChild(opt);
   }
+  syncDocumentLang(langSelect.value);
+  langSelect.addEventListener("change", () => {
+    syncDocumentLang(langSelect.value);
+  });
   langGroup.appendChild(langLabel);
   langGroup.appendChild(langSelect);
   sidebar.appendChild(langGroup);
@@ -149,7 +149,7 @@ export function mountInterviewView(container, state) {
 
   const stageMeta = el("div", "voice-stage-meta");
   const badgeRow = el("div", "pill-list");
-  const liveStateBadge = el("span", "badge live-state-badge", LIVE_STATE_LABELS.idle);
+  const liveStateBadge = el("span", "badge live-state-badge", formatLiveStateLabel("idle"));
   liveStateBadge.id = "live-state-badge";
   liveStateBadge.dataset.liveState = "idle";
   badgeRow.appendChild(liveStateBadge);
@@ -167,23 +167,23 @@ export function mountInterviewView(container, state) {
   stageRow.appendChild(voiceStage);
 
   const liveActions = el("div", "live-controls-row");
-  const modeToggleBtn = el("button", "btn-secondary btn-sm", "Mode: Live Audio (Default)");
+  const modeToggleBtn = el("button", "btn-secondary btn-sm", "मोड: सीधी बात · Live Voice");
   modeToggleBtn.id = "live-mode-toggle";
   modeToggleBtn.type = "button";
 
-  const enableAudioBtn = el("button", "btn-primary btn-sm hidden", "Click to Enable Audio");
+  const enableAudioBtn = el("button", "btn-primary btn-sm hidden", "आवाज़ चालू करें · Click to Enable Audio");
   enableAudioBtn.id = "live-enable-audio-btn";
   enableAudioBtn.type = "button";
 
-  const muteBtn = el("button", "btn-ghost btn-sm", "Mute Mic");
+  const muteBtn = el("button", "btn-ghost btn-sm hidden", "माइक बंद · Mute Mic");
   muteBtn.id = "live-mute-btn";
   muteBtn.type = "button";
 
-  const interruptBtn = el("button", "btn-ghost btn-sm", "Interrupt");
+  const interruptBtn = el("button", "btn-ghost btn-sm hidden", "बीच में बोलें · Interrupt");
   interruptBtn.id = "live-interrupt-btn";
   interruptBtn.type = "button";
 
-  const pauseBtn = el("button", "btn-secondary btn-sm", "Pause");
+  const pauseBtn = el("button", "btn-secondary btn-sm hidden", "रोकें · Pause");
   pauseBtn.id = "live-pause-btn";
   pauseBtn.type = "button";
 
@@ -208,8 +208,8 @@ export function mountInterviewView(container, state) {
   pauseRecapCard.setAttribute("aria-label", "Paused Session Recap");
 
   const recapHeader = el("div", "section-header");
-  recapHeader.appendChild(el("h3", null, "Back-in-Flow Thread Recap"));
-  const recapStatusBadge = el("span", "badge badge-paused", "Paused");
+  recapHeader.appendChild(el("h3", null, "जहाँ से छोड़ा था · Back-in-Flow Recap"));
+  const recapStatusBadge = el("span", "badge badge-paused", "रुका हुआ · Paused");
   recapStatusBadge.id = "pause-recap-badge";
   recapHeader.appendChild(recapStatusBadge);
   pauseRecapCard.appendChild(recapHeader);
@@ -228,7 +228,7 @@ export function mountInterviewView(container, state) {
 
   const recapActions = el("div", "form-actions");
   recapActions.style.marginTop = "0.65rem";
-  const resumeBtn = el("button", "btn-primary", "Resume & Speak");
+  const resumeBtn = el("button", "btn-primary", "बातचीत जारी रखें · Resume & Speak");
   resumeBtn.id = "live-resume-btn";
   resumeBtn.type = "button";
   recapActions.appendChild(resumeBtn);
@@ -251,7 +251,11 @@ export function mountInterviewView(container, state) {
   const composer = el("form", "composer-box");
   composer.id = "interview-composer";
 
-  const inputLabel = el("label", "muted-text", "Share a memory in Hinglish, Hindi, or voice:");
+  const inputLabel = el(
+    "label",
+    "muted-text",
+    "अपनी याद लिखें या बोलकर सुनाएं · Share a memory in Hinglish, Hindi, or voice:"
+  );
   inputLabel.htmlFor = "interview-input";
   composer.appendChild(inputLabel);
 
@@ -269,7 +273,7 @@ export function mountInterviewView(container, state) {
   const controlsRow = el("div", "composer-controls");
   const mediaBtns = el("div", "form-actions");
 
-  const recordBtn = el("button", "btn-secondary", "Record Voice");
+  const recordBtn = el("button", "btn-secondary", "आवाज़ रिकॉर्ड करें · Record Voice");
   recordBtn.id = "interview-record-btn";
   recordBtn.type = "button";
   if (!audioCtrl.isSupported) {
@@ -283,7 +287,7 @@ export function mountInterviewView(container, state) {
   fileInput.accept = "audio/webm,audio/ogg,audio/wav,audio/mp4,audio/mpeg";
   fileInput.className = "hidden";
 
-  const uploadBtn = el("button", "btn-ghost btn-sm", "Upload Audio");
+  const uploadBtn = el("button", "btn-ghost btn-sm", "फ़ाइल चुनें · Upload Audio");
   uploadBtn.id = "interview-upload-audio-btn";
   uploadBtn.type = "button";
 
@@ -291,7 +295,7 @@ export function mountInterviewView(container, state) {
   mediaBtns.appendChild(uploadBtn);
   mediaBtns.appendChild(fileInput);
 
-  const sendBtn = el("button", "btn-primary", "Send Turn");
+  const sendBtn = el("button", "btn-primary", "भेजें · Send Turn");
   sendBtn.id = "interview-send-btn";
   sendBtn.type = "submit";
 
@@ -313,9 +317,16 @@ export function mountInterviewView(container, state) {
     sendBtn.disabled = false;
   }
 
+  function resetRecordBtnUi() {
+    recordBtn.textContent = "आवाज़ रिकॉर्ड करें · Record Voice";
+    recordBtn.classList.remove("btn-recording");
+    recordBtn.disabled = !audioCtrl.isSupported;
+  }
+
   function syncLiveUi() {
     const isTextFallback = currentSettings.interaction_mode === "text_fallback";
     const sessionStatus = activeDetail?.session?.status || null;
+    const isActiveSession = Boolean(activeSessionId && sessionStatus === "active");
     const effectiveState =
       sessionStatus === "paused"
         ? "paused"
@@ -325,7 +336,7 @@ export function mountInterviewView(container, state) {
 
     voiceStage.dataset.liveState = effectiveState;
     liveStateBadge.dataset.liveState = effectiveState;
-    liveStateBadge.textContent = LIVE_STATE_LABELS[effectiveState] || effectiveState;
+    liveStateBadge.textContent = formatLiveStateLabel(effectiveState);
 
     if (effectiveState === "paused") {
       liveStateBadge.className = "badge badge-paused live-state-badge";
@@ -341,20 +352,26 @@ export function mountInterviewView(container, state) {
     }
 
     modeToggleBtn.textContent = isTextFallback
-      ? "Mode: Text & Clip Fallback"
-      : "Mode: Live Audio (Default)";
+      ? "मोड: लिखें या क्लिप · Text & Clips"
+      : "मोड: सीधी बात · Live Voice";
+    modeToggleBtn.disabled = isModeToggleBusy;
 
-    muteBtn.textContent = isMicMuted ? "Unmute Mic" : "Mute Mic";
+    muteBtn.textContent = isMicMuted ? "माइक खोलें · Unmute Mic" : "माइक बंद · Mute Mic";
 
     const diag = liveClient.getDiagnostics();
     const wsOpen = diag.wsReadyState === WebSocket.OPEN;
-    const isActiveSession = Boolean(activeSessionId && sessionStatus === "active");
 
-    muteBtn.disabled = !wsOpen || isTextFallback || sessionStatus === "paused";
+    // Progressive disclosure: hide inactive voice controls on 0-session landing or text_fallback;
+    // keep Pause visible whenever a session is active (including text_fallback).
+    const showVoiceControls = isActiveSession && !isTextFallback;
+    muteBtn.classList.toggle("hidden", !showVoiceControls);
+    interruptBtn.classList.toggle("hidden", !showVoiceControls);
+    pauseBtn.classList.toggle("hidden", !isActiveSession);
+
+    muteBtn.disabled = !showVoiceControls || !wsOpen;
     interruptBtn.disabled =
+      !showVoiceControls ||
       !wsOpen ||
-      isTextFallback ||
-      sessionStatus === "paused" ||
       (effectiveState !== "assistant_speaking" &&
         effectiveState !== "greeting_and_chatting" &&
         diag.activeSources === 0);
@@ -366,9 +383,7 @@ export function mountInterviewView(container, state) {
       (audioBlocked || (!wsOpen && liveUiState !== "connecting"));
     enableAudioBtn.classList.toggle("hidden", !needsAudioEnable);
     if (needsAudioEnable) {
-      enableAudioBtn.textContent = audioBlocked
-        ? "Click to Enable Audio"
-        : "Click to Enable Audio";
+      enableAudioBtn.textContent = "आवाज़ चालू करें · Click to Enable Audio";
     }
   }
 
@@ -376,6 +391,7 @@ export function mountInterviewView(container, state) {
     audioController: audioCtrl,
     enableSpeechCaption: true,
     speechLang: langSelect.value === "hindi" ? "hi-IN" : "en-IN",
+    getSpeechLang: () => (langSelect.value === "hindi" ? "hi-IN" : "en-IN"),
     onSessionReady: (msg) => {
       const diag = liveClient.getDiagnostics();
       if (diag.audioContextState === "running") {
@@ -452,9 +468,14 @@ export function mountInterviewView(container, state) {
         }
         const affect = msg?.turn_pair?.assistant_turn?.affect_tag || "neutral_detail";
         const memCount = (msg?.turn_pair?.extracted_memories || []).length;
-        state.notifyStatus(`Live turn saved (${affect}; ${memCount} memory updates).`);
+        state.notifyStatus(
+          `बात सहेजी गई · Live turn saved (${affect}; ${memCount} memory updates).`
+        );
       } catch (err) {
-        state.notifyStatus(`Could not refresh transcript: ${err.message}`, true);
+        state.notifyStatus(
+          formatFriendlyError(err?.code, err?.message || "Could not refresh transcript."),
+          true
+        );
       }
     },
     onSessionPaused: async () => {
@@ -509,14 +530,14 @@ export function mountInterviewView(container, state) {
       syncLiveUi();
       const reason = err && err.message ? err.message : "microphone unavailable";
       state.notifyStatus(
-        `Microphone unavailable (${reason}); continuing with Audio-Out + Text/Clip fallback.`
+        `माइक उपलब्ध नहीं है — आप लिखकर या रिकॉर्ड करके बात कर सकते हैं। Microphone unavailable (${reason}); continuing with Audio-Out + Text/Clip fallback.`
       );
     },
     onError: (err) => {
       releasePendingComposerLock();
       const code = err?.code || "LIVE_ERROR";
       const message = err?.message || "Live audio error occurred.";
-      state.notifyStatus(`Live error (${code}): ${message}`, true);
+      state.notifyStatus(formatFriendlyError(code, message), true);
     },
     onClose: () => {
       releasePendingComposerLock();
@@ -538,6 +559,12 @@ export function mountInterviewView(container, state) {
     assistantCaptionAccum = "";
     isMicMuted = false;
     liveClient.teardown();
+    if (typeof audioCtrl.stopAllAudio === "function") {
+      audioCtrl.stopAllAudio();
+    } else if (typeof audioCtrl.abortRecording === "function") {
+      audioCtrl.abortRecording();
+    }
+    resetRecordBtnUi();
     liveUiState = "idle";
     vuFill.style.width = "0%";
     voiceStage.style.removeProperty("--vu-scale");
@@ -588,7 +615,10 @@ export function mountInterviewView(container, state) {
 
     if (result && result.error && result.error.code && result.error.code !== "WS_ERROR") {
       state.notifyStatus(
-        `Live error (${result.error.code}): ${result.error.message || "Failed to connect live."}`,
+        formatFriendlyError(
+          result.error.code,
+          result.error.message || "Failed to connect live."
+        ),
         true
       );
     }
@@ -637,10 +667,13 @@ export function mountInterviewView(container, state) {
         state.onDataChanged("interview");
       }
       if (!liveRes || !liveRes.error) {
-        state.notifyStatus("Session resumed — back in flow.");
+        state.notifyStatus("बातचीत फिर शुरू हो गई है · Session resumed — back in flow.");
       }
     } catch (err) {
-      state.notifyStatus(`Could not resume session: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Could not resume session."),
+        true
+      );
     } finally {
       isPauseResumeBusy = false;
       syncLiveUi();
@@ -704,12 +737,12 @@ export function mountInterviewView(container, state) {
       return;
     }
     pendingAudioBox.classList.remove("hidden");
-    const badge = el("span", "badge badge-sage", "Voice clip ready");
+    const badge = el("span", "badge badge-sage", "रिकॉर्डिंग तैयार · Voice clip ready");
     const audioEl = document.createElement("audio");
     audioEl.controls = true;
     audioEl.preload = "metadata";
     audioEl.src = pendingAudio.playback_url;
-    const clearBtn = el("button", "btn-ghost btn-sm", "Clear Audio");
+    const clearBtn = el("button", "btn-ghost btn-sm", "हटाएं · Clear Audio");
     clearBtn.type = "button";
     clearBtn.addEventListener("click", () => {
       pendingAudio = null;
@@ -724,7 +757,11 @@ export function mountInterviewView(container, state) {
     sessionListEl.replaceChildren();
     if (sessions.length === 0) {
       sessionListEl.appendChild(
-        el("p", "muted-text", "No sessions yet. Click '+ New Session' to begin.")
+        el(
+          "p",
+          "muted-text",
+          "अभी कोई बातचीत नहीं हुई है — शुरू करने के लिए '+ New Session' दबाएं। No sessions yet."
+        )
       );
       return;
     }
@@ -738,10 +775,10 @@ export function mountInterviewView(container, state) {
       const titleRow = el("strong", null, s.title);
       const subWrap = el("div", "pill-list");
       subWrap.appendChild(
-        el("span", "muted-text", `Session ${s.session_number} · ${s.language_mode}`)
+        el("span", "muted-text", `सत्र · Session ${s.session_number} · ${s.language_mode}`)
       );
       if (s.status === "paused") {
-        subWrap.appendChild(el("span", "badge badge-paused", "Paused"));
+        subWrap.appendChild(el("span", "badge badge-paused", "रुका हुआ · Paused"));
       }
       btn.appendChild(titleRow);
       btn.appendChild(subWrap);
@@ -760,7 +797,7 @@ export function mountInterviewView(container, state) {
       renderPauseRecapCard();
       syncLiveUi();
       if (nextPreview) {
-        goalTitle.textContent = `Next Session Preview (Session ${nextPreview.session_number})`;
+        goalTitle.textContent = `अगले सत्र की झलक · Next Session Preview (Session ${nextPreview.session_number})`;
         goalText.textContent = nextPreview.session_goal;
         hookText.textContent = nextPreview.opening_hook;
         for (const s of nextPreview.adaptive_suggestions || []) {
@@ -773,15 +810,16 @@ export function mountInterviewView(container, state) {
           suggestionsBox.appendChild(chip);
         }
       } else {
-        goalTitle.textContent = "Welcome to Biographer";
-        goalText.textContent = "Start a new session to begin your life story interview.";
+        goalTitle.textContent = "जीवनीकार में आपका स्वागत है · Welcome to Biographer";
+        goalText.textContent =
+          "अपनी जीवन कथा शुरू करने के लिए नया सत्र शुरू करें। Start a new session to begin your life story interview.";
         hookText.textContent = "";
       }
       transcriptEl.appendChild(
         el(
           "p",
           "muted-text",
-          "Click '+ New Session' or write your first memory below to start Session 1."
+          "शुरू करने के लिए '+ New Session' दबाएं या नीचे अपनी पहली याद लिखें। Click '+ New Session' or write your first memory below to start Session 1."
         )
       );
       return;
@@ -802,14 +840,15 @@ export function mountInterviewView(container, state) {
       const meta = el("div", "turn-meta");
       const leftMeta = el("div", "pill-list");
       leftMeta.appendChild(
-        el("strong", null, turn.role === "assistant" ? "Biographer" : "You")
+        el("strong", null, turn.role === "assistant" ? "जीवनीकार · Biographer" : "आप · You")
       );
       leftMeta.appendChild(el("span", "badge", turn.script_mode));
       const affectBadge = el(
         "span",
-        turn.affect_tag === "grief_loss" ? "badge badge-grief" : "badge badge-muted",
-        turn.affect_tag
+        turn.affect_tag === "grief_loss" ? "badge badge-grief" : "badge badge-muted"
       );
+      affectBadge.appendChild(document.createTextNode(formatAffectLabel(turn.affect_tag)));
+      affectBadge.appendChild(el("span", "sr-only", ` ${turn.affect_tag}`));
       leftMeta.appendChild(affectBadge);
       if (turn.role === "assistant") {
         leftMeta.appendChild(
@@ -819,13 +858,13 @@ export function mountInterviewView(container, state) {
 
       const rightMeta = el("div", "form-actions");
       if (turn.role === "assistant" && turn.text) {
-        const speakBtn = el("button", "btn-ghost btn-sm", "Read Aloud");
+        const speakBtn = el("button", "btn-ghost btn-sm", "सुनें · Read Aloud");
         speakBtn.type = "button";
         speakBtn.addEventListener("click", () => {
           const spoke = audioCtrl.speakText(turn.text, turn.tts_hints);
           if (!spoke) {
             state.notifyStatus(
-              "Browser speech synthesis voices are unavailable in this environment."
+              "इस ब्राउज़र में बोलकर सुनाने वाली आवाज़ उपलब्ध नहीं है। Browser speech synthesis voices are unavailable in this environment."
             );
           }
         });
@@ -841,7 +880,7 @@ export function mountInterviewView(container, state) {
         const audioOnlyNote = el(
           "p",
           "turn-text muted-text",
-          "[Audio-only turn — no transcript fabricated]"
+          "ऑडियो संदेश · [Audio-only turn — no transcript fabricated]"
         );
         bubble.appendChild(audioOnlyNote);
       }
@@ -880,6 +919,7 @@ export function mountInterviewView(container, state) {
     if (!sessionId) {
       activeSessionId = null;
       activeDetail = null;
+      syncDocumentLang(langSelect.value);
       renderSessionList();
       renderActiveSession();
       return;
@@ -887,11 +927,18 @@ export function mountInterviewView(container, state) {
     try {
       activeSessionId = sessionId;
       activeDetail = await getSessionDetail(sessionId);
+      if (activeDetail?.session?.language_mode) {
+        langSelect.value = activeDetail.session.language_mode;
+      }
+      syncDocumentLang(langSelect.value);
       captionPreview.textContent = "";
       renderSessionList();
       renderActiveSession();
     } catch (err) {
-      state.notifyStatus(`Failed to load session: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Failed to load session."),
+        true
+      );
     }
   }
 
@@ -954,7 +1001,10 @@ export function mountInterviewView(container, state) {
         }
       }
     } catch (err) {
-      state.notifyStatus(`Could not create session: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Could not create session."),
+        true
+      );
     } finally {
       isBusy = false;
       newSessionBtn.disabled = false;
@@ -963,9 +1013,11 @@ export function mountInterviewView(container, state) {
   });
 
   modeToggleBtn.addEventListener("click", async () => {
-    if (!state.profileId) {
+    if (!state.profileId || isModeToggleBusy) {
       return;
     }
+    isModeToggleBusy = true;
+    modeToggleBtn.disabled = true;
     const previousMode = currentSettings.interaction_mode || "live_audio";
     const nextMode =
       previousMode === "text_fallback" ? "live_audio" : "text_fallback";
@@ -997,13 +1049,20 @@ export function mountInterviewView(container, state) {
       }
       state.notifyStatus(
         nextMode === "live_audio"
-          ? "Switched to Live Audio (Default) mode."
-          : "Switched to Text & Clip Fallback mode."
+          ? "सीधी बातचीत मोड चालू · Switched to Live Voice mode."
+          : "लिखने व रिकॉर्ड क्लिप मोड चालू · Switched to Text & Voice Clips mode."
       );
     } catch (err) {
       currentSettings = { ...currentSettings, interaction_mode: previousMode };
       syncLiveUi();
-      state.notifyStatus(`Failed to switch mode: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Failed to switch mode."),
+        true
+      );
+    } finally {
+      isModeToggleBusy = false;
+      modeToggleBtn.disabled = false;
+      syncLiveUi();
     }
   });
 
@@ -1056,9 +1115,12 @@ export function mountInterviewView(container, state) {
       liveUiState = "paused";
       renderSessionList();
       renderActiveSession();
-      state.notifyStatus("Session paused — your thread and draft are saved.");
+      state.notifyStatus("बातचीत सुरक्षित रोकी गई · Session paused — your thread and draft are saved.");
     } catch (err) {
-      state.notifyStatus(`Could not pause session: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Could not pause session."),
+        true
+      );
     } finally {
       isPauseResumeBusy = false;
       syncLiveUi();
@@ -1085,23 +1147,34 @@ export function mountInterviewView(container, state) {
         syncLiveUi();
 
         const speechLang = langSelect.value === "hindi" ? "hi-IN" : "en-IN";
-        await audioCtrl.startRecording({
+        recordBtn.disabled = true;
+        const recStart = await audioCtrl.startRecording({
           speechLang,
+          getSpeechLang: () => (langSelect.value === "hindi" ? "hi-IN" : "en-IN"),
           onCaption: (liveText) => {
             if (liveText) {
               textarea.value = liveText;
             }
           },
         });
-        recordBtn.textContent = "Stop Recording";
+        if (!recStart || !recStart.recording || !audioCtrl.isRecording()) {
+          resetRecordBtnUi();
+          const postDiag = liveClient.getDiagnostics();
+          isMicMuted =
+            postDiag.wsReadyState === WebSocket.OPEN
+              ? liveClient.setMuted(micMutedBeforeRecord)
+              : false;
+          syncLiveUi();
+          return;
+        }
+        recordBtn.disabled = false;
+        recordBtn.textContent = "रिकॉर्डिंग रोकें · Stop Recording";
         recordBtn.classList.add("btn-recording");
-        state.notifyStatus("Recording audio from microphone...");
+        state.notifyStatus("आवाज़ रिकॉर्ड हो रही है… बोलिए · Recording audio from microphone...");
       } else {
         recordBtn.disabled = true;
         const recorded = await audioCtrl.stopRecording();
-        recordBtn.textContent = "Record Voice";
-        recordBtn.classList.remove("btn-recording");
-        recordBtn.disabled = false;
+        resetRecordBtnUi();
 
         isMicMuted = liveClient.setMuted(micMutedBeforeRecord);
         syncLiveUi();
@@ -1114,16 +1187,24 @@ export function mountInterviewView(container, state) {
             recorded.caption
           );
         } else {
-          state.notifyStatus("Recorded audio was empty.", true);
+          state.notifyStatus(
+            formatFriendlyError("EMPTY_AUDIO", "Recorded audio was empty."),
+            true
+          );
         }
       }
     } catch (err) {
-      isMicMuted = liveClient.setMuted(micMutedBeforeRecord);
+      const postDiag = liveClient.getDiagnostics();
+      isMicMuted =
+        postDiag.wsReadyState === WebSocket.OPEN
+          ? liveClient.setMuted(micMutedBeforeRecord)
+          : false;
+      resetRecordBtnUi();
       syncLiveUi();
-      recordBtn.textContent = "Record Voice";
-      recordBtn.classList.remove("btn-recording");
-      recordBtn.disabled = false;
-      state.notifyStatus(`Audio capture error: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Audio capture error."),
+        true
+      );
     }
   });
 
@@ -1140,7 +1221,10 @@ export function mountInterviewView(container, state) {
     try {
       await handleAudioUpload(file, file.name, null, "");
     } catch (err) {
-      state.notifyStatus(`Audio upload error: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Audio upload error."),
+        true
+      );
     }
   });
 
@@ -1152,7 +1236,10 @@ export function mountInterviewView(container, state) {
     const rawText = textarea.value;
     const trimmedText = rawText.trim();
     if (!trimmedText && !pendingAudio) {
-      state.notifyStatus("Please write a response or attach a voice recording.", true);
+      state.notifyStatus(
+        "कृपया कुछ लिखें या आवाज़ रिकॉर्ड करें · Please write a response or attach a voice recording.",
+        true
+      );
       return;
     }
 
@@ -1218,7 +1305,10 @@ export function mountInterviewView(container, state) {
     } catch (err) {
       isBusy = false;
       sendBtn.disabled = false;
-      state.notifyStatus(`Turn submission failed: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Turn submission failed."),
+        true
+      );
     }
   });
 
@@ -1229,6 +1319,8 @@ export function mountInterviewView(container, state) {
       activeSessionId = null;
       activeDetail = null;
       nextPreview = null;
+      langSelect.value = "auto";
+      syncDocumentLang(langSelect.value);
       renderSessionList();
       renderActiveSession();
       return;
@@ -1245,6 +1337,7 @@ export function mountInterviewView(container, state) {
       const stillValid = sessions.some((s) => s.id === activeSessionId);
       if (stillValid && activeSessionId) {
         activeDetail = await getSessionDetail(activeSessionId);
+        syncDocumentLang(langSelect.value);
         renderSessionList();
         renderActiveSession();
       } else if (sessions.length > 0) {
@@ -1253,11 +1346,16 @@ export function mountInterviewView(container, state) {
         teardownLive();
         activeSessionId = null;
         activeDetail = null;
+        langSelect.value = settingsRes?.preferred_language || "auto";
+        syncDocumentLang(langSelect.value);
         renderSessionList();
         renderActiveSession();
       }
     } catch (err) {
-      state.notifyStatus(`Could not load sessions: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Could not load sessions."),
+        true
+      );
     }
   }
 
@@ -1283,8 +1381,27 @@ export function mountInterviewView(container, state) {
         }
       }
     } catch (err) {
-      state.notifyStatus(`Could not start focused session: ${err.message}`, true);
+      state.notifyStatus(
+        formatFriendlyError(err?.code, err?.message || "Could not start focused session."),
+        true
+      );
     }
+  }
+
+  function resetForProfileSwitch() {
+    teardownLive();
+    pendingAudio = null;
+    renderPendingAudio();
+    textarea.value = "";
+    captionPreview.textContent = "";
+    activeSessionId = null;
+    activeDetail = null;
+    nextPreview = null;
+    sessions = [];
+    isPauseResumeBusy = false;
+    resetRecordBtnUi();
+    renderPauseRecapCard();
+    syncLiveUi();
   }
 
   return {
@@ -1292,7 +1409,6 @@ export function mountInterviewView(container, state) {
     refreshSettings: refreshSettingsState,
     startFocusedSession,
     teardownLive,
-    // [A-TEAM-STUB:M6]
-    resetForProfileSwitch() {},
+    resetForProfileSwitch,
   };
 }

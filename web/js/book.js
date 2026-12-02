@@ -19,6 +19,7 @@ import {
   uploadAudio,
 } from "./api.js";
 import { createAudioController } from "./audio.js";
+import { formatFriendlyError } from "./ui_labels.js";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -31,8 +32,37 @@ function el(tag, className, text) {
   return node;
 }
 
+const ERA_LABELS = Object.freeze({
+  bachpan: "बचपन · Bachpan",
+  youth: "जवानी · Youth",
+  career: "कामकाज · Career",
+  family: "परिवार · Family",
+  milestones: "ख़ास पड़ाव · Milestones",
+  reflections: "सोच और सीख · Reflections",
+});
+
+function formatEraLabel(era) {
+  const key = String(era || "").trim();
+  return ERA_LABELS[key] || key;
+}
+
+const INTENT_LABELS = Object.freeze({
+  expand: "विस्तार करें · Expand",
+  correct_fact: "तथ्य सुधारें · Correct Fact",
+  change_tone: "अंदाज़ बदलें · Change Tone",
+  add_detail: "जानकारी जोड़ें · Add Detail",
+  praise: "पसंद आया · Keep As-Is",
+});
+
+const ANN_STATUS_LABELS = Object.freeze({
+  pending: "बाकी · Pending",
+  applied: "जुड़ गया · Applied",
+  resolved: "पूरा हुआ · Resolved",
+  dismissed: "हटाया गया · Dismissed",
+});
+
 /**
- * Render prose strictly using DOM Text nodes and <mark> elements (INV-5, INV-6).
+ * Render prose strictly using DOM Text nodes and <mark> elements (INV-4, INV-5).
  * Offsets are Unicode code-point indices matching `[...str]` in JS and `len(str)` in Python.
  */
 export function renderHighlightedText(container, text, annotations = [], onMarkClick = null) {
@@ -191,6 +221,7 @@ export function mountBookView(container, state) {
   let pendingAnnAudio = null; // { id, playback_url }
   let activeDiff = null;
   let lastExport = null;
+  let isBookListening = false;
 
   container.replaceChildren();
 
@@ -198,15 +229,15 @@ export function mountBookView(container, state) {
   const toolbar = el("div", "book-toolbar");
   const leftTools = el("div", "form-actions");
 
-  const compileBtn = el("button", "btn-primary", "Compile Book & Timeline");
+  const compileBtn = el("button", "btn-primary", "किताब तैयार करें · Compile Book & Timeline");
   compileBtn.id = "compile-book-btn";
   compileBtn.type = "button";
 
-  const exportMdBtn = el("button", "btn-secondary btn-sm", "Export Markdown");
+  const exportMdBtn = el("button", "btn-secondary btn-sm", "Markdown · Export");
   exportMdBtn.id = "export-md-btn";
   exportMdBtn.type = "button";
 
-  const exportJsonBtn = el("button", "btn-secondary btn-sm", "Export JSON");
+  const exportJsonBtn = el("button", "btn-secondary btn-sm", "JSON · Export");
   exportJsonBtn.id = "export-json-btn";
   exportJsonBtn.type = "button";
 
@@ -219,11 +250,12 @@ export function mountBookView(container, state) {
   const searchInput = el("input");
   searchInput.id = "book-search-input";
   searchInput.type = "search";
-  searchInput.placeholder = "Search stories (e.g. Nani / नानी / Lucknow)...";
-  const searchBtn = el("button", "btn-secondary btn-sm", "Search");
+  searchInput.setAttribute("aria-label", "कहानी खोजें · Search stories");
+  searchInput.placeholder = "कहानी खोजें (जैसे नानी / Nani / लखनऊ)...";
+  const searchBtn = el("button", "btn-secondary btn-sm", "खोजें · Search");
   searchBtn.id = "book-search-btn";
   searchBtn.type = "submit";
-  const searchClearBtn = el("button", "btn-ghost btn-sm hidden", "Clear");
+  const searchClearBtn = el("button", "btn-ghost btn-sm hidden", "साफ़ करें · Clear");
   searchClearBtn.id = "book-search-clear-btn";
   searchClearBtn.type = "button";
   searchForm.appendChild(searchInput);
@@ -231,10 +263,10 @@ export function mountBookView(container, state) {
   searchForm.appendChild(searchClearBtn);
 
   const subtabBar = el("div", "subtab-bar");
-  const chaptersSubBtn = el("button", "subtab-btn active", "Thematic Chapters");
+  const chaptersSubBtn = el("button", "subtab-btn active", "अध्याय · Chapters");
   chaptersSubBtn.id = "subtab-chapters-btn";
   chaptersSubBtn.type = "button";
-  const timelineSubBtn = el("button", "subtab-btn", "Chronological Timeline");
+  const timelineSubBtn = el("button", "subtab-btn", "समयरेखा · Timeline");
   timelineSubBtn.id = "subtab-timeline-btn";
   timelineSubBtn.type = "button";
   subtabBar.appendChild(chaptersSubBtn);
@@ -261,7 +293,7 @@ export function mountBookView(container, state) {
   chaptersView.id = "book-chapters-view";
 
   const chapterSidebar = el("aside", "sidebar-card");
-  chapterSidebar.appendChild(el("h3", null, "Chapters"));
+  chapterSidebar.appendChild(el("h3", null, "अध्याय · Chapters"));
   const chapterListEl = el("div", "list-stack");
   chapterListEl.id = "chapter-list";
   chapterListEl.style.marginTop = "0.6rem";
@@ -278,6 +310,22 @@ export function mountBookView(container, state) {
   const timelineView = el("div", "hidden");
   timelineView.id = "book-timeline-view";
   container.appendChild(timelineView);
+
+  function resetListenState() {
+    isBookListening = false;
+    const listenBtn = document.getElementById("book-listen-btn");
+    if (listenBtn) {
+      listenBtn.textContent = "🔊 सुनें · Listen to Chapter";
+      listenBtn.classList.remove("btn-recording");
+      listenBtn.setAttribute("aria-pressed", "false");
+    }
+    const proseEl = document.getElementById("chapter-prose");
+    if (proseEl) {
+      for (const block of proseEl.querySelectorAll(".chapter-para-block.is-speaking")) {
+        block.classList.remove("is-speaking");
+      }
+    }
+  }
 
   function setSubTab(nextSubTab) {
     subTab = nextSubTab;
@@ -299,12 +347,22 @@ export function mountBookView(container, state) {
 
     const hdr = el("div", "section-header");
     hdr.appendChild(
-      el("h3", null, `Search Results for "${searchHits.query}" (${searchHits.hits.length})`)
+      el(
+        "h3",
+        null,
+        `खोज के परिणाम · Search Results for "${searchHits.query}" (${searchHits.hits.length})`
+      )
     );
     searchPanel.appendChild(hdr);
 
     if (searchHits.hits.length === 0) {
-      searchPanel.appendChild(el("p", "muted-text", "No matching story entries found."));
+      searchPanel.appendChild(
+        el(
+          "p",
+          "muted-text",
+          "कोई मिलती-जुलती कहानी नहीं मिली · No matching story entries found."
+        )
+      );
       return;
     }
 
@@ -314,9 +372,10 @@ export function mountBookView(container, state) {
       const top = el("div", "section-header");
       top.appendChild(el("strong", null, hit.entry.title));
       const metaPills = el("div", "pill-list");
-      metaPills.appendChild(el("span", "badge", hit.entry.era));
+      const eraBadge = el("span", "badge", formatEraLabel(hit.entry.era));
+      metaPills.appendChild(eraBadge);
       if (hit.entry.chapter_id) {
-        const jumpBtn = el("button", "btn-ghost btn-sm", "Open Chapter");
+        const jumpBtn = el("button", "btn-ghost btn-sm", "अध्याय खोलें · Open Chapter");
         jumpBtn.type = "button";
         jumpBtn.addEventListener("click", () => {
           setSubTab("chapters");
@@ -345,9 +404,13 @@ export function mountBookView(container, state) {
     exportPanel.classList.remove("hidden");
     const hdr = el("div", "section-header");
     hdr.appendChild(
-      el("h3", null, `Exported ${lastExport.format.toUpperCase()}: ${lastExport.filename}`)
+      el(
+        "h3",
+        null,
+        `निर्यात · Exported ${lastExport.format.toUpperCase()}: ${lastExport.filename}`
+      )
     );
-    const closeBtn = el("button", "btn-ghost btn-sm", "Dismiss");
+    const closeBtn = el("button", "btn-ghost btn-sm", "बंद करें · Dismiss");
     closeBtn.type = "button";
     closeBtn.addEventListener("click", () => {
       lastExport = null;
@@ -369,7 +432,7 @@ export function mountBookView(container, state) {
         el(
           "p",
           "muted-text",
-          "No chapters compiled yet. Record interview turns, then click 'Compile Book & Timeline'."
+          "अभी कोई अध्याय नहीं बना है — बातचीत के बाद 'किताब तैयार करें' दबाएं। No chapters compiled yet."
         )
       );
       return;
@@ -386,13 +449,44 @@ export function mountBookView(container, state) {
         el(
           "span",
           "muted-text",
-          `${ch.era} · v${ch.current_version} · ${ch.pending_annotations_count} pending`
+          `${formatEraLabel(ch.era)} · v${ch.current_version} · ${ch.pending_annotations_count} लंबित · pending`
         )
       );
       btn.addEventListener("click", () => {
         void loadChapter(ch.id);
       });
       chapterListEl.appendChild(btn);
+    }
+  }
+
+  function applySelectionRange(nfcContent, startOffset, endOffset) {
+    const contentChars = [...nfcContent];
+    const safeStart = Math.max(0, Math.min(contentChars.length, startOffset));
+    const safeEnd = Math.max(safeStart, Math.min(contentChars.length, endOffset));
+    if (safeEnd <= safeStart) {
+      return;
+    }
+    const selectedQuote = contentChars.slice(safeStart, safeEnd).join("");
+    if (!selectedQuote.trim()) {
+      return;
+    }
+    pendingSelection = {
+      start_offset: safeStart,
+      end_offset: safeEnd,
+      selected_quote: selectedQuote,
+      prefix_context: contentChars.slice(Math.max(0, safeStart - 24), safeStart).join(""),
+      suffix_context: contentChars
+        .slice(safeEnd, Math.min(contentChars.length, safeEnd + 24))
+        .join(""),
+    };
+
+    const previewEl = document.getElementById("highlight-quote-preview");
+    const offsetEl = document.getElementById("highlight-offset-badge");
+    if (previewEl) {
+      previewEl.textContent = selectedQuote;
+    }
+    if (offsetEl) {
+      offsetEl.textContent = `चुना गया हिस्सा · [${safeStart}..${safeEnd}]`;
     }
   }
 
@@ -431,40 +525,30 @@ export function mountBookView(container, state) {
     if (endOffset < startOffset) {
       [startOffset, endOffset] = [endOffset, startOffset];
     }
-    if (endOffset <= startOffset) {
-      return;
-    }
+    applySelectionRange(nfcContent, startOffset, endOffset);
+  }
 
-    const contentChars = [...nfcContent];
-    const selectedQuote = contentChars.slice(startOffset, endOffset).join("");
-    if (!selectedQuote.trim()) {
-      return;
+  function resolvePreferredSpeechLang(nfcContent) {
+    if (/[\u0900-\u097F]/.test(nfcContent)) {
+      return "hi-IN";
     }
-    pendingSelection = {
-      start_offset: startOffset,
-      end_offset: endOffset,
-      selected_quote: selectedQuote,
-      prefix_context: contentChars.slice(Math.max(0, startOffset - 24), startOffset).join(""),
-      suffix_context: contentChars
-        .slice(endOffset, Math.min(contentChars.length, endOffset + 24))
-        .join(""),
-    };
-
-    const previewEl = document.getElementById("highlight-quote-preview");
-    const offsetEl = document.getElementById("highlight-offset-badge");
-    if (previewEl) {
-      previewEl.textContent = selectedQuote;
+    const activeProfile = (state.profiles || []).find((p) => p.id === state.profileId);
+    if (activeProfile && activeProfile.preferred_language === "hindi") {
+      return "hi-IN";
     }
-    if (offsetEl) {
-      offsetEl.textContent = `code-points [${startOffset}..${endOffset}]`;
-    }
+    return "en-IN";
   }
 
   function renderChapterDetail() {
+    resetListenState();
     chapterMain.replaceChildren();
     if (!activeDetail) {
       chapterMain.appendChild(
-        el("div", "card", "Select or compile a chapter to read, highlight, and revise.")
+        el(
+          "div",
+          "card",
+          "पढ़ने और टिप्पणी करने के लिए बाईं ओर से अध्याय चुनें या किताब तैयार करें। Select or compile a chapter to read and revise."
+        )
       );
       return;
     }
@@ -472,7 +556,7 @@ export function mountBookView(container, state) {
     const { chapter, revision, annotations, story_entries: storyEntries } = activeDetail;
     const nfcContent = String(revision.content || "").normalize("NFC");
 
-    // Chapter Header & Revision Controls
+    // Chapter Header, Read-Aloud & Revision Controls
     const headerCard = el("div", "card");
     headerCard.style.marginBottom = "1rem";
 
@@ -481,12 +565,25 @@ export function mountBookView(container, state) {
     titleWrap.appendChild(el("h2", null, chapter.title));
     const badgeRow = el("div", "pill-list");
     badgeRow.style.marginTop = "0.3rem";
-    badgeRow.appendChild(el("span", "badge", chapter.era));
-    badgeRow.appendChild(el("span", "badge badge-sage", `Current v${chapter.current_version}`));
+    badgeRow.appendChild(el("span", "badge", formatEraLabel(chapter.era)));
+    badgeRow.appendChild(
+      el("span", "badge badge-sage", `वर्तमान रूप · Current v${chapter.current_version}`)
+    );
     badgeRow.appendChild(el("span", "badge badge-muted", revision.change_summary));
     titleWrap.appendChild(badgeRow);
 
-    const exploreChapterBtn = el("button", "btn-secondary btn-sm", "Explore Chapter in Interview");
+    const headerActions = el("div", "form-actions");
+
+    const listenBtn = el("button", "btn-primary", "🔊 सुनें · Listen to Chapter");
+    listenBtn.id = "book-listen-btn";
+    listenBtn.type = "button";
+    listenBtn.setAttribute("aria-pressed", "false");
+
+    const exploreChapterBtn = el(
+      "button",
+      "btn-secondary btn-sm",
+      "इस अध्याय पर बात करें · Explore Chapter in Interview"
+    );
     exploreChapterBtn.id = "explore-chapter-btn";
     exploreChapterBtn.type = "button";
     exploreChapterBtn.addEventListener("click", () => {
@@ -495,15 +592,17 @@ export function mountBookView(container, state) {
       }
     });
 
+    headerActions.appendChild(listenBtn);
+    headerActions.appendChild(exploreChapterBtn);
     topRow.appendChild(titleWrap);
-    topRow.appendChild(exploreChapterBtn);
+    topRow.appendChild(headerActions);
     headerCard.appendChild(topRow);
 
     // Revision Selector + Diff + Restore
     const revRow = el("div", "form-actions");
     const revSelect = el("select");
     revSelect.id = "revision-select";
-    revSelect.ariaLabel = "Select Chapter Revision";
+    revSelect.setAttribute("aria-label", "अध्याय का संस्करण चुनें · Select Chapter Revision");
     for (const rev of revisions) {
       const opt = el("option", null, `v${rev.version} — ${rev.change_summary}`);
       opt.value = String(rev.version);
@@ -515,7 +614,7 @@ export function mountBookView(container, state) {
       revSelect.appendChild(opt);
     }
 
-    const diffBtn = el("button", "btn-ghost btn-sm", "Diff Selected vs Current");
+    const diffBtn = el("button", "btn-ghost btn-sm", "बदलाव देखें · Diff Selected vs Current");
     diffBtn.id = "diff-revisions-btn";
     diffBtn.type = "button";
     diffBtn.addEventListener("click", async () => {
@@ -525,11 +624,15 @@ export function mountBookView(container, state) {
         activeDiff = await diffRevisions(chapter.id, fromVer, toVer);
         renderDiffBox();
       } catch (err) {
-        state.notifyStatus(`Diff failed: ${err.message}`, true);
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
       }
     });
 
-    const restoreBtn = el("button", "btn-ghost btn-sm", "Restore Selected Revision");
+    const restoreBtn = el(
+      "button",
+      "btn-ghost btn-sm",
+      "पुराना रूप वापस लाएं · Restore Selected Revision"
+    );
     restoreBtn.id = "restore-revision-btn";
     restoreBtn.type = "button";
     restoreBtn.addEventListener("click", async () => {
@@ -543,10 +646,10 @@ export function mountBookView(container, state) {
         activeDiff = null;
         await reloadAfterChapterChange(chapter.id);
         state.notifyStatus(
-          `Restored v${targetVer} as new immutable revision v${activeDetail.chapter.current_version}.`
+          `संस्करण v${targetVer} को नए सुरक्षित रूप v${activeDetail.chapter.current_version} के रूप में सहेजा गया। Restored v${targetVer} as v${activeDetail.chapter.current_version}.`
         );
       } catch (err) {
-        state.notifyStatus(`Restore failed: ${err.message}`, true);
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
       }
     });
 
@@ -571,13 +674,15 @@ export function mountBookView(container, state) {
         el(
           "div",
           "muted-text",
-          `Diff v${activeDiff.from_version} -> v${activeDiff.to_version} (+${activeDiff.added_lines} / -${activeDiff.removed_lines})`
+          `अंतर · Diff v${activeDiff.from_version} -> v${activeDiff.to_version} (+${activeDiff.added_lines} / -${activeDiff.removed_lines})`
         )
       );
       const box = el("div", "diff-box");
       box.id = "revision-diff-box";
       if (!activeDiff.unified_diff || activeDiff.unified_diff.length === 0) {
-        box.appendChild(el("div", "diff-line", "No textual differences between selected versions."));
+        box.appendChild(
+          el("div", "diff-line", "इन दोनों संस्करणों में कोई अंतर नहीं है। No textual differences.")
+        );
       } else {
         for (const line of activeDiff.unified_diff) {
           let cls = "diff-line";
@@ -599,23 +704,54 @@ export function mountBookView(container, state) {
 
     chapterMain.appendChild(headerCard);
 
-    // Chapter Prose with DOM Text-node <mark> rendering
+    // Chapter Prose with DOM Text-node <mark> rendering & Tap-to-Comment sibling blocks
     const proseEl = el("article", "chapter-prose");
     proseEl.id = "chapter-prose";
     proseEl.dataset.revisionId = revision.id;
 
+    const fullChars = [...nfcContent];
+    const revisionAnns = (annotations || []).filter((a) => {
+      if (!a || a.status === "dismissed") {
+        return false;
+      }
+      if (a.chapter_revision_id === revision.id) {
+        return true;
+      }
+      if (a.status === "applied") {
+        const start = Number(a.start_offset);
+        const end = Number(a.end_offset);
+        if (
+          Number.isFinite(start) &&
+          Number.isFinite(end) &&
+          start >= 0 &&
+          end > start &&
+          end <= fullChars.length
+        ) {
+          return (
+            fullChars.slice(start, end).join("") ===
+            String(a.selected_quote || "").normalize("NFC")
+          );
+        }
+      }
+      return false;
+    });
+
     const paragraphs = nfcContent.split("\n\n");
+    const speakSegments = [];
     let cpCursor = 0;
+
     for (const paraText of paragraphs) {
       const paraLen = [...paraText].length;
       const paraStart = cpCursor;
       const paraEnd = cpCursor + paraLen;
 
+      const blockEl = el("div", "chapter-para-block");
       const pEl = el("p", "chapter-para");
       pEl.dataset.cpStart = String(paraStart);
       pEl.dataset.cpEnd = String(paraEnd);
 
-      const localAnns = (annotations || [])
+      // Slice pre-filtered revision annotations into paragraph-local offsets (INV-5)
+      const localAnns = revisionAnns
         .filter((a) => a.end_offset > paraStart && a.start_offset < paraEnd)
         .map((a) => ({
           ...a,
@@ -632,9 +768,95 @@ export function mountBookView(container, state) {
         }
       });
 
-      proseEl.appendChild(pEl);
+      blockEl.appendChild(pEl);
+
+      // Zero-drag Tap-to-Comment sibling button ONLY for non-empty paragraphs (REQ-9, INV-5)
+      if (paraText.trim().length > 0) {
+        const segIdx = speakSegments.length;
+        speakSegments.push(paraText.trim());
+        blockEl.dataset.speakIdx = String(segIdx);
+
+        const actionsRow = el("div", "para-actions");
+        const commentBtn = el(
+          "button",
+          "btn-ghost btn-sm para-comment-btn",
+          "💬 इस पैराग्राफ पर बोलें · Comment on this paragraph"
+        );
+        commentBtn.type = "button";
+        commentBtn.addEventListener("click", () => {
+          applySelectionRange(nfcContent, paraStart, paraEnd);
+          const composerEl = document.getElementById("annotation-composer");
+          if (composerEl && typeof composerEl.scrollIntoView === "function") {
+            composerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }
+          const noteEl = document.getElementById("annotation-note-input");
+          if (noteEl && typeof noteEl.focus === "function") {
+            noteEl.focus();
+          }
+        });
+        actionsRow.appendChild(commentBtn);
+        blockEl.appendChild(actionsRow);
+      }
+
+      proseEl.appendChild(blockEl);
       cpCursor = paraEnd + 2;
     }
+
+    listenBtn.addEventListener("click", () => {
+      if (isBookListening) {
+        if (typeof audioCtrl.stopAllAudio === "function") {
+          audioCtrl.stopAllAudio();
+        }
+        resetListenState();
+        state.notifyStatus("अध्याय सुनना रोका गया · Stopped chapter read-aloud.");
+        return;
+      }
+      if (speakSegments.length === 0) {
+        state.notifyStatus("इस अध्याय में पढ़ने के लिए कोई पाठ नहीं है · Chapter has no text to read.");
+        return;
+      }
+      isBookListening = true;
+      listenBtn.textContent = "⏹ रोकें · Stop Listening";
+      listenBtn.classList.add("btn-recording");
+      listenBtn.setAttribute("aria-pressed", "true");
+
+      const langHint = resolvePreferredSpeechLang(nfcContent);
+      const started =
+        typeof audioCtrl.speakQueue === "function"
+          ? audioCtrl.speakQueue(
+              speakSegments,
+              { lang: langHint, rate: 0.92 },
+              {
+                onSegmentStart(idx) {
+                  const blocks = proseEl.querySelectorAll(".chapter-para-block[data-speak-idx]");
+                  for (const blk of blocks) {
+                    blk.classList.toggle("is-speaking", Number(blk.dataset.speakIdx) === idx);
+                  }
+                },
+                onComplete() {
+                  resetListenState();
+                  state.notifyStatus("अध्याय पढ़ना पूरा हुआ · Finished reading chapter aloud.");
+                },
+                onCancel() {
+                  resetListenState();
+                },
+                onError() {
+                  resetListenState();
+                  state.notifyStatus(
+                    "इस ब्राउज़र में बोलकर सुनाने की आवाज़ उपलब्ध नहीं है — आप आराम से पढ़ सकते हैं। Read-aloud voice is unavailable in this browser."
+                  );
+                },
+              }
+            )
+          : false;
+
+      if (!started) {
+        resetListenState();
+        state.notifyStatus(
+          "इस ब्राउज़र में बोलकर सुनाने की आवाज़ उपलब्ध नहीं है — आप आराम से पढ़ सकते हैं। Read-aloud voice is unavailable in this browser."
+        );
+      }
+    });
 
     proseEl.addEventListener("mouseup", () => {
       captureSelectionFromProse(proseEl, nfcContent);
@@ -650,13 +872,15 @@ export function mountBookView(container, state) {
     composerCard.style.marginBottom = "1rem";
 
     const compHdr = el("div", "section-header");
-    compHdr.appendChild(el("h3", null, "Highlight Passage & Attach Feedback"));
+    compHdr.appendChild(
+      el("h3", null, "अंश पर टिप्पणी जोड़ें · Highlight Passage & Attach Feedback")
+    );
     const offsetBadge = el(
       "span",
       "badge badge-muted",
       pendingSelection
-        ? `code-points [${pendingSelection.start_offset}..${pendingSelection.end_offset}]`
-        : "Select passage text above"
+        ? `चुना गया हिस्सा · [${pendingSelection.start_offset}..${pendingSelection.end_offset}]`
+        : "नीचे पैराग्राफ चुनें · Select passage above"
     );
     offsetBadge.id = "highlight-offset-badge";
     compHdr.appendChild(offsetBadge);
@@ -667,7 +891,7 @@ export function mountBookView(container, state) {
       "quote-preview",
       pendingSelection
         ? pendingSelection.selected_quote
-        : "Drag-select any sentence in the chapter prose above to anchor your highlight."
+        : "ऊपर किसी भी पैराग्राफ पर 'इस पैराग्राफ पर बोलें' दबाएं या माउस से कोई लाइन चुनें। Tap 'Comment on this paragraph' above or select a sentence."
     );
     quotePreview.id = "highlight-quote-preview";
     quotePreview.style.marginBottom = "0.7rem";
@@ -675,16 +899,16 @@ export function mountBookView(container, state) {
 
     const fieldsGrid = el("div", "grid-2");
     const intentGroup = el("div", "field-group");
-    const intentLabel = el("label", null, "Feedback Intent");
+    const intentLabel = el("label", null, "किस तरह का बदलाव चाहिए · Feedback Intent");
     intentLabel.htmlFor = "annotation-intent";
     const intentSelect = el("select");
     intentSelect.id = "annotation-intent";
     for (const [val, label] of [
-      ["expand", "Expand (add depth & warmth)"],
-      ["correct_fact", "Correct Fact (reconciles Timeline)"],
-      ["change_tone", "Change Tone"],
-      ["add_detail", "Add Detail"],
-      ["praise", "Praise / Keep As-Is"],
+      ["expand", "और विस्तार करें · Expand (add depth & warmth)"],
+      ["correct_fact", "तथ्य सुधारें · Correct Fact (reconciles Timeline)"],
+      ["change_tone", "अंदाज़ बदलें · Change Tone"],
+      ["add_detail", "और जानकारी जोड़ें · Add Detail"],
+      ["praise", "बहुत अच्छा है · Praise / Keep As-Is"],
     ]) {
       const opt = el("option", null, label);
       opt.value = val;
@@ -694,12 +918,16 @@ export function mountBookView(container, state) {
     intentGroup.appendChild(intentSelect);
 
     const noteGroup = el("div", "field-group");
-    const noteLabel = el("label", null, "Text Note (optional if attaching voice feedback)");
+    const noteLabel = el(
+      "label",
+      null,
+      "लिखकर बताएं (आवाज़ रिकॉर्ड की हो तो वैकल्पिक) · Text Note"
+    );
     noteLabel.htmlFor = "annotation-note-input";
     const noteInput = el("textarea");
     noteInput.id = "annotation-note-input";
     noteInput.rows = 2;
-    noteInput.placeholder = "Describe what to expand, correct, or refine...";
+    noteInput.placeholder = "बताएं क्या जोड़ना, सुधारना या बदलना है... Describe what to expand or correct";
     noteGroup.appendChild(noteLabel);
     noteGroup.appendChild(noteInput);
 
@@ -718,12 +946,14 @@ export function mountBookView(container, state) {
         return;
       }
       annAudioPreview.classList.remove("hidden");
-      annAudioPreview.appendChild(el("span", "badge badge-sage", "Feedback audio ready"));
+      annAudioPreview.appendChild(
+        el("span", "badge badge-sage", "आवाज़ की टिप्पणी तैयार है · Feedback audio ready")
+      );
       const player = document.createElement("audio");
       player.controls = true;
       player.preload = "metadata";
       player.src = pendingAnnAudio.playback_url;
-      const clearBtn = el("button", "btn-ghost btn-sm", "Remove Audio");
+      const clearBtn = el("button", "btn-ghost btn-sm", "आवाज़ हटाएं · Remove Audio");
       clearBtn.type = "button";
       clearBtn.addEventListener("click", () => {
         pendingAnnAudio = null;
@@ -737,7 +967,11 @@ export function mountBookView(container, state) {
     const compActions = el("div", "form-actions");
     compActions.style.marginTop = "0.7rem";
 
-    const annRecordBtn = el("button", "btn-secondary btn-sm", "Record Voice Feedback");
+    const annRecordBtn = el(
+      "button",
+      "btn-secondary btn-sm",
+      "🎙️ आवाज़ में टिप्पणी · Record Voice Feedback"
+    );
     annRecordBtn.id = "annotation-record-btn";
     annRecordBtn.type = "button";
     if (!audioCtrl.isSupported) {
@@ -750,11 +984,15 @@ export function mountBookView(container, state) {
     annFileInput.accept = "audio/webm,audio/ogg,audio/wav,audio/mp4,audio/mpeg";
     annFileInput.className = "hidden";
 
-    const annUploadBtn = el("button", "btn-ghost btn-sm", "Upload Audio Feedback");
+    const annUploadBtn = el(
+      "button",
+      "btn-ghost btn-sm",
+      "ऑडियो फ़ाइल जोड़ें · Upload Audio Feedback"
+    );
     annUploadBtn.id = "annotation-upload-audio-btn";
     annUploadBtn.type = "button";
 
-    const saveAnnBtn = el("button", "btn-primary btn-sm", "Save Highlight");
+    const saveAnnBtn = el("button", "btn-primary btn-sm", "टिप्पणी सहेजें · Save Highlight");
     saveAnnBtn.id = "save-annotation-btn";
     saveAnnBtn.type = "submit";
 
@@ -764,15 +1002,25 @@ export function mountBookView(container, state) {
       }
       try {
         if (!audioCtrl.isRecording()) {
-          await audioCtrl.startRecording({ enableSpeechCaption: false });
-          annRecordBtn.textContent = "Stop Voice Feedback";
+          annRecordBtn.disabled = true;
+          const recStart = await audioCtrl.startRecording({ enableSpeechCaption: false });
+          if (!recStart || !recStart.recording || !audioCtrl.isRecording()) {
+            if (!audioCtrl.isRecording()) {
+              annRecordBtn.textContent = "🎙️ आवाज़ में टिप्पणी · Record Voice Feedback";
+              annRecordBtn.classList.remove("btn-recording");
+            }
+            annRecordBtn.disabled = !audioCtrl.isSupported;
+            return;
+          }
+          annRecordBtn.textContent = "⏹ रिकॉर्डिंग रोकें · Stop Voice Feedback";
           annRecordBtn.classList.add("btn-recording");
+          annRecordBtn.disabled = !audioCtrl.isSupported;
         } else {
           annRecordBtn.disabled = true;
           const rec = await audioCtrl.stopRecording();
-          annRecordBtn.textContent = "Record Voice Feedback";
+          annRecordBtn.textContent = "🎙️ आवाज़ में टिप्पणी · Record Voice Feedback";
           annRecordBtn.classList.remove("btn-recording");
-          annRecordBtn.disabled = false;
+          annRecordBtn.disabled = !audioCtrl.isSupported;
           if (rec && rec.blob && rec.blob.size > 0) {
             const uploaded = await uploadAudio(
               state.profileId,
@@ -785,14 +1033,16 @@ export function mountBookView(container, state) {
               playback_url: uploaded.playback_url || getAudioStreamUrl(uploaded.id),
             };
             renderAnnAudio();
-            state.notifyStatus("Annotation voice feedback uploaded.");
+            state.notifyStatus("आवाज़ की टिप्पणी सहेजने के लिए तैयार है। Voice feedback uploaded.");
           }
         }
       } catch (err) {
-        annRecordBtn.textContent = "Record Voice Feedback";
-        annRecordBtn.classList.remove("btn-recording");
-        annRecordBtn.disabled = false;
-        state.notifyStatus(`Feedback audio error: ${err.message}`, true);
+        if (!audioCtrl.isRecording()) {
+          annRecordBtn.textContent = "🎙️ आवाज़ में टिप्पणी · Record Voice Feedback";
+          annRecordBtn.classList.remove("btn-recording");
+        }
+        annRecordBtn.disabled = !audioCtrl.isSupported;
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
       }
     });
 
@@ -813,21 +1063,27 @@ export function mountBookView(container, state) {
           playback_url: uploaded.playback_url || getAudioStreamUrl(uploaded.id),
         };
         renderAnnAudio();
-        state.notifyStatus("Feedback audio uploaded.");
+        state.notifyStatus("ऑडियो फ़ाइल जुड़ गई है। Feedback audio uploaded.");
       } catch (err) {
-        state.notifyStatus(`Audio upload error: ${err.message}`, true);
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
       }
     });
 
     composerCard.addEventListener("submit", async (evt) => {
       evt.preventDefault();
       if (!pendingSelection) {
-        state.notifyStatus("Select a passage inside the chapter prose first.", true);
+        state.notifyStatus(
+          "कृपया पहले ऊपर किसी पैराग्राफ पर 'इस पैराग्राफ पर बोलें' चुनें। Select a passage first.",
+          true
+        );
         return;
       }
       const noteText = noteInput.value.trim();
       if (!noteText && !pendingAnnAudio) {
-        state.notifyStatus("Provide a text note or voice feedback for this highlight.", true);
+        state.notifyStatus(
+          "कृपया कुछ लिखें या आवाज़ में टिप्पणी रिकॉर्ड करें। Provide a note or voice feedback.",
+          true
+        );
         return;
       }
       saveAnnBtn.disabled = true;
@@ -847,9 +1103,9 @@ export function mountBookView(container, state) {
         pendingAnnAudio = null;
         noteInput.value = "";
         await reloadAfterChapterChange(chapter.id);
-        state.notifyStatus("Highlight & feedback saved.");
+        state.notifyStatus("आपकी टिप्पणी सहेजी गई है। Highlight & feedback saved.");
       } catch (err) {
-        state.notifyStatus(`Could not save highlight: ${err.message}`, true);
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
       } finally {
         saveAnnBtn.disabled = false;
       }
@@ -866,19 +1122,31 @@ export function mountBookView(container, state) {
     const expandCard = el("div", "card");
     expandCard.style.marginBottom = "1rem";
     const expandHdr = el("div", "section-header");
-    expandHdr.appendChild(el("h3", null, "Expand & Compile New Revision"));
-    const expandBtn = el("button", "btn-primary btn-sm", "Expand Chapter");
+    expandHdr.appendChild(
+      el("h3", null, "टिप्पणियों से नया रूप तैयार करें · Expand & Compile New Revision")
+    );
+    const expandBtn = el("button", "btn-primary btn-sm", "अध्याय संवारें · Expand Chapter");
     expandBtn.id = "expand-chapter-btn";
     expandBtn.type = "button";
     expandHdr.appendChild(expandBtn);
     expandCard.appendChild(expandHdr);
 
+    const expandInstrGroup = el("div", "field-group");
+    const expandInstrLabel = el(
+      "label",
+      null,
+      "अतिरिक्त निर्देश (वैकल्पिक) · Optional Custom Instruction"
+    );
+    expandInstrLabel.htmlFor = "expand-instruction-input";
     const expandInstr = el("input");
     expandInstr.id = "expand-instruction-input";
     expandInstr.type = "text";
     expandInstr.style.width = "100%";
-    expandInstr.placeholder = "Optional custom instruction (e.g. weave in sensory details)...";
-    expandCard.appendChild(expandInstr);
+    expandInstr.placeholder =
+      "जैसे: सुबह की चाय और आँगन का माहौल और विस्तार से लिखें... Optional custom instruction";
+    expandInstrGroup.appendChild(expandInstrLabel);
+    expandInstrGroup.appendChild(expandInstr);
+    expandCard.appendChild(expandInstrGroup);
 
     expandBtn.addEventListener("click", async () => {
       expandBtn.disabled = true;
@@ -892,10 +1160,10 @@ export function mountBookView(container, state) {
         activeDiff = null;
         await reloadAfterChapterChange(chapter.id);
         state.notifyStatus(
-          `Chapter expanded to immutable revision v${activeDetail.chapter.current_version}.`
+          `अध्याय का नया संस्करण v${activeDetail.chapter.current_version} तैयार हो गया है। Chapter expanded to v${activeDetail.chapter.current_version}.`
         );
       } catch (err) {
-        state.notifyStatus(`Expand failed: ${err.message}`, true);
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
       } finally {
         expandBtn.disabled = false;
       }
@@ -907,10 +1175,12 @@ export function mountBookView(container, state) {
     annSection.id = "annotations-list";
     annSection.style.marginBottom = "1rem";
     annSection.appendChild(
-      el("h3", null, `Annotations & Feedback (${(annotations || []).length})`)
+      el("h3", null, `सहेजी गई टिप्पणियाँ · Annotations & Feedback (${(annotations || []).length})`)
     );
     if (!annotations || annotations.length === 0) {
-      annSection.appendChild(el("p", "muted-text", "No highlights on this chapter yet."));
+      annSection.appendChild(
+        el("p", "muted-text", "इस अध्याय पर अभी कोई टिप्पणी नहीं है। No highlights on this chapter yet.")
+      );
     } else {
       const stack = el("div", "list-stack");
       stack.style.marginTop = "0.6rem";
@@ -919,21 +1189,35 @@ export function mountBookView(container, state) {
         item.dataset.annotationId = ann.id;
         const meta = el("div", "section-header");
         const pills = el("div", "pill-list");
-        pills.appendChild(el("span", "badge", ann.intent));
-        pills.appendChild(
-          el(
-            "span",
-            ann.status === "applied" ? "badge badge-sage" : "badge badge-muted",
-            ann.status
-          )
+
+        const intentBadge = el("span", "badge");
+        intentBadge.appendChild(
+          document.createTextNode(INTENT_LABELS[ann.intent] || ann.intent)
         );
+        intentBadge.appendChild(el("span", "sr-only", ` ${ann.intent}`));
+        pills.appendChild(intentBadge);
+
+        const statusBadge = el(
+          "span",
+          ann.status === "applied" ? "badge badge-sage" : "badge badge-muted"
+        );
+        statusBadge.appendChild(
+          document.createTextNode(ANN_STATUS_LABELS[ann.status] || ann.status)
+        );
+        statusBadge.appendChild(el("span", "sr-only", ` ${ann.status}`));
+        pills.appendChild(statusBadge);
+
         pills.appendChild(
           el("span", "badge badge-muted", `[${ann.start_offset}..${ann.end_offset}]`)
         );
         meta.appendChild(pills);
 
         const itemActions = el("div", "form-actions");
-        const exploreAnnBtn = el("button", "btn-secondary btn-sm", "Explore This Further");
+        const exploreAnnBtn = el(
+          "button",
+          "btn-secondary btn-sm",
+          "इस पर और बात करें · Explore This Further"
+        );
         exploreAnnBtn.type = "button";
         exploreAnnBtn.addEventListener("click", () => {
           if (typeof state.openFocusedInterview === "function") {
@@ -946,16 +1230,16 @@ export function mountBookView(container, state) {
         itemActions.appendChild(exploreAnnBtn);
 
         if (ann.status === "pending") {
-          const resolveBtn = el("button", "btn-ghost btn-sm", "Resolve");
+          const resolveBtn = el("button", "btn-ghost btn-sm", "✓ पूरा हुआ · Resolve");
           resolveBtn.type = "button";
           resolveBtn.addEventListener("click", async () => {
             resolveBtn.disabled = true;
             try {
               await updateAnnotation(ann.id, { status: "resolved" });
               await reloadAfterChapterChange(chapter.id);
-              state.notifyStatus("Annotation marked as resolved.");
+              state.notifyStatus("टिप्पणी पूरी हो गई · Annotation marked as resolved.");
             } catch (err) {
-              state.notifyStatus(`Could not resolve annotation: ${err.message}`, true);
+              state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
             } finally {
               resolveBtn.disabled = false;
             }
@@ -974,7 +1258,7 @@ export function mountBookView(container, state) {
           const audioNote = el(
             "p",
             "muted-text",
-            "[Audio-only feedback — no transcript fabricated]"
+            "[केवल आवाज़ में टिप्पणी · Audio-only feedback — बिना लिखित अनुवाद]"
           );
           audioNote.style.margin = "0.45rem 0 0";
           item.appendChild(audioNote);
@@ -994,10 +1278,14 @@ export function mountBookView(container, state) {
     }
     chapterMain.appendChild(annSection);
 
-    // Linked Story Entries (Bidirectional + DP-5 Reconciliation badge)
+    // Linked Story Entries (Bidirectional + Timeline Reconciliation badge)
     const linkedCard = el("div", "card");
     linkedCard.appendChild(
-      el("h3", null, `Linked Timeline Entries (${(storyEntries || []).length})`)
+      el(
+        "h3",
+        null,
+        `जुड़ी हुई समयरेखा यादें · Linked Timeline Entries (${(storyEntries || []).length})`
+      )
     );
     const entryStack = el("div", "list-stack");
     entryStack.style.marginTop = "0.5rem";
@@ -1006,11 +1294,16 @@ export function mountBookView(container, state) {
       const rHdr = el("div", "section-header");
       rHdr.appendChild(el("strong", null, se.title));
       const rPills = el("div", "pill-list");
-      rPills.appendChild(el("span", "badge", se.era));
+      rPills.appendChild(el("span", "badge", formatEraLabel(se.era)));
       if (se.reconciled_revision_id) {
-        rPills.appendChild(el("span", "badge badge-sage", "DP-5 Reconciled"));
+        const recBadge = el("span", "badge badge-sage");
+        recBadge.appendChild(
+          document.createTextNode("समयरेखा अद्यतन · Timeline Updated")
+        );
+        recBadge.appendChild(el("span", "sr-only", " DP-5 Reconciled"));
+        rPills.appendChild(recBadge);
       }
-      const goTimelineBtn = el("button", "btn-ghost btn-sm", "View on Timeline");
+      const goTimelineBtn = el("button", "btn-ghost btn-sm", "समयरेखा देखें · View on Timeline");
       goTimelineBtn.type = "button";
       goTimelineBtn.addEventListener("click", () => {
         setSubTab("timeline");
@@ -1031,18 +1324,18 @@ export function mountBookView(container, state) {
     filterBar.style.marginBottom = "1rem";
 
     const eraGroup = el("div", "field-group");
-    const eraLbl = el("label", null, "Filter by Era");
+    const eraLbl = el("label", null, "दौर के अनुसार · Filter by Era");
     eraLbl.htmlFor = "timeline-era-filter";
     const eraSelect = el("select");
     eraSelect.id = "timeline-era-filter";
     for (const [val, label] of [
-      ["", "All Eras"],
-      ["bachpan", "Bachpan"],
-      ["youth", "Youth"],
-      ["career", "Career"],
-      ["family", "Family"],
-      ["milestones", "Milestones"],
-      ["reflections", "Reflections"],
+      ["", "सभी दौर · All Eras"],
+      ["bachpan", "बचपन · Bachpan"],
+      ["youth", "जवानी · Youth"],
+      ["career", "कामकाज · Career"],
+      ["family", "परिवार · Family"],
+      ["milestones", "ख़ास पड़ाव · Milestones"],
+      ["reflections", "सोच और सीख · Reflections"],
     ]) {
       const opt = el("option", null, label);
       opt.value = val;
@@ -1052,16 +1345,16 @@ export function mountBookView(container, state) {
     eraGroup.appendChild(eraSelect);
 
     const topicGroup = el("div", "field-group");
-    const topicLbl = el("label", null, "Filter by Topic / Person / Place");
+    const topicLbl = el("label", null, "व्यक्ति, जगह या विषय · Filter by Topic / Person / Place");
     topicLbl.htmlFor = "timeline-topic-filter";
     const topicInput = el("input");
     topicInput.id = "timeline-topic-filter";
     topicInput.type = "text";
-    topicInput.placeholder = "e.g. Nani or लखनऊ";
+    topicInput.placeholder = "जैसे: नानी या लखनऊ · e.g. Nani or लखनऊ";
     topicGroup.appendChild(topicLbl);
     topicGroup.appendChild(topicInput);
 
-    const applyBtn = el("button", "btn-secondary", "Apply Filter");
+    const applyBtn = el("button", "btn-secondary", "फ़िल्टर लगाएं · Apply Filter");
     applyBtn.id = "timeline-filter-btn";
     applyBtn.type = "submit";
 
@@ -1079,7 +1372,7 @@ export function mountBookView(container, state) {
           el(
             "p",
             "muted-text",
-            "No timeline entries match. Compile your interview stories first."
+            "अभी इस फ़िल्टर में कोई समयरेखा कहानी नहीं मिली। No timeline entries match."
           )
         );
         return;
@@ -1099,12 +1392,14 @@ export function mountBookView(container, state) {
         }
 
         const pills = el("div", "pill-list");
-        pills.appendChild(el("span", "badge", entry.era));
+        pills.appendChild(el("span", "badge", formatEraLabel(entry.era)));
         if (entry.reconciled_revision_id) {
-          pills.appendChild(el("span", "badge badge-sage", "Fact Reconciled"));
+          pills.appendChild(
+            el("span", "badge badge-sage", "तथ्य अद्यतन · Fact Reconciled")
+          );
         }
         if (entry.chapter_id) {
-          const openChBtn = el("button", "btn-ghost btn-sm", "Open Chapter");
+          const openChBtn = el("button", "btn-ghost btn-sm", "अध्याय खोलें · Open Chapter");
           openChBtn.type = "button";
           openChBtn.addEventListener("click", () => {
             setSubTab("chapters");
@@ -1120,10 +1415,10 @@ export function mountBookView(container, state) {
 
         const tagPills = el("div", "pill-list");
         for (const p of entry.people_tags || []) {
-          tagPills.appendChild(el("span", "badge badge-muted", `person: ${p}`));
+          tagPills.appendChild(el("span", "badge badge-muted", `लोग · ${p}`));
         }
         for (const pl of entry.place_tags || []) {
-          tagPills.appendChild(el("span", "badge badge-muted", `place: ${pl}`));
+          tagPills.appendChild(el("span", "badge badge-muted", `जगह · ${pl}`));
         }
         for (const t of entry.topic_tags || []) {
           tagPills.appendChild(el("span", "badge badge-muted", `#${t}`));
@@ -1159,7 +1454,7 @@ export function mountBookView(container, state) {
         timelineEntries = res.entries || [];
         paintEntries(timelineEntries);
       } catch (err) {
-        state.notifyStatus(`Timeline filter failed: ${err.message}`, true);
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
       }
     });
 
@@ -1169,6 +1464,11 @@ export function mountBookView(container, state) {
   }
 
   async function loadChapter(chapterId) {
+    if (isBookListening && typeof audioCtrl.stopAllAudio === "function") {
+      audioCtrl.stopAllAudio();
+    }
+    resetListenState();
+
     if (!chapterId) {
       activeChapterId = null;
       activeDetail = null;
@@ -1189,7 +1489,7 @@ export function mountBookView(container, state) {
       renderChapterList();
       renderChapterDetail();
     } catch (err) {
-      state.notifyStatus(`Failed to load chapter: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     }
   }
 
@@ -1234,10 +1534,10 @@ export function mountBookView(container, state) {
       }
       renderTimelineView();
       state.notifyStatus(
-        `Compiled ${chapters.length} chapters and ${res.timeline_count} timeline entries.`
+        `${chapters.length} अध्याय और ${res.timeline_count} समयरेखा यादें तैयार हैं। Compiled ${chapters.length} chapters and ${res.timeline_count} timeline entries.`
       );
     } catch (err) {
-      state.notifyStatus(`Book compilation failed: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     } finally {
       compileBtn.disabled = false;
     }
@@ -1261,9 +1561,9 @@ export function mountBookView(container, state) {
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      state.notifyStatus(`Exported ${exported.filename}.`);
+      state.notifyStatus(`फ़ाइल सहेजी गई · Exported ${exported.filename}.`);
     } catch (err) {
-      state.notifyStatus(`Export failed: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     }
   }
 
@@ -1289,7 +1589,7 @@ export function mountBookView(container, state) {
       searchHits = await searchStories(state.profileId, q);
       renderSearchPanel();
     } catch (err) {
-      state.notifyStatus(`Search failed: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     }
   });
 
@@ -1349,15 +1649,58 @@ export function mountBookView(container, state) {
       }
       renderTimelineView();
     } catch (err) {
-      state.notifyStatus(`Could not load book data: ${err.message}`, true);
+      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
     }
+  }
+
+  function teardownMedia() {
+    if (typeof audioCtrl.stopAllAudio === "function") {
+      audioCtrl.stopAllAudio();
+    } else if (typeof audioCtrl.abortRecording === "function") {
+      audioCtrl.abortRecording();
+    }
+    const recBtn = document.getElementById("annotation-record-btn");
+    if (recBtn) {
+      recBtn.textContent = "🎙️ आवाज़ में टिप्पणी · Record Voice Feedback";
+      recBtn.classList.remove("btn-recording");
+      recBtn.disabled = !audioCtrl.isSupported;
+    }
+    resetListenState();
+  }
+
+  function resetForProfileSwitch() {
+    teardownMedia();
+    pendingSelection = null;
+    pendingAnnAudio = null;
+    activeDiff = null;
+    lastExport = null;
+    searchHits = null;
+    const noteEl = document.getElementById("annotation-note-input");
+    if (noteEl) {
+      noteEl.value = "";
+    }
+    const previewEl = document.getElementById("highlight-quote-preview");
+    if (previewEl) {
+      previewEl.textContent =
+        "ऊपर किसी भी पैराग्राफ पर 'इस पैराग्राफ पर बोलें' दबाएं या माउस से कोई लाइन चुनें। Tap 'Comment on this paragraph' above or select a sentence.";
+    }
+    const offsetEl = document.getElementById("highlight-offset-badge");
+    if (offsetEl) {
+      offsetEl.textContent = "नीचे पैराग्राफ चुनें · Select passage above";
+    }
+    const annAudioEl = document.getElementById("annotation-pending-audio");
+    if (annAudioEl) {
+      annAudioEl.replaceChildren();
+      annAudioEl.classList.add("hidden");
+    }
+    renderSearchPanel();
+    renderExportPanel();
   }
 
   return {
     refresh,
-    // [A-TEAM-STUB:M7]
-    teardownMedia() {},
-    // [A-TEAM-STUB:M7]
-    resetForProfileSwitch() {},
+    teardownMedia,
+    resetForProfileSwitch,
   };
 }
+
