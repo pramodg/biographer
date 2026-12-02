@@ -62,8 +62,8 @@ ALLOWED_WS_PATHS: dict[str, tuple[str, ...]] = {
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(AIza[0-9A-Za-z\-_]{10,})"),
     re.compile(r"(sk-ant-[0-9A-Za-z\-_]{10,})"),
-    re.compile(r"(sk-[0-9A-Za-z\-_]{12,})"),
-    re.compile(r"([?&]key=)([^&\s]+)", re.IGNORECASE),
+    re.compile(r"(sk-[0-9A-Za-z\-_]{8,})"),
+    re.compile(r"([?&](?:api_key|apikey|key|token|access_token|secret|auth)=)([^&\s\"']+)", re.IGNORECASE),
     re.compile(r"(Bearer\s+)([^\s,;]+)", re.IGNORECASE),
 )
 
