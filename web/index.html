@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Biographer — Hinglish &amp; Hindi AI Life Story Studio</title>
+    <link rel="stylesheet" href="/static/css/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <h1>Biographer</h1>
+        <p class="subtitle">Hinglish &amp; Hindi AI Life Story Studio</p>
+      </div>
+      <div class="profile-bar">
+        <label for="profile-select">Profile</label>
+        <select id="profile-select" aria-label="Active Profile"></select>
+        <button id="new-profile-btn" type="button" class="btn-secondary">+ New Profile</button>
+      </div>
+    </header>
+
+    <nav class="tab-nav" aria-label="Primary Views">
+      <button type="button" class="tab-btn active" data-tab="interview">Interview Studio</button>
+      <button type="button" class="tab-btn" data-tab="book">Book &amp; Timeline</button>
+      <button type="button" class="tab-btn" data-tab="memory">Memory &amp; Goals</button>
+      <button type="button" class="tab-btn" data-tab="settings">Settings</button>
+    </nav>
+
+    <main id="app-main" class="app-main">
+      <section id="view-interview" class="tab-panel active"></section>
+      <section id="view-book" class="tab-panel"></section>
+      <section id="view-memory" class="tab-panel"></section>
+      <section id="view-settings" class="tab-panel"></section>
+    </main>
+
+    <div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>
+    <script type="module" src="/static/js/app.js"></script>
+  </body>
+</html>
