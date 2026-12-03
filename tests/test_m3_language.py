@@ -300,6 +300,128 @@ class TestLanguageService(unittest.TestCase):
         self.assertLess(grief_hints["rate"], neutral_hints["rate"])
         self.assertLess(grief_hints["pitch"], neutral_hints["pitch"])
 
+        en_hints = self.svc.build_tts_hints(
+            "My grandmother lived in Lucknow.",
+            script_mode="english",
+            affect_tag="nostalgia_warm",
+        )
+        self.assertEqual(en_hints["lang"], "en-US")
+        deva_override_hints = self.svc.build_tts_hints(
+            "मेरी Nani",
+            script_mode="english",
+            affect_tag="nostalgia_warm",
+        )
+        self.assertEqual(deva_override_hints["lang"], "hi-IN")
+
+    def test_resolve_adaptive_language_homographs_and_script_boundaries(self) -> None:
+        # Empty text honors requested mode ("auto" -> "hinglish")
+        self.assertEqual(self.svc.resolve_adaptive_language("", requested="english"), "english")
+        self.assertEqual(self.svc.resolve_adaptive_language("   ", requested="hindi"), "hindi")
+        self.assertEqual(self.svc.resolve_adaptive_language("", requested="hinglish"), "hinglish")
+        self.assertEqual(self.svc.resolve_adaptive_language("", requested="auto"), "hinglish")
+        self.assertEqual(self.svc.detect_script_mode("", requested="english"), "english")
+
+        # English sentence with homographs ("main", "the", "of", "our") + shared cultural nouns ("Lucknow")
+        self.assertEqual(
+            self.svc.resolve_adaptive_language(
+                "The main gate of our Lucknow home where my grandmother lived",
+                requested="hinglish",
+            ),
+            "english",
+        )
+        self.assertEqual(
+            self.svc.resolve_adaptive_language(
+                "My grandmother Nani lived near the main market in Delhi",
+                requested="hinglish",
+            ),
+            "english",
+        )
+
+        # Contextual "main" with Hindi syntax markers resolves to Hinglish even if requested="english"
+        self.assertEqual(
+            self.svc.resolve_adaptive_language(
+                "Main Lucknow mein rehta tha aur ghar par chai peeta tha",
+                requested="english",
+            ),
+            "hinglish",
+        )
+
+        # Common Hinglish markers ("baare", "tarah", "saal", "waqt", "samay", "daur", "ghar")
+        self.assertEqual(
+            self.svc.resolve_adaptive_language(
+                "Is baare mein baat nahi karni",
+                requested="hinglish",
+            ),
+            "hinglish",
+        )
+        self.assertEqual(
+            self.svc.resolve_adaptive_language(
+                "Is saal waqt aur samay ki tarah wo daur ghar mein guzar gaya",
+                requested="english",
+            ),
+            "hinglish",
+        )
+
+        # Short ambiguous input falls back safely to requested mode
+        self.assertEqual(
+            self.svc.resolve_adaptive_language("Yes, 1998 in Delhi", requested="hinglish"),
+            "hinglish",
+        )
+        self.assertEqual(
+            self.svc.resolve_adaptive_language("Yes, 1998 in Delhi", requested="hindi"),
+            "hindi",
+        )
+        self.assertEqual(
+            self.svc.resolve_adaptive_language("Yes, 1998 in Delhi", requested="english"),
+            "english",
+        )
+        self.assertEqual(
+            self.svc.detect_script_mode("Yes, 1998 in Delhi", requested="hindi"),
+            "hindi",
+        )
+
+        # Devanagari and mixed script override Latin requested modes
+        self.assertEqual(
+            self.svc.resolve_adaptive_language(
+                "हाँ, मुझे अपनी नानी की बहुत याद आती है",
+                requested="english",
+            ),
+            "hindi",
+        )
+        self.assertEqual(
+            self.svc.resolve_adaptive_language(
+                "मेरी Nani लखनऊ में रहती थीं aur unka aangan bahut bada tha",
+                requested="english",
+            ),
+            "mixed",
+        )
+
+    def test_classify_affect_english_tokens_and_neutral_preservation(self) -> None:
+        self.assertEqual(
+            self.svc.classify_affect("We are still mourning our bereaved grandmother"),
+            "grief_loss",
+        )
+        self.assertEqual(
+            self.svc.classify_affect("We struggled through difficult hardships in those years"),
+            "struggle_conflict",
+        )
+        self.assertEqual(
+            self.svc.classify_affect("My parents felt so proud at my graduation milestone"),
+            "pride_milestone",
+        )
+        self.assertEqual(
+            self.svc.classify_affect("I miss my grandmother and those warm childhood summers"),
+            "nostalgia_warm",
+        )
+        self.assertEqual(
+            self.svc.classify_affect("I prefer not to say, let us move on"),
+            "hesitant_skip",
+        )
+        self.assertEqual(
+            self.svc.classify_affect("Yes, 1998 in Delhi"),
+            "neutral_detail",
+        )
+
 
 class TestLLMProviderClient(unittest.TestCase):
     def setUp(self) -> None:

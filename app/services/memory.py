@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from app.config import AppConfig
 from app.db.schema import begin_immediate, get_connection
@@ -92,6 +92,10 @@ _PERSON_TRIGGERS: frozenset[str] = frozenset(
         "nana",
         "dadi",
         "dada",
+        "grandmother",
+        "grandfather",
+        "grandma",
+        "grandpa",
         "maa",
         "ma",
         "mata",
@@ -1226,6 +1230,15 @@ class MemoryService:
             add_candidate("style_pref", "Hinglish", explicit_key="hinglish_pref")
         elif "hindi mein" in lowered or "हिंदी में" in nfc_text:
             add_candidate("style_pref", "Hindi", explicit_key="hindi_pref")
+        elif (
+            "in english" in lowered
+            or "english mein" in lowered
+            or "english me" in lowered
+            or "only english" in lowered
+            or "अंग्रेजी में" in nfc_text
+            or "अंग्रेज़ी में" in nfc_text
+        ):
+            add_candidate("style_pref", "English", explicit_key="english_pref")
 
         return candidates, detected_era, years
 
@@ -1797,20 +1810,34 @@ class MemoryService:
             targets = pool[:3]
             target_thread_ids = [t.id for t in targets]
 
-            # Determine output script
-            if pref_lang == "hindi":
-                use_hindi = True
-            elif pref_lang == "hinglish":
-                use_hindi = False
+            # Determine 3-way output language style ("hindi" | "hinglish" | "english")
+            pref = (pref_lang or "hinglish").strip().lower()
+            if pref == "hindi":
+                lang_style: Literal["hindi", "hinglish", "english"] = "hindi"
+            elif pref == "english":
+                lang_style = "english"
+            elif pref == "hinglish":
+                lang_style = "hinglish"
             else:
                 sample_text = " ".join(t.label for t in targets)
-                use_hindi = bool(_DEVANAGARI_RE.search(sample_text))
+                if _DEVANAGARI_RE.search(sample_text):
+                    lang_style = "hindi"
+                elif (
+                    sample_text.strip()
+                    and self.language.resolve_adaptive_language(
+                        sample_text, requested="hinglish"
+                    )
+                    == "english"
+                ):
+                    lang_style = "english"
+                else:
+                    lang_style = "hinglish"
 
             if not targets:
                 return self._build_cold_start_plan(
                     profile_id=profile_id,
                     session_number=session_number,
-                    use_hindi=use_hindi,
+                    lang_style=lang_style,
                     skipped_deferred_count=skipped_deferred_count,
                     prior_hooks=prior_hooks,
                     prior_goals=prior_goals,
@@ -1833,7 +1860,7 @@ class MemoryService:
                 session_number=session_number,
                 lead=lead,
                 extra_anchor=extra_anchor,
-                use_hindi=use_hindi,
+                lang_style=lang_style,
                 prior_goals=prior_goals,
             )
             opening_hook = self._compose_unique_hook(
@@ -1841,13 +1868,13 @@ class MemoryService:
                 lead=lead,
                 supporting_cue=supporting_cue,
                 extra_anchor=extra_anchor,
-                use_hindi=use_hindi,
+                lang_style=lang_style,
                 prior_hooks=prior_hooks,
             )
             suggestions = self._compose_suggestions(
                 targets=targets,
                 cues=cues,
-                use_hindi=use_hindi,
+                lang_style=lang_style,
             )
 
             return SessionGoalPlanOut(
@@ -1865,12 +1892,12 @@ class MemoryService:
         *,
         profile_id: str,
         session_number: int,
-        use_hindi: bool,
+        lang_style: Literal["hindi", "hinglish", "english"],
         skipped_deferred_count: int,
         prior_hooks: set[str],
         prior_goals: set[str],
     ) -> SessionGoalPlanOut:
-        if use_hindi:
+        if lang_style == "hindi":
             goal_candidates = [
                 f"सत्र {session_number}: आपके बचपन, परिवार और शुरुआती यादों को समझना।",
                 f"सत्र {session_number}: आपके जीवन के ख़ास पड़ावों और प्रिय लोगों की कहानियाँ संजोना।",
@@ -1885,6 +1912,22 @@ class MemoryService:
                 "बचपन के घर और आँगन की कोई ख़ास याद बताइए।",
                 "परिवार के किस व्यक्ति का आपके जीवन पर सबसे गहरा असर रहा?",
                 "कोई ऐसा त्योहार या मौसम जो आपको आज भी मुस्कुराने पर मजबूर कर दे?",
+            ]
+        elif lang_style == "english":
+            goal_candidates = [
+                f"Session {session_number}: Gently exploring your childhood, family, and earliest memories.",
+                f"Session {session_number}: Gathering stories of the people and milestones closest to your heart.",
+                f"Session {session_number}: Listening to the quiet, meaningful chapters of your life journey.",
+            ]
+            hook_candidates = [
+                "Welcome. To begin your life story, which childhood home or cherished memory would you like to revisit first?",
+                "Hello and welcome. In today's conversation, which family story or moment from your early years feels closest to your heart?",
+                "Welcome back. Let us step gently into another chapter of your journey — which memory would you like to share today?",
+            ]
+            suggestions = [
+                "Share a favorite memory from your childhood home or neighborhood.",
+                "Who in your family shaped you most with their kindness or wisdom?",
+                "Is there a festival, meal, or season that still brings back vivid memories?",
             ]
         else:
             goal_candidates = [
@@ -1921,15 +1964,21 @@ class MemoryService:
         session_number: int,
         lead: MemoryItemOut,
         extra_anchor: str | None,
-        use_hindi: bool,
+        lang_style: Literal["hindi", "hinglish", "english"],
         prior_goals: set[str],
     ) -> str:
         era_hint = f" ({lead.era})" if lead.era else ""
-        if use_hindi:
+        if lang_style == "hindi":
             templates = [
                 f"सत्र {session_number}: '{lead.label}'{era_hint} से जुड़ी यादों को गहराई से जानना।",
                 f"सत्र {session_number}: '{lead.label}' के अनछुए पहलुओं और भावनाओं को सुनना।",
                 f"सत्र {session_number}: '{lead.label}' के साथ '{extra_anchor or 'आपके सफ़र'}' के अनुभव जोड़ना।",
+            ]
+        elif lang_style == "english":
+            templates = [
+                f"Session {session_number}: Exploring memories around '{lead.label}'{era_hint} in greater depth.",
+                f"Session {session_number}: Following new threads and feelings connected to '{lead.label}'.",
+                f"Session {session_number}: Connecting '{lead.label}' with '{extra_anchor or 'your life journey'}'.",
             ]
         else:
             templates = [
@@ -1952,14 +2001,15 @@ class MemoryService:
         lead: MemoryItemOut,
         supporting_cue: str | None,
         extra_anchor: str | None,
-        use_hindi: bool,
+        lang_style: Literal["hindi", "hinglish", "english"],
         prior_hooks: set[str],
     ) -> str:
         cue_part_hi = f" और '{supporting_cue}'" if supporting_cue else ""
-        cue_part_en = f" aur '{supporting_cue}'" if supporting_cue else ""
+        cue_part_hg = f" aur '{supporting_cue}'" if supporting_cue else ""
+        cue_part_en = f" and '{supporting_cue}'" if supporting_cue else ""
         is_grief = lead.emotional_valence in ("tender_grief", "grief_loss")
 
-        if use_hindi:
+        if lang_style == "hindi":
             if is_grief:
                 templates = [
                     f"सत्र {session_number} में हम बिल्कुल आपकी गति से चलेंगे — अगर आप सहज हों, तो क्या आप '{lead.label}' से जुड़ी कोई कोमल या सुकून देने वाली याद साझा करना चाहेंगे?",
@@ -1971,6 +2021,18 @@ class MemoryService:
                     f"सत्र {session_number} की शुरुआत '{lead.label}'{cue_part_hi} से करते हैं: उस दौर का माहौल या कोई ख़ास बात आज भी कैसी लगती है?",
                     f"आपकी कहानी में '{lead.label}' बहुत ख़ास है{f' और {extra_anchor} भी' if extra_anchor else ''} — उस समय की कौन-सी छोटी-सी बात आपको आज भी याद है?",
                 ]
+        elif lang_style == "english":
+            if is_grief:
+                templates = [
+                    f"In Session {session_number}, we will go completely at your own pace — if it feels comfortable, would you like to share a gentle or comforting memory of '{lead.label}'.",
+                    f"The feelings around '{lead.label}' run deep. Whenever you feel ready, is there a quiet moment or lesson from that time you would like to remember together.",
+                ]
+            else:
+                templates = [
+                    f"Last time you mentioned '{lead.label}' — which moment from that part of your life comes to mind first today?",
+                    f"Let us begin Session {session_number} with '{lead.label}'{cue_part_en}: what did that time look and feel like for you?",
+                    f"'{lead.label}' holds a special place in your story{f', alongside {extra_anchor}' if extra_anchor else ''} — what small detail from those days still stays with you?",
+                ]
         else:
             if is_grief:
                 templates = [
@@ -1980,7 +2042,7 @@ class MemoryService:
             else:
                 templates = [
                     f"Pichhli baat-cheet mein aapne '{lead.label}' ka zikr kiya tha — aaj aap usse jude kis pal ko sabse pehle yaad karna chahenge?",
-                    f"Session {session_number} ki shuruat '{lead.label}'{cue_part_en} se karte hain: us daur ka mahaul aur koi khaas kissa aap kaise yaad karte hain?",
+                    f"Session {session_number} ki shuruat '{lead.label}'{cue_part_hg} se karte hain: us daur ka mahaul aur koi khaas kissa aap kaise yaad karte hain?",
                     f"Aapki kahani mein '{lead.label}' bahut khaas hai{f' aur {extra_anchor} bhi' if extra_anchor else ''} — us samay ki kaun-si chhoti-si baat aaj bhi aapko yaad aati hai?",
                 ]
 
@@ -1996,23 +2058,31 @@ class MemoryService:
         *,
         targets: list[MemoryItemOut],
         cues: list[MemoryItemOut],
-        use_hindi: bool,
+        lang_style: Literal["hindi", "hinglish", "english"],
     ) -> list[str]:
         suggestions: list[str] = []
         for idx, item in enumerate(targets[:2]):
             if item.emotional_valence in ("tender_grief", "grief_loss"):
-                if use_hindi:
+                if lang_style == "hindi":
                     suggestions.append(
                         f"'{item.label}' से जुड़ी कोई शांत या स्नेह भरी याद, जिसे आप सहजता से साझा कर सकें।"
+                    )
+                elif lang_style == "english":
+                    suggestions.append(
+                        f"A quiet or tender memory of '{item.label}' that feels comfortable to share at your own pace."
                     )
                 else:
                     suggestions.append(
                         f"'{item.label}' se judi koi shant ya sneh bhari yaad, jise aap sahajta se baant sakein."
                     )
             else:
-                if use_hindi:
+                if lang_style == "hindi":
                     suggestions.append(
                         f"'{item.label}' के बारे में कोई अनकहा किस्सा या उस समय की खास भावना बताइए।"
+                    )
+                elif lang_style == "english":
+                    suggestions.append(
+                        f"Share an untold story or feeling connected to '{item.label}'."
                     )
                 else:
                     suggestions.append(
@@ -2020,14 +2090,20 @@ class MemoryService:
                     )
             if idx == 0 and cues:
                 cue_label = cues[0].label
-                if use_hindi:
+                if lang_style == "hindi":
                     suggestions.append(f"'{cue_label}' से जुड़ी खुशबू, स्वाद या दृश्य याद कीजिए।")
+                elif lang_style == "english":
+                    suggestions.append(
+                        f"Recall a familiar scent, taste, or scene connected with '{cue_label}'."
+                    )
                 else:
                     suggestions.append(f"'{cue_label}' se judi khushbu, swaad ya mahaul ko yaad kijiye.")
 
         if len(suggestions) < 3:
-            if use_hindi:
+            if lang_style == "hindi":
                 suggestions.append("उस दौर में आपके साथ कौन-से लोग थे जिन्होंने आपको हिम्मत या खुशी दी?")
+            elif lang_style == "english":
+                suggestions.append("Who stood beside you during those days and gave you strength or joy?")
             else:
                 suggestions.append("Us daur mein aapke saath kaun-se log the jinhone aapko himmat ya khushi di?")
         return suggestions[:3]

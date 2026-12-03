@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Literal
 
 from app.schemas.api import AffectTag, LanguageMode
 
 _DEVANAGARI_WORD_RE = re.compile(r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_LATIN_ALPHA_RE = re.compile(r"[A-Za-z]+")
 _LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 _TOKEN_SCAN_RE = re.compile(
     r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+|[A-Za-z0-9]+"
@@ -273,6 +274,15 @@ _SKIP_PHRASES: tuple[str, ...] = (
     "not comfortable talking",
     "leave this topic",
     "change the topic",
+    "change the subject",
+    "skip that",
+    "move on",
+    "not ready to talk",
+    "rather not say",
+    "prefer not to say",
+    "don t ask",
+    "do not ask",
+    "dont ask",
     "बात नहीं करनी",
     "बात नहीं करना",
     "बात मत करो",
@@ -387,10 +397,22 @@ _GRIEF_TOKENS: frozenset[str] = frozenset(
         "died",
         "death",
         "grief",
+        "grieving",
+        "grieved",
+        "mourning",
+        "mourn",
+        "mourned",
         "crying",
         "cried",
         "tears",
         "bereavement",
+        "bereaved",
+        "sorrow",
+        "heartbreak",
+        "heartbroken",
+        "weep",
+        "wept",
+        "weeping",
         "khoya",
         "गुज़र",
         "गुजर",
@@ -447,6 +469,8 @@ _STRUGGLE_TOKENS: frozenset[str] = frozenset(
     {
         "struggle",
         "struggled",
+        "struggling",
+        "struggles",
         "mushkil",
         "mushkilein",
         "mushkilon",
@@ -475,6 +499,17 @@ _STRUGGLE_TOKENS: frozenset[str] = frozenset(
         "fired",
         "rejected",
         "hardship",
+        "hardships",
+        "difficult",
+        "difficulty",
+        "poverty",
+        "debt",
+        "unemployed",
+        "stress",
+        "anxiety",
+        "anxious",
+        "painful",
+        "worried",
         "conflict",
         "tough",
         "mehnat",
@@ -544,6 +579,16 @@ _PRIDE_TOKENS: frozenset[str] = frozenset(
         "wedding",
         "inauguration",
         "founded",
+        "accomplished",
+        "accomplishment",
+        "success",
+        "successful",
+        "honored",
+        "honor",
+        "honour",
+        "scholarship",
+        "celebrated",
+        "milestone",
         "गर्व",
         "इनाम",
         "मेडल",
@@ -564,6 +609,9 @@ _NOSTALGIA_PHRASES: tuple[str, ...] = (
     "purane din",
     "wo din",
     "garmiyon ki chhutti",
+    "good old days",
+    "growing up",
+    "childhood memories",
     "पुराने दिन",
     "वो दिन",
     "गर्मियों की छुट्टी",
@@ -627,6 +675,35 @@ _NOSTALGIA_TOKENS: frozenset[str] = frozenset(
         "khushi",
         "yaad",
         "yaadein",
+        "grandmother",
+        "grandfather",
+        "grandma",
+        "grandpa",
+        "childhood",
+        "mother",
+        "father",
+        "home",
+        "garden",
+        "courtyard",
+        "mango",
+        "mangoes",
+        "summers",
+        "summer",
+        "monsoon",
+        "stories",
+        "laughter",
+        "warmth",
+        "fond",
+        "fondly",
+        "remember",
+        "memories",
+        "memory",
+        "festival",
+        "festivals",
+        "sweets",
+        "miss",
+        "missed",
+        "missing",
         "बचपन",
         "नानी",
         "दादी",
@@ -670,7 +747,425 @@ _NOSTALGIA_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-_YAAD_TOKENS: frozenset[str] = frozenset({"yaad", "yaadein", "याद", "यादें"})
+_YAAD_TOKENS: frozenset[str] = frozenset(
+    {"yaad", "yaadein", "याद", "यादें", "miss", "missed", "missing"}
+)
+
+# Homograph-safe comparative lexicons for resolve_adaptive_language:
+# Explicitly EXCLUDES English homographs (main, the, to, in, mere, par, are, do, yes,
+# a, an, is, it, he, she, we, me, no) and shared cultural/place nouns (nani, dadi,
+# lucknow, delhi, diwali, chai, school, college, hospital) from standalone Hinglish markers.
+_STRONG_HINGLISH_MARKERS: frozenset[str] = frozenset(
+    {
+        "baare",
+        "tarah",
+        "saal",
+        "waqt",
+        "samay",
+        "daur",
+        "ghar",
+        "mein",
+        "hai",
+        "hain",
+        "tha",
+        "thi",
+        "hoon",
+        "hun",
+        "kya",
+        "nahi",
+        "nahin",
+        "nhi",
+        "bahut",
+        "bohot",
+        "aap",
+        "aapka",
+        "aapki",
+        "aapke",
+        "aapne",
+        "hum",
+        "humne",
+        "hamara",
+        "hamari",
+        "hamare",
+        "mera",
+        "meri",
+        "maine",
+        "apna",
+        "apne",
+        "apni",
+        "yaad",
+        "yaadein",
+        "bachpan",
+        "zindagi",
+        "jindagi",
+        "jeevan",
+        "kuch",
+        "lekin",
+        "aur",
+        "jab",
+        "tab",
+        "kaisa",
+        "kaisi",
+        "kaise",
+        "batao",
+        "batayein",
+        "bataiye",
+        "batana",
+        "rehta",
+        "rehti",
+        "rehte",
+        "rahta",
+        "rahti",
+        "rahte",
+        "gaya",
+        "gayi",
+        "gaye",
+        "karna",
+        "karni",
+        "karte",
+        "karta",
+        "karti",
+        "karo",
+        "kariye",
+        "kijiye",
+        "kiya",
+        "kiye",
+        "chhodo",
+        "chodo",
+        "sunao",
+        "sunaiye",
+        "suno",
+        "suniye",
+        "rehne",
+        "rahne",
+        "badho",
+        "aage",
+        "peeche",
+        "pehle",
+        "baad",
+        "pehla",
+        "pehli",
+        "dusra",
+        "dusri",
+        "sab",
+        "sabhi",
+        "woh",
+        "yeh",
+        "yah",
+        "yahan",
+        "wahan",
+        "kahan",
+        "kab",
+        "kaun",
+        "kyon",
+        "kyunki",
+        "kyuki",
+        "agar",
+        "magar",
+        "phir",
+        "abhi",
+        "tabhi",
+        "hamesha",
+        "kabhi",
+        "subah",
+        "shaam",
+        "raat",
+        "khushi",
+        "dukh",
+        "dard",
+        "pyar",
+        "pyaar",
+        "dost",
+        "yaari",
+        "kahani",
+        "kahaani",
+        "kahaniyan",
+        "kisse",
+        "kissa",
+        "baat",
+        "baatein",
+        "gaon",
+        "gaav",
+        "aangan",
+        "mohalla",
+        "gali",
+        "bagicha",
+        "khushbu",
+        "khushboo",
+        "barish",
+        "baarish",
+        "garmi",
+        "garmiyon",
+        "sardi",
+        "mithai",
+        "khana",
+        "chhutti",
+        "chhuttiyan",
+        "shadi",
+        "shaadi",
+        "naukri",
+        "kaam",
+        "mehnat",
+        "sangharsh",
+        "safalta",
+        "garv",
+        "mushkil",
+        "pareshani",
+        "guzar",
+        "gujar",
+        "roye",
+        "rona",
+        "roya",
+        "royi",
+        "aansu",
+        "sapne",
+        "sapna",
+        "safar",
+        "ehsaas",
+        "sneh",
+        "namaste",
+        "ji",
+        "haan",
+        "bilkul",
+        "zaroor",
+        "shayad",
+        "achha",
+        "accha",
+        "achhi",
+        "acche",
+        "bada",
+        "badi",
+        "bade",
+        "chhota",
+        "chhoti",
+        "chhote",
+        "pyaari",
+        "pyara",
+        "pyare",
+        "shuru",
+        "shuruat",
+        "purane",
+        "purani",
+        "naya",
+        "nayi",
+        "naye",
+        "zyada",
+        "jyada",
+        "thoda",
+        "thodi",
+        "lagta",
+        "lagti",
+        "lagte",
+        "laga",
+        "lagi",
+        "lage",
+        "milta",
+        "milti",
+        "milte",
+        "mila",
+        "mili",
+        "mile",
+        "dekha",
+        "dekhi",
+        "dekhe",
+        "samajh",
+        "samjha",
+        "samjhi",
+        "socha",
+        "sochi",
+        "pata",
+        "bina",
+        "liye",
+        "wala",
+        "wali",
+        "wale",
+        "jaise",
+        "waise",
+        "taaki",
+        "chaliye",
+        "aaiye",
+        "chale",
+        "chali",
+        "aaya",
+        "aayi",
+        "aaye",
+        "diya",
+        "liya",
+        "unke",
+        "unki",
+        "unka",
+        "unhone",
+        "iska",
+        "iski",
+        "iske",
+        "uska",
+        "uski",
+        "uske",
+        "mujhe",
+        "humein",
+        "hume",
+        "tum",
+        "tumhara",
+        "tumhari",
+        "ka",
+        "ke",
+        "ki",
+        "ko",
+        "ne",
+        "se",
+        "hua",
+        "hui",
+        "hue",
+        "khate",
+        "khata",
+        "khati",
+        "bolna",
+        "pucho",
+        "poochho",
+        "puchho",
+        "bhul",
+        "bhool",
+        "sukoon",
+        "sahaj",
+        "saath",
+        "paas",
+        "khaas",
+        "naam",
+        "aam",
+    }
+)
+
+_HINDI_SYNTAX_MARKERS_FOR_MAIN: frozenset[str] = frozenset(
+    {
+        "mein",
+        "ne",
+        "ko",
+        "se",
+        "par",
+        "tha",
+        "thi",
+        "hoon",
+        "hun",
+        "rehta",
+        "rehti",
+        "rehte",
+        "gaya",
+        "gayi",
+        "gaye",
+        "karta",
+        "karti",
+        "karte",
+        "hai",
+        "hain",
+        "nahi",
+        "nahin",
+        "mera",
+        "meri",
+        "apne",
+        "apni",
+    }
+)
+
+# Excludes "yes" and "in" (as well as "the", "to", "a", "an", "it", "he", "she", "we", "me", "no", "do")
+# so short ambiguous inputs like "Yes, 1998 in Delhi" score 0 and safely fall back to requested.
+_STRONG_ENGLISH_MARKERS: frozenset[str] = frozenset(
+    {
+        "was",
+        "were",
+        "is",
+        "are",
+        "have",
+        "had",
+        "has",
+        "did",
+        "didn",
+        "would",
+        "could",
+        "should",
+        "wasn",
+        "weren",
+        "wouldn",
+        "couldn",
+        "shouldn",
+        "doesn",
+        "don",
+        "hasn",
+        "haven",
+        "hadn",
+        "lived",
+        "remember",
+        "because",
+        "childhood",
+        "mother",
+        "father",
+        "grandmother",
+        "grandfather",
+        "family",
+        "when",
+        "while",
+        "during",
+        "every",
+        "always",
+        "often",
+        "used",
+        "growing",
+        "about",
+        "around",
+        "through",
+        "though",
+        "before",
+        "after",
+        "morning",
+        "evening",
+        "house",
+        "garden",
+        "my",
+        "our",
+        "their",
+        "his",
+        "her",
+        "they",
+        "there",
+        "where",
+        "which",
+        "with",
+        "from",
+        "this",
+        "that",
+        "you",
+        "your",
+        "home",
+        "years",
+        "year",
+        "story",
+        "stories",
+        "memories",
+        "memory",
+        "grew",
+        "went",
+        "came",
+        "felt",
+        "loved",
+        "missed",
+        "missing",
+        "mourning",
+        "bereaved",
+        "struggled",
+        "proud",
+        "worked",
+        "tell",
+        "please",
+        "thank",
+        "thanks",
+        "today",
+        "yesterday",
+        "together",
+        "someone",
+        "something",
+        "everything",
+        "nothing",
+    }
+)
 
 
 def _transliterate_devanagari_token(word: str) -> tuple[str, ...]:
@@ -818,7 +1313,11 @@ class LanguageService:
         normalized = self.normalize_nfc(text)
         req = (requested or "auto").strip().lower()
         if not normalized.strip():
-            return "hindi" if req == "hindi" else "hinglish"
+            if req == "hindi":
+                return "hindi"
+            if req == "english":
+                return "english"
+            return "hinglish"
 
         has_devanagari = bool(_DEVANAGARI_WORD_RE.search(normalized))
         has_latin = bool(_LATIN_LETTER_RE.search(normalized))
@@ -829,16 +1328,49 @@ class LanguageService:
             return req
         if has_devanagari:
             return "hindi"
+        if req == "english":
+            return "english"
         return "hinglish"
 
-    # [A-TEAM-STUB:M1-language-memory]
     def resolve_adaptive_language(
         self, text: str, requested: LanguageMode = "hinglish"
-    ) -> str:
+    ) -> Literal["hindi", "hinglish", "english", "mixed"]:
+        normalized = self.normalize_nfc(text)
         req = (requested or "hinglish").strip().lower()
-        if req == "english" and not self.normalize_nfc(text).strip():
+        if not normalized.strip():
+            if req == "hindi":
+                return "hindi"
+            if req == "english":
+                return "english"
+            return "hinglish"
+
+        has_devanagari = bool(_DEVANAGARI_WORD_RE.search(normalized))
+        has_latin = bool(_LATIN_LETTER_RE.search(normalized))
+
+        if has_devanagari and has_latin:
+            return "mixed"
+        if has_devanagari:
+            return "hindi"
+
+        latin_tokens = [tok.casefold() for tok in _LATIN_ALPHA_RE.findall(normalized)]
+        token_set = set(latin_tokens)
+        hg_score = sum(1 for tok in latin_tokens if tok in _STRONG_HINGLISH_MARKERS)
+        if "main" in token_set and (token_set & _HINDI_SYNTAX_MARKERS_FOR_MAIN):
+            hg_score += sum(1 for tok in latin_tokens if tok == "main")
+        en_score = sum(1 for tok in latin_tokens if tok in _STRONG_ENGLISH_MARKERS)
+
+        if hg_score >= 1 and hg_score >= en_score:
+            return "hinglish"
+        if en_score >= 2 and hg_score == 0:
             return "english"
-        return self.detect_script_mode(text, requested=requested)
+        if en_score >= 1 and hg_score == 0 and req == "english":
+            return "english"
+
+        if req == "hindi":
+            return "hindi"
+        if req == "english":
+            return "english"
+        return "hinglish"
 
     def classify_affect(self, text: str) -> AffectTag:
         normalized = self.normalize_nfc(text)
@@ -949,7 +1481,12 @@ class LanguageService:
         normalized = self.normalize_nfc(text)
         has_devanagari = bool(_DEVANAGARI_WORD_RE.search(normalized))
         mode = (script_mode or "hinglish").strip().lower()
-        lang = "hi-IN" if (mode in ("hindi", "mixed") or has_devanagari) else "en-IN"
+        if mode in ("hindi", "mixed") or has_devanagari:
+            lang = "hi-IN"
+        elif mode == "english":
+            lang = "en-US"
+        else:
+            lang = "en-IN"
 
         pacing: dict[AffectTag, tuple[float, float]] = {
             "grief_loss": (0.84, 0.92),

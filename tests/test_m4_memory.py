@@ -469,6 +469,99 @@ class TestM4MemoryService(unittest.TestCase):
         self.assertNotIn("Anita", plan.opening_hook)
         self.assertNotIn("अनीता", " ".join(plan.adaptive_suggestions))
 
+    def test_english_profile_planning_grief_pacing_and_style_pref(self) -> None:
+        p = self.store.create_profile(
+            ProfileCreate(display_name="Eleanor", preferred_language="english")
+        )
+        # 1. Cold start Session 1 in warm English
+        plan1 = self.memory.plan_next_session(p.id)
+        self.assertEqual(plan1.session_number, 1)
+        self.assertIn("Session 1:", plan1.session_goal)
+        self.assertIn("Welcome", plan1.opening_hook)
+        self.assertNotRegex(plan1.opening_hook, r"[\u0900-\u097F]")
+        self.assertNotIn("Namaste", plan1.opening_hook)
+        self.assertEqual(len(plan1.adaptive_suggestions), 3)
+        self.assertTrue(all("aapke" not in s.lower() for s in plan1.adaptive_suggestions))
+
+        s1 = _insert_session(
+            self.cfg.db_path,
+            p.id,
+            1,
+            session_goal=plan1.session_goal,
+            opening_hook=plan1.opening_hook,
+        )
+
+        # 2. Style preference extraction for "in english", "english mein", "only english"
+        for phrase in (
+            "Please speak in english from now on",
+            "Aap english mein baat kijiye",
+            "I want only english replies",
+        ):
+            extracted = self.memory.extract_and_upsert(p.id, s1, phrase, "neutral_detail")
+            self.assertTrue(
+                any(m.item_type == "style_pref" and m.canonical_key == "english_pref" for m in extracted)
+            )
+
+        # 3. Extract active English threads and verify deferred/resolved/archived never appear
+        t_deferred = self.memory.create_memory(
+            p.id,
+            MemoryItemCreate(item_type="open_thread", label="Old Hospital — 1991", status="deferred"),
+        )
+        t_resolved = self.memory.create_memory(
+            p.id,
+            MemoryItemCreate(item_type="open_thread", label="School Graduation — Delhi", status="resolved"),
+        )
+        t_archived = self.memory.create_memory(
+            p.id,
+            MemoryItemCreate(item_type="open_thread", label="Factory Strike — 1984", status="archived"),
+        )
+        t_warm = self.memory.create_memory(
+            p.id,
+            MemoryItemCreate(
+                item_type="open_thread",
+                label="Grandmother — Lucknow Garden",
+                era="bachpan",
+                emotional_valence="warm",
+            ),
+        )
+
+        plan2 = self.memory.plan_next_session(p.id)
+        self.assertEqual(plan2.session_number, 2)
+        self.assertEqual(plan2.skipped_deferred_count, 1)
+        self.assertEqual(plan2.target_thread_ids, [t_warm.id])
+        self.assertIn("Grandmother — Lucknow Garden", plan2.opening_hook)
+        self.assertIn("Session 2:", plan2.session_goal)
+        self.assertNotIn("aapke", plan2.session_goal.lower())
+        for blocked in (t_deferred, t_resolved, t_archived):
+            self.assertNotIn(blocked.id, plan2.target_thread_ids)
+            self.assertNotIn(blocked.label, plan2.opening_hook)
+            self.assertNotIn(blocked.label, " ".join(plan2.adaptive_suggestions))
+
+        # 4. English grief-aware hook: zero "!" and zero celebratory phrasing
+        p_grief = self.store.create_profile(
+            ProfileCreate(display_name="Arthur", preferred_language="english")
+        )
+        self.memory.create_memory(
+            p_grief.id,
+            MemoryItemCreate(
+                item_type="open_thread",
+                label="Mother — Autumn 1998",
+                emotional_valence="tender_grief",
+            ),
+        )
+        plan_grief = self.memory.plan_next_session(p_grief.id)
+        self.assertNotIn("!", plan_grief.opening_hook)
+        for bad_word in ("mubarak", "badhai", "congratulations", "wonderful", "amazing", "celebrate"):
+            self.assertNotIn(bad_word, plan_grief.opening_hook.lower())
+        self.assertIn("pace", plan_grief.opening_hook.lower())
+
+        # 5. Legacy "auto" profile normalizes cleanly to Hinglish when no Devanagari/English history exists
+        p_auto = self.store.create_profile(
+            ProfileCreate(display_name="Harpreet", preferred_language="auto")
+        )
+        plan_auto = self.memory.plan_next_session(p_auto.id)
+        self.assertIn("Namaste", plan_auto.opening_hook)
+
 
 class TestM4MemoryHttpApi(unittest.TestCase):
     def setUp(self) -> None:

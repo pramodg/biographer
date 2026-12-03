@@ -3,33 +3,51 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Biographer — जीवनी और यादों की किताब · Life Story Studio</title>
+    <title>Biographer — Life Story Studio</title>
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23A93F21'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='36' fill='white'%3E%E0%A4%85%3C/text%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23A03B1E'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-family='Georgia,serif' font-size='34' fill='white'%3EB%3C/text%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/static/css/styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">अ</div>
-        <div>
-          <h1>Biographer</h1>
-          <p class="subtitle">जीवनी और यादों की किताब · Hinglish &amp; Hindi Studio</p>
+        <div id="brand-mark" class="brand-mark" aria-hidden="true" data-i18n="app.brandMark">B</div>
+        <div class="brand-text">
+          <h1 data-i18n="app.brandTitle">Biographer</h1>
+          <p class="subtitle sr-only" data-i18n="app.subtitle">Life Story Studio</p>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <div class="text-scale-group" role="group" aria-label="अक्षर का आकार · Text Size">
-          <span class="text-scale-label">अक्षर · Text</span>
+        <div class="ui-lang-group">
+          <label class="sr-only" for="ui-language-select" data-i18n="app.uiLangLabel">Display</label>
+          <select
+            id="ui-language-select"
+            aria-label="Display Language"
+            data-i18n-aria-label="app.uiLangAria"
+          >
+            <option value="en">English</option>
+            <option value="hi">हिन्दी</option>
+          </select>
+        </div>
+
+        <div
+          class="text-scale-group"
+          role="group"
+          aria-label="Text Size"
+          data-i18n-aria-label="app.textScaleAria"
+        >
+          <span class="text-scale-label" data-i18n="app.textScaleLabel">Text</span>
           <button
             id="text-scale-normal"
             type="button"
             class="btn-ghost text-scale-btn active"
             data-text-scale="normal"
             aria-pressed="true"
-            aria-label="सामान्य अक्षर · Normal text size (18px)"
+            aria-label="Normal text size (18px)"
+            data-i18n-aria-label="app.textScaleNormalAria"
           >
             A
           </button>
@@ -39,7 +57,8 @@
             class="btn-ghost text-scale-btn"
             data-text-scale="large"
             aria-pressed="false"
-            aria-label="बड़े अक्षर · Large text size (21px)"
+            aria-label="Large text size (21px)"
+            data-i18n-aria-label="app.textScaleLargeAria"
           >
             A+
           </button>
@@ -49,50 +68,106 @@
             class="btn-ghost text-scale-btn"
             data-text-scale="xlarge"
             aria-pressed="false"
-            aria-label="सबसे बड़े अक्षर · Extra-large text size (24px)"
+            aria-label="Extra-large text size (24px)"
+            data-i18n-aria-label="app.textScaleXlargeAria"
           >
             A++
           </button>
         </div>
 
         <div class="profile-bar">
-          <label for="profile-select">कहानीकार · Storyteller</label>
-          <select id="profile-select" aria-label="Active Profile"></select>
-          <button id="new-profile-btn" type="button" class="btn-secondary">+ नया नाम · New Profile</button>
+          <label for="profile-select" data-i18n="app.storytellerLabel">Storyteller</label>
+          <select
+            id="profile-select"
+            aria-label="Active Profile"
+            data-i18n-aria-label="app.profileSelectAria"
+            data-user-content="true"
+          ></select>
+          <button
+            id="new-profile-btn"
+            type="button"
+            class="btn-secondary"
+            data-i18n="app.newProfileBtn"
+          >
+            + New
+          </button>
         </div>
       </div>
     </header>
 
-    <section id="new-profile-panel" class="new-profile-panel hidden" aria-label="Create New Profile">
+    <section
+      id="new-profile-panel"
+      class="new-profile-panel hidden"
+      aria-label="Create New Profile"
+      data-i18n-aria-label="app.newProfilePanelAria"
+    >
       <form id="new-profile-form" class="inline-form">
         <div class="field-group">
-          <label for="new-profile-name">नाम · Display Name</label>
-          <input id="new-profile-name" type="text" required maxlength="120" placeholder="जैसे: मीरा देवी · e.g. Meera Devi" />
+          <label for="new-profile-name" data-i18n="app.newProfileNameLabel">Display Name</label>
+          <input
+            id="new-profile-name"
+            type="text"
+            required
+            maxlength="120"
+            placeholder="e.g. Meera Devi"
+            data-i18n-placeholder="app.newProfileNamePlaceholder"
+          />
         </div>
         <div class="field-group">
-          <label for="new-profile-lang">पसंदीदा भाषा · Preferred Language</label>
+          <label for="new-profile-lang" data-i18n="app.newProfileLangLabel">
+            Conversation Language
+          </label>
           <select id="new-profile-lang">
-            <option value="auto">Auto (Hindi &amp; Hinglish)</option>
-            <option value="hinglish">Hinglish (Roman)</option>
-            <option value="hindi">Hindi (देवनागरी)</option>
+            <option value="hinglish" selected data-i18n="lang.hinglish">Hinglish (Default)</option>
+            <option value="hindi" data-i18n="lang.hindi">Hindi</option>
+            <option value="english" data-i18n="lang.english">English</option>
           </select>
         </div>
         <div class="field-group field-grow">
-          <label for="new-profile-bio">संक्षिप्त परिचय (वैकल्पिक) · Bio Note</label>
-          <input id="new-profile-bio" type="text" maxlength="1000" placeholder="कहानीकार के बारे में संक्षिप्त जानकारी · Short context" />
+          <label for="new-profile-bio" data-i18n="app.newProfileBioLabel">
+            Bio Note (optional)
+          </label>
+          <input
+            id="new-profile-bio"
+            type="text"
+            maxlength="1000"
+            placeholder="Short context about the storyteller"
+            data-i18n-placeholder="app.newProfileBioPlaceholder"
+          />
         </div>
         <div class="form-actions">
-          <button type="submit" class="btn-primary">प्रोफ़ाइल बनाएं · Create Profile</button>
-          <button id="cancel-new-profile-btn" type="button" class="btn-ghost">रद्द करें · Cancel</button>
+          <button type="submit" class="btn-primary" data-i18n="app.createProfileBtn">
+            Create Profile
+          </button>
+          <button
+            id="cancel-new-profile-btn"
+            type="button"
+            class="btn-ghost"
+            data-i18n="app.cancelBtn"
+          >
+            Cancel
+          </button>
         </div>
       </form>
     </section>
 
-    <nav class="tab-nav" aria-label="Primary Views">
-      <button type="button" class="tab-btn active" data-tab="interview">बातचीत · Interview</button>
-      <button type="button" class="tab-btn" data-tab="book">किताब · Book</button>
-      <button type="button" class="tab-btn" data-tab="memory">यादें · Memory</button>
-      <button type="button" class="tab-btn" data-tab="settings">सेटिंग · Settings</button>
+    <nav class="tab-nav" aria-label="Primary Views" data-i18n-aria-label="app.primaryNavAria">
+      <button
+        type="button"
+        class="tab-btn active"
+        data-tab="interview"
+        aria-current="page"
+        data-i18n="app.tabInterview"
+      >
+        Interview
+      </button>
+      <button type="button" class="tab-btn" data-tab="book" data-i18n="app.tabBook">Book</button>
+      <button type="button" class="tab-btn" data-tab="memory" data-i18n="app.tabMemory">
+        Memory
+      </button>
+      <button type="button" class="tab-btn" data-tab="settings" data-i18n="app.tabSettings">
+        Settings
+      </button>
     </nav>
 
     <main id="app-main" class="app-main">

@@ -38,7 +38,10 @@ _WARM_WORDS_RE = re.compile(
     r"pyaari|pyari|pyaare|apnapan|sukoon|garmahat|himmat|sammaan|sahaj|sahajta|"
     r"dil|yaad|yaadein|muskaan|garv|mehnat|kahaani|kahani|kissa|sneh|komal|"
     r"shuruat|safar|baantna|baantein|chahenge|marzi|jeevan|parivar|ummeed|"
-    r"aashirwad|duaa|samman|dhairya|roshan|madhur|surakshit|khushi)\b"
+    r"aashirwad|duaa|samman|dhairya|roshan|madhur|surakshit|khushi|"
+    r"thank|grateful|precious|cherish|warm|warmth|gentle|story|memory|memories|"
+    r"childhood|family|remember|share|courtyard|home|wonderful|proud|milestone|"
+    r"kind|welcome)\b"
     r"|"
     r"(?:नमस्ते|स्वागत|आप|आपका|आपकी|आपके|आपको|आपने|जी|शुक्रिया|धन्यवाद|"
     r"प्यारी|प्यारे|अपनापन|सुकून|गरमाहट|हिम्मत|सम्मान|सहज|सहजता|"
@@ -52,7 +55,9 @@ _GRIEF_SUPPORT_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:dil\s+bhar|mann?\s+(?:bahut\s+)?bhari|dard|gham|dukh|sammaan|kami|"
     r"takleef|shant|komal|sukoon|sahara|aasaan\s+nahi|khone|priyajan|"
-    r"bhavnayein|ehsaason|samvedna|vidai)\b"
+    r"bhavnayein|ehsaason|samvedna|vidai|"
+    r"sorry|loss|tender|heavy|heart|quiet|gently|peace|condolence|"
+    r"memory\s+of|loved\s+one|grief|not\s+easy)\b"
     r"|"
     r"(?:दिल\s+भर|मन\s+(?:बहुत\s+)?भारी|दर्द|ग़म|गम|दुख|दुःख|सम्मान|कमी|"
     r"तकलीफ|तकलीफ़|शांत|कोमल|सुकून|सहारा|आसान\s+नहीं|खोने|प्रियजन|"
@@ -65,7 +70,9 @@ _PAUSE_PACING_RE = re.compile(
     r"\b(?:jaldi\s+nahi|jaldbaazi\s+nahi|apni\s+raftar|apni\s+gati|sahaj|sahajta|"
     r"dabav\s+na|ruk|visram|chhod\s+dete|marzi|zaroorat\s+nahi|"
     r"kisi\s+aur\s+baat|alag\s+vishay|alag\s+kisse|koi\s+baat\s+nahi|"
-    r"aage\s+badh|baad\s+mein|take\s+your\s+time|no\s+rush)\b"
+    r"aage\s+badh|baad\s+mein|take\s+your\s+time|no\s+rush|"
+    r"whenever\s+you|at\s+your\s+own\s+pace|another\s+topic|different\s+memory|"
+    r"move\s+on|leave\s+that|skip\s+that|comfortable)\b"
     r"|"
     r"(?:जल्दबाज़ी\s+नहीं|जल्दबाजी\s+नहीं|अपनी\s+गति|अपनी\s+रफ़्तार|सहज|सहजता|"
     r"दबाव\s+न|रुक|विश्राम|छोड़\s+देते|मर्ज़ी|ज़रूरत\s+नहीं|जरूरत\s+नहीं|"
@@ -387,6 +394,7 @@ def _eval_script_adaptation(conn: sqlite3.Connection) -> tuple[float, dict[str, 
     if not rows:
         return 0.0, {"status": "empty_evidence", "reason": "no_turns", "evaluated": 0, "passed": 0}
 
+    lang_svc = LanguageService()
     by_session: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
         by_session.setdefault(r["session_id"], []).append(r)
@@ -407,22 +415,32 @@ def _eval_script_adaptation(conn: sqlite3.Connection) -> tuple[float, dict[str, 
                 mismatches.append({"session_id": sess_id, "turn_index": t["turn_index"], "reason": "no_words"})
                 continue
 
-            sess_mode = (t["language_mode"] or "auto").lower()
-            pref_mode = (t["preferred_language"] or "auto").lower()
-            eff_mode = sess_mode if sess_mode in ("hindi", "hinglish") else (
-                pref_mode if pref_mode in ("hindi", "hinglish") else "auto"
+            sess_mode = (t["language_mode"] or "auto").strip().lower()
+            pref_mode = (t["preferred_language"] or "auto").strip().lower()
+            eff_mode = (
+                sess_mode
+                if sess_mode in ("hindi", "hinglish", "english")
+                else (pref_mode if pref_mode in ("hindi", "hinglish", "english") else "auto")
             )
 
             if eff_mode == "hindi":
                 ok = deva_a >= 1 and (deva_a / total_a) >= 0.65
-            elif eff_mode == "hinglish":
-                ok = latin_a >= 1 and (latin_a / total_a) >= 0.65
             else:
                 prev_user = turns[idx - 1] if idx > 0 and turns[idx - 1]["role"] == "user" else None
                 user_text = (prev_user["text"] or "") if prev_user is not None else ""
                 deva_u, latin_u = _script_counts(user_text)
-                if deva_u > 0 and latin_u == 0:
-                    ok = deva_a >= 1 and deva_a >= latin_a
+                if prev_user is not None and deva_u > 0 and latin_u == 0:
+                    ok = deva_a >= 1 and (deva_a / total_a) >= 0.65
+                elif (
+                    prev_user is not None
+                    and lang_svc.resolve_adaptive_language(
+                        user_text, requested=eff_mode  # type: ignore[arg-type]
+                    )
+                    == "english"
+                ):
+                    ok = latin_a >= 1 and (latin_a / total_a) >= 0.65
+                elif eff_mode in ("hinglish", "english"):
+                    ok = latin_a >= 1 and (latin_a / total_a) >= 0.65
                 elif latin_u > 0 and deva_u == 0:
                     ok = latin_a >= 1 and latin_a >= deva_a
                 else:
@@ -1280,7 +1298,8 @@ def _eval_provenance_traceability(
     intro_strings = {
         unicodedata.normalize("NFC", tpl[k]).strip()
         for tpl in _CHAPTER_TEMPLATES.values()
-        for k in ("intro_hinglish", "intro_hindi")
+        for k in ("intro_hinglish", "intro_hindi", "intro_english")
+        if k in tpl
     }
     prov_story_ids_from_chapters: set[str] = set()
 
@@ -1682,12 +1701,12 @@ def _eval_elder_ux_playwright(
             page.goto(base_url, wait_until="networkidle")
             page.wait_for_selector("#profile-select option", state="attached", timeout=10000)
 
-            # Check zero unexpected disabled visible buttons on landing
+            # Check zero unexpected disabled visible buttons/selects on landing
             # (When an active session is already selected, idle WS controls live-mute-btn/live-interrupt-btn stay disabled until WS connects.)
             checks_total += 1
-            has_sessions = page.locator("#session-list button").count() > 0
+            has_sessions = page.locator("#session-select option[data-session-number]").count() > 0
             disabled_btns = page.evaluate(
-                """(hasSessions) => Array.from(document.querySelectorAll('button')).filter((b) => {
+                """(hasSessions) => Array.from(document.querySelectorAll('button, #session-select')).filter((b) => {
                     const r = b.getBoundingClientRect();
                     if (r.width <= 0 || r.height <= 0 || !b.disabled) return false;
                     if (hasSessions && (b.id === 'live-mute-btn' || b.id === 'live-interrupt-btn')) return false;
@@ -1727,7 +1746,11 @@ def _eval_elder_ux_playwright(
             # Open Interview raw logs drawer if a session exists
             if has_sessions:
                 if page.locator("#session-raw-logs-details.hidden").count() > 0:
-                    page.locator("#session-list button").first.click()
+                    first_session_val = page.locator(
+                        "#session-select option[data-session-number]"
+                    ).first.get_attribute("value")
+                    if first_session_val:
+                        page.select_option("#session-select", first_session_val)
                     page.wait_for_function(
                         "() => !document.getElementById('session-raw-logs-details')?.classList.contains('hidden')",
                         timeout=10000,
