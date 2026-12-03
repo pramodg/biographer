@@ -47,16 +47,23 @@ class _LiveUvicornServer:
         self.thread.join(timeout=5.0)
 
 
+_CHROME_158_ARGS: list[str] = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    "--disable-gpu-sandbox",
+    "--disable-features=Vulkan",
+    "--use-fake-ui-for-media-stream",
+    "--use-fake-device-for-media-stream",
+]
+
+
 def _launch_chrome(playwright):
     return playwright.chromium.launch(
         executable_path="/usr/bin/google-chrome",
         headless=True,
-        args=[
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--use-fake-ui-for-media-stream",
-            "--use-fake-device-for-media-stream",
-        ],
+        args=_CHROME_158_ARGS,
     )
 
 
@@ -185,11 +192,12 @@ class TestElderUxE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                page.add_init_script(_MEDIA_PROBE_INIT_SCRIPT)
-                console_errors, page_errors, server_5xx, _puts = self._attach_observers(page)
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    page.add_init_script(_MEDIA_PROBE_INIT_SCRIPT)
+                    console_errors, page_errors, server_5xx, _puts = self._attach_observers(page)
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -272,6 +280,8 @@ class TestElderUxE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
     def test_ac3_b_d_e_mode_lock_dynamic_speech_lang_settings_and_profile_cleanup(self) -> None:
@@ -279,11 +289,12 @@ class TestElderUxE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                page.add_init_script(_MEDIA_PROBE_INIT_SCRIPT)
-                console_errors, page_errors, server_5xx, settings_puts = self._attach_observers(page)
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    page.add_init_script(_MEDIA_PROBE_INIT_SCRIPT)
+                    console_errors, page_errors, server_5xx, settings_puts = self._attach_observers(page)
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -311,9 +322,14 @@ class TestElderUxE2E(unittest.TestCase):
                     )
                     self.assertEqual(len(settings_puts) - puts_before, 1)
 
-                    # AC-3(d): Switching #interview-lang-select updates <html lang> and dynamic speechLang
-                    page.select_option("#interview-lang-select", "hindi")
+                    # AC-3(d) + NI-000b: #ui-language-select owns <html lang>, while #interview-lang-select updates dynamic speechLang
+                    page.select_option("#ui-language-select", "hi")
                     self.assertEqual(page.evaluate("() => document.documentElement.lang"), "hi")
+                    page.select_option("#ui-language-select", "en")
+                    self.assertEqual(page.evaluate("() => document.documentElement.lang"), "en")
+
+                    page.select_option("#interview-lang-select", "hindi")
+                    self.assertEqual(page.evaluate("() => document.documentElement.lang"), "en")
 
                     # Record clip in Interview -> SpeechRecognition receives 'hi-IN'
                     count_before_rec = page.evaluate("() => window.__observedSpeechLangs.length")
@@ -329,13 +345,34 @@ class TestElderUxE2E(unittest.TestCase):
                     page.click("#interview-record-btn")
                     page.wait_for_selector("#interview-pending-audio audio")
 
-                    # Switch to hinglish -> <html lang="en-IN"> & toggle back to live_audio -> SpeechRecognition receives 'en-IN'
+                    # Switch to hinglish (keeping <html lang="en">) & toggle back to live_audio -> SpeechRecognition receives 'en-IN', then 'english' -> 'en-US'
                     page.select_option("#interview-lang-select", "hinglish")
-                    self.assertEqual(page.evaluate("() => document.documentElement.lang"), "en-IN")
+                    self.assertEqual(page.evaluate("() => document.documentElement.lang"), "en")
                     count_before_live = page.evaluate("() => window.__observedSpeechLangs.length")
                     page.click("#live-mode-toggle")
                     page.wait_for_function(
                         f"() => window.__observedSpeechLangs.length > {count_before_live}",
+                        timeout=10000,
+                    )
+                    self.assertEqual(
+                        page.evaluate("() => window.__observedSpeechLangs[window.__observedSpeechLangs.length - 1]"),
+                        "en-IN",
+                    )
+
+                    count_before_en = page.evaluate("() => window.__observedSpeechLangs.length")
+                    page.select_option("#interview-lang-select", "english")
+                    page.wait_for_function(
+                        f"() => window.__observedSpeechLangs.length > {count_before_en}",
+                        timeout=10000,
+                    )
+                    self.assertEqual(
+                        page.evaluate("() => window.__observedSpeechLangs[window.__observedSpeechLangs.length - 1]"),
+                        "en-US",
+                    )
+                    count_before_hg = page.evaluate("() => window.__observedSpeechLangs.length")
+                    page.select_option("#interview-lang-select", "hinglish")
+                    page.wait_for_function(
+                        f"() => window.__observedSpeechLangs.length > {count_before_hg}",
                         timeout=10000,
                     )
                     self.assertEqual(
@@ -414,6 +451,8 @@ class TestElderUxE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
     def test_ac3_c_ni001_mark_filter_v1_v2_v3_and_ac4_f_g_h_book_memory_xss(self) -> None:
@@ -421,10 +460,11 @@ class TestElderUxE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                console_errors, page_errors, server_5xx, _puts = self._attach_observers(page)
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx, _puts = self._attach_observers(page)
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -601,6 +641,8 @@ class TestElderUxE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
     def test_ac4_a_b_c_d_e_elder_typography_touch_targets_scale_overflow_contrast_and_reduced_motion(self) -> None:
@@ -608,13 +650,14 @@ class TestElderUxE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(
-                    viewport={"width": 1280, "height": 800},
-                    permissions=["microphone"],
-                )
-                page = context.new_page()
-                console_errors, page_errors, server_5xx, _puts = self._attach_observers(page)
+                context = None
                 try:
+                    context = browser.new_context(
+                        viewport={"width": 1280, "height": 800},
+                        permissions=["microphone"],
+                    )
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx, _puts = self._attach_observers(page)
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -907,6 +950,8 @@ class TestElderUxE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
 

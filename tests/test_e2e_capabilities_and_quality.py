@@ -695,24 +695,28 @@ class TestE2ECapabilitiesAndQuality(unittest.TestCase):
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached", timeout=10000)
 
-                    # 1. Switch across all 3 seeded profiles (Hinglish, Hindi, Auto)
+                    # 1. Switch across all 3 seeded profiles (Hinglish, Hindi, Auto -> normalized Hinglish)
                     page.select_option("#profile-select", rameshwar_id)
                     page.wait_for_function(
-                        "() => document.documentElement.lang === 'hi' && document.querySelectorAll('#session-list button').length === 3",
+                        "() => document.getElementById('interview-lang-select')?.value === 'hindi' && document.querySelectorAll('#session-select option[data-session-number]').length === 3",
                         timeout=10000,
                     )
 
                     page.select_option("#profile-select", harpreet_id)
                     page.wait_for_function(
-                        "() => document.documentElement.lang === 'en-IN' && document.querySelectorAll('#session-list button').length === 3",
+                        "() => document.getElementById('interview-lang-select')?.value === 'hinglish' && document.getElementById('interview-lang-select')?.selectedIndex >= 0 && document.querySelectorAll('#session-select option[data-session-number]').length === 3",
                         timeout=10000,
                     )
 
                     page.select_option("#profile-select", kamala_id)
                     page.wait_for_function(
-                        "() => document.documentElement.lang === 'en-IN' && document.querySelectorAll('#session-list button').length === 4",
+                        "() => document.getElementById('interview-lang-select')?.value === 'hinglish' && document.querySelectorAll('#session-select option[data-session-number]').length === 4",
                         timeout=10000,
                     )
+                    kamala_nums = page.evaluate(
+                        "() => Array.from(document.querySelectorAll('#session-select option[data-session-number]')).map(o => Number(o.dataset.sessionNumber))"
+                    )
+                    self.assertEqual(kamala_nums, [4, 3, 2, 1])
 
                     # 2. Interview #session-raw-logs-details: visible when activeSessionId set, toggles interim, 200 JSONL/JSON export
                     self.assertEqual(
@@ -923,7 +927,7 @@ class TestE2ECapabilitiesAndQuality(unittest.TestCase):
                     # 6. Verify #session-raw-logs-details is hidden when !activeSessionId (new empty profile)
                     page.click("#new-profile-btn")
                     page.fill("#new-profile-name", "Empty Observer")
-                    page.select_option("#new-profile-lang", "auto")
+                    page.select_option("#new-profile-lang", "hinglish")
                     page.click('#new-profile-form button[type="submit"]')
                     page.wait_for_function(
                         "() => document.querySelector('#profile-select')?.selectedOptions[0]?.textContent.includes('Empty Observer')",
@@ -940,7 +944,7 @@ class TestE2ECapabilitiesAndQuality(unittest.TestCase):
                     # Switch back to Kamala for mobile 375x812 A++ check with rich seeded drawers open
                     page.select_option("#profile-select", kamala_id)
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list button').length === 4",
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length === 4",
                         timeout=10000,
                     )
 

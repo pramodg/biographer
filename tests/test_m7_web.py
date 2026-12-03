@@ -45,16 +45,23 @@ class _LiveUvicornServer:
         self.thread.join(timeout=5.0)
 
 
+_CHROME_158_ARGS: list[str] = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    "--disable-gpu-sandbox",
+    "--disable-features=Vulkan",
+    "--use-fake-ui-for-media-stream",
+    "--use-fake-device-for-media-stream",
+]
+
+
 def _launch_chrome(playwright):
     return playwright.chromium.launch(
         executable_path="/usr/bin/google-chrome",
         headless=True,
-        args=[
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--use-fake-ui-for-media-stream",
-            "--use-fake-device-for-media-stream",
-        ],
+        args=_CHROME_158_ARGS,
     )
 
 
@@ -96,17 +103,18 @@ class TestM7WebE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
                     # Create Profile A explicitly via UI
                     page.click("#new-profile-btn")
                     page.fill("#new-profile-name", "Asha Devi")
-                    page.select_option("#new-profile-lang", "auto")
+                    page.select_option("#new-profile-lang", "hinglish")
                     page.fill("#new-profile-bio", "Lucknow memories")
                     page.click('#new-profile-form button[type="submit"]')
                     page.wait_for_function(
@@ -136,7 +144,7 @@ class TestM7WebE2E(unittest.TestCase):
                     )
 
                     # Turn 3: Mixed script single turn
-                    page.select_option("#interview-lang-select", "auto")
+                    page.select_option("#interview-lang-select", "hinglish")
                     page.fill(
                         "#interview-input",
                         "मेरी Nani लखनऊ में रहती थीं aur unka aangan bahut bada tha",
@@ -225,6 +233,8 @@ class TestM7WebE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
     def test_ac3_ac4_book_timeline_fts5_highlights_xss_and_revisions(self) -> None:
@@ -232,10 +242,11 @@ class TestM7WebE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -444,7 +455,7 @@ class TestM7WebE2E(unittest.TestCase):
                     page.locator('#annotations-list button:has-text("Explore This Further")').first.click()
                     page.wait_for_selector("#view-interview.active")
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list .nav-item-btn').length >= 2"
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length >= 2"
                     )
 
                     # Mobile viewport (375x812) zero horizontal overflow across all 4 tabs
@@ -484,6 +495,8 @@ class TestM7WebE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
     def test_ac5_ac6_memory_dedup_sessions_1_to_3_byok_isolation_and_restart_persistence(self) -> None:
@@ -494,17 +507,18 @@ class TestM7WebE2E(unittest.TestCase):
         try:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
                     page.goto(base_url_1, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
                     # Create Profile A
                     page.click("#new-profile-btn")
                     page.fill("#new-profile-name", profile_a_name)
-                    page.select_option("#new-profile-lang", "auto")
+                    page.select_option("#new-profile-lang", "hinglish")
                     page.click('#new-profile-form button[type="submit"]')
                     page.wait_for_function(
                         f"() => document.querySelector('#profile-select')?.selectedOptions[0]?.textContent.includes('{profile_a_name}')"
@@ -558,7 +572,7 @@ class TestM7WebE2E(unittest.TestCase):
                     page.click('.tab-btn[data-tab="interview"]')
                     page.click("#new-session-btn")
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list .nav-item-btn').length === 2"
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length === 2"
                     )
                     hook2 = page.locator("#session-opening-hook").inner_text()
                     self.assertNotEqual(hook1, hook2)
@@ -572,7 +586,7 @@ class TestM7WebE2E(unittest.TestCase):
                     # Session 3: distinct hook, deferred topic skipped
                     page.click("#new-session-btn")
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list .nav-item-btn').length === 3"
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length === 3"
                     )
                     hook3 = page.locator("#session-opening-hook").inner_text()
                     self.assertNotEqual(hook2, hook3)
@@ -615,7 +629,7 @@ class TestM7WebE2E(unittest.TestCase):
                     )
                     page.click('.tab-btn[data-tab="interview"]')
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list .nav-item-btn').length === 0"
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length === 0"
                     )
 
                     # Switch back to Profile A and verify browser reload persistence
@@ -628,17 +642,19 @@ class TestM7WebE2E(unittest.TestCase):
                     self.assertTrue(profile_a_val)
                     page.select_option("#profile-select", profile_a_val)
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list .nav-item-btn').length === 3"
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length === 3"
                     )
                     page.reload(wait_until="networkidle")
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list .nav-item-btn').length === 3"
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length === 3"
                     )
 
                     self.assertEqual(console_errors, [])
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
         finally:
             server_1.__exit__(None, None, None)
@@ -647,9 +663,11 @@ class TestM7WebE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url_2:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                page = browser.new_page()
-                console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx = self._attach_error_listeners(page)
                     page.goto(base_url_2, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
                     profile_a_val = page.evaluate(
@@ -660,11 +678,13 @@ class TestM7WebE2E(unittest.TestCase):
                     )
                     page.select_option("#profile-select", profile_a_val)
                     page.wait_for_function(
-                        "() => document.querySelectorAll('#session-list .nav-item-btn').length === 3"
+                        "() => document.querySelectorAll('#session-select option[data-session-number]').length === 3"
                     )
 
-                    # Open Session 1 and verify uploaded audio still plays after server restart
-                    page.locator("#session-list .nav-item-btn").first.click()
+                    # Open Session 1 (select option[data-session-number="1"]) and verify uploaded audio still plays after server restart
+                    s1_val = page.locator('#session-select option[data-session-number="1"]').get_attribute("value")
+                    self.assertTrue(s1_val)
+                    page.select_option("#session-select", s1_val)
                     page.wait_for_selector("#transcript-feed audio")
                     ready = page.evaluate(
                         """async () => {
@@ -691,6 +711,8 @@ class TestM7WebE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
 

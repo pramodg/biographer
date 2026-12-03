@@ -42,16 +42,23 @@ class _LiveUvicornServer:
         self.thread.join(timeout=5.0)
 
 
+_CHROME_158_ARGS: list[str] = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    "--disable-gpu-sandbox",
+    "--disable-features=Vulkan",
+    "--use-fake-ui-for-media-stream",
+    "--use-fake-device-for-media-stream",
+]
+
+
 def _launch_chrome(playwright):
     return playwright.chromium.launch(
         executable_path="/usr/bin/google-chrome",
         headless=True,
-        args=[
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--use-fake-ui-for-media-stream",
-            "--use-fake-device-for-media-stream",
-        ],
+        args=_CHROME_158_ARGS,
     )
 
 
@@ -171,12 +178,13 @@ class TestM5LiveStudioE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                console_errors, page_errors, server_5xx, ws_sent, ws_recv = (
-                    self._attach_observers(page)
-                )
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx, ws_sent, ws_recv = (
+                        self._attach_observers(page)
+                    )
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -295,6 +303,8 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
     def test_ac2_client_originated_real_worklet_barge_in(self) -> None:
@@ -302,13 +312,14 @@ class TestM5LiveStudioE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                page.add_init_script(_SYNTH_MIC_INIT_SCRIPT)
-                console_errors, page_errors, server_5xx, ws_sent, ws_recv = (
-                    self._attach_observers(page)
-                )
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    page.add_init_script(_SYNTH_MIC_INIT_SCRIPT)
+                    console_errors, page_errors, server_5xx, ws_sent, ws_recv = (
+                        self._attach_observers(page)
+                    )
                     page.goto(base_url, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -399,6 +410,8 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
     def test_ac4_pause_reload_restart_resume_xss_grief_inv8_inv9_and_mobile(self) -> None:
@@ -408,12 +421,13 @@ class TestM5LiveStudioE2E(unittest.TestCase):
         try:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                console_errors, page_errors, server_5xx, _ws_sent, _ws_recv = (
-                    self._attach_observers(page)
-                )
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx, _ws_sent, _ws_recv = (
+                        self._attach_observers(page)
+                    )
                     page.goto(base_url_1, wait_until="networkidle")
                     page.wait_for_selector("#profile-select option", state="attached")
 
@@ -495,7 +509,7 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     page.wait_for_selector("#pause-recap-card:not(.hidden)")
                     self.assertIn(
                         "Paused",
-                        page.locator("#session-list .nav-item-btn.active").inner_text(),
+                        page.locator("#session-select option:checked").inner_text(),
                     )
                     self.assertIsNone(page.evaluate("() => window.__xssFired"))
 
@@ -503,6 +517,8 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
         finally:
             server_1.__exit__(None, None, None)
@@ -511,12 +527,13 @@ class TestM5LiveStudioE2E(unittest.TestCase):
         with _LiveUvicornServer(self.db_path, self.media_dir) as base_url_2:
             with sync_playwright() as pw:
                 browser = _launch_chrome(pw)
-                context = browser.new_context(permissions=["microphone"])
-                page = context.new_page()
-                console_errors, page_errors, server_5xx, _ws_sent, ws_recv = (
-                    self._attach_observers(page)
-                )
+                context = None
                 try:
+                    context = browser.new_context(permissions=["microphone"])
+                    page = context.new_page()
+                    console_errors, page_errors, server_5xx, _ws_sent, ws_recv = (
+                        self._attach_observers(page)
+                    )
                     page.goto(base_url_2, wait_until="networkidle")
                     page.wait_for_selector("#pause-recap-card:not(.hidden)")
                     self.assertIn(
@@ -587,6 +604,9 @@ class TestM5LiveStudioE2E(unittest.TestCase):
 
                     # INV-8: Unsupported live provider surfaces explicit error visibly in #status-banner
                     page.click('.tab-btn[data-tab="settings"]')
+                    page.wait_for_function(
+                        "() => document.getElementById('view-settings')?.classList.contains('active') && document.getElementById('profile-edit-name')?.value === 'Profile Two'"
+                    )
                     page.select_option("#settings-provider", "anthropic")
                     page.click("#settings-save-btn")
                     page.wait_for_function(
@@ -607,6 +627,8 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                     self.assertEqual(server_5xx, [])
                 finally:
+                    if context is not None:
+                        context.close()
                     browser.close()
 
 
