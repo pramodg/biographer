@@ -82,6 +82,7 @@ from app.services.interfaces import (
     LiveUpstreamTransport,
     MemoryServiceProtocol,
     StoreProtocol,
+    TranscriptLogServiceProtocol,
 )
 from app.services.live_providers import (
     DefaultLiveUpstreamTransport,
@@ -89,8 +90,12 @@ from app.services.live_providers import (
     OpenAIRealtimeAdapter,
     create_live_provider_adapter,
 )
+from app.services.transcript_logs import TranscriptLogService
 
 logger = logging.getLogger("app.services.live_session")
+
+_LOG_FLUSH_SENTINEL = object()
+_LOG_STOP_SENTINEL = object()
 
 _FORBIDDEN_QUERY_PARAMS: frozenset[str] = frozenset(
     {"key", "api_key", "apikey", "token", "access_token"}
@@ -268,6 +273,25 @@ class _LiveSessionRuntime:
     on_external_pause: Callable[[SessionPauseOut], None] | None = None
     background_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     shutdown_event: asyncio.Event = field(default_factory=asyncio.Event)
+    log_queue: asyncio.Queue[Any] = field(default_factory=asyncio.Queue)
+    log_worker_task: asyncio.Task[None] | None = None
+    log_worker_stopped: bool = False
+
+    async def flush_logs(self, timeout: float = 2.0) -> None:
+        """Wait up to timeout seconds for all previously queued raw WS logs to persist."""
+        worker = self.log_worker_task
+        if worker is None or worker.done() or self.log_worker_stopped:
+            return
+        loop = asyncio.get_running_loop()
+        ack: asyncio.Future[None] = loop.create_future()
+        self.log_queue.put_nowait((_LOG_FLUSH_SENTINEL, ack))
+        try:
+            await asyncio.wait_for(ack, timeout=max(0.05, float(timeout)))
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out flushing live transcript logs for session %s",
+                self.session_id,
+            )
 
     def next_response_id(self, preferred: str | None = None) -> str:
         self.response_seq += 1
@@ -313,6 +337,7 @@ class LiveSessionService:
         memory: MemoryServiceProtocol,
         biographer: BiographerEngineProtocol,
         transport: LiveUpstreamTransport | None = None,
+        transcript_logs: TranscriptLogServiceProtocol | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -321,9 +346,117 @@ class LiveSessionService:
         self.memory = memory
         self.biographer = biographer
         self.transport = transport
+        self.transcript_logs: TranscriptLogServiceProtocol = (
+            transcript_logs
+            if transcript_logs is not None
+            else TranscriptLogService(config=config, language=language)
+        )
         self._local_engine = LocalBiographerEngine(language=language)
         self._registry_lock = threading.RLock()
         self._active_connections: dict[str, set[_ActiveConnectionHandle]] = {}
+
+    def _enqueue_ws_log(
+        self,
+        runtime: _LiveSessionRuntime,
+        *,
+        speaker: str,
+        source: str,
+        event_type: str,
+        raw_text: str = "",
+        is_final: bool = True,
+        language: str | None = None,
+        audio_id: str | None = None,
+        turn_id: str | None = None,
+        response_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        if runtime.log_worker_stopped:
+            return
+        payload = {
+            "profile_id": runtime.profile_id,
+            "session_id": runtime.session_id,
+            "speaker": speaker,
+            "source": source,
+            "event_type": event_type,
+            "raw_text": raw_text,
+            "is_final": is_final,
+            "language": language or runtime.language_mode or "auto",
+            "audio_id": audio_id,
+            "turn_id": turn_id,
+            "response_id": response_id,
+            "metadata": metadata,
+        }
+        runtime.log_queue.put_nowait(payload)
+
+    async def _log_writer_loop(self, runtime: _LiveSessionRuntime) -> None:
+        try:
+            while True:
+                item = await runtime.log_queue.get()
+                try:
+                    if item is _LOG_STOP_SENTINEL:
+                        return
+                    if (
+                        isinstance(item, tuple)
+                        and len(item) == 2
+                        and item[0] is _LOG_FLUSH_SENTINEL
+                    ):
+                        ack = item[1]
+                        if isinstance(ack, asyncio.Future) and not ack.done():
+                            ack.set_result(None)
+                        continue
+                    if isinstance(item, dict):
+                        try:
+                            await asyncio.to_thread(
+                                self.transcript_logs.append_log,
+                                **item,
+                            )
+                        except Exception as exc:
+                            safe_msg = redact_secrets(
+                                f"Live WS transcript log write error: {exc}",
+                                runtime.extra_secrets,
+                            )
+                            logger.warning("%s", safe_msg)
+                finally:
+                    runtime.log_queue.task_done()
+        finally:
+            while not runtime.log_queue.empty():
+                try:
+                    leftover = runtime.log_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                try:
+                    if (
+                        isinstance(leftover, tuple)
+                        and len(leftover) == 2
+                        and leftover[0] is _LOG_FLUSH_SENTINEL
+                    ):
+                        ack = leftover[1]
+                        if isinstance(ack, asyncio.Future) and not ack.done():
+                            ack.set_result(None)
+                finally:
+                    runtime.log_queue.task_done()
+
+    async def _stop_log_worker(
+        self, runtime: _LiveSessionRuntime, *, timeout: float = 2.0
+    ) -> None:
+        worker = runtime.log_worker_task
+        if worker is None:
+            runtime.log_worker_stopped = True
+            return
+        runtime.log_worker_stopped = True
+        if not worker.done():
+            runtime.log_queue.put_nowait(_LOG_STOP_SENTINEL)
+            try:
+                await asyncio.wait_for(worker, timeout=max(0.05, float(timeout)))
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Timed out stopping live log worker for session %s",
+                    runtime.session_id,
+                )
+                worker.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await worker
+        runtime.log_worker_task = None
 
     def _register_handle(
         self, session_id: str, handle: _ActiveConnectionHandle
@@ -731,6 +864,7 @@ class LiveSessionService:
             return False
 
         async with runtime.commit_lock:
+            await runtime.flush_logs(timeout=2.0)
             try:
                 turn_pair = await asyncio.to_thread(
                     self.biographer.commit_live_turn,
@@ -770,6 +904,7 @@ class LiveSessionService:
                 )
                 return False
 
+            await runtime.flush_logs(timeout=2.0)
             await self._send_json(
                 runtime.websocket,
                 build_turn_committed_event(turn_pair.model_dump(mode="json")),
@@ -808,6 +943,23 @@ class LiveSessionService:
             ):
                 return
             spec.delivered_output = True
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="ws.assistant_speak",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text=text,
+                turn_id=turn_id,
+                response_id=rid,
+                metadata={
+                    "channel": "live_ws",
+                    "provider": runtime.provider,
+                    "affect_tag": affect_tag,
+                    "commit_on_finish": bool(spec.commit_on_finish),
+                },
+            )
 
             await self._send_json(
                 runtime.websocket,
@@ -941,6 +1093,17 @@ class LiveSessionService:
         if not clean:
             return
         runtime.pending_user.append_text(clean, "transcribed")
+        if emit_done:
+            self._enqueue_ws_log(
+                runtime,
+                speaker="user",
+                source=runtime.provider,
+                event_type="user.transcript.done",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text=clean,
+                metadata={"channel": "live_ws", "provider": runtime.provider},
+            )
         if emit_done and not runtime.disconnected:
             await self._send_json(
                 runtime.websocket,
@@ -983,6 +1146,7 @@ class LiveSessionService:
                 return
 
         interrupted_rid: str | None = None
+        logged_interrupt = False
 
         if spec is not None:
             interrupted_rid = spec.response_id
@@ -995,7 +1159,43 @@ class LiveSessionService:
             if runtime.active_playback is spec:
                 runtime.active_playback = None
 
+            unsaved_local_text = (
+                self.language.normalize_nfc(spec.assistant_text).strip()
+                if spec.delivered_output
+                else ""
+            )
+            will_commit_local = bool(
+                commit_interrupted
+                and spec.commit_on_finish
+                and not spec.committed
+                and spec.delivered_output
+                and runtime.session_status == "active"
+                and not runtime.disconnected
+            )
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="ws.assistant_interrupted",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text=unsaved_local_text,
+                response_id=interrupted_rid,
+                metadata={
+                    "channel": "live_ws",
+                    "reason": reason,
+                    "response_id": interrupted_rid,
+                    "unsaved_assistant_text": unsaved_local_text,
+                    "commit_interrupted": bool(commit_interrupted),
+                    "will_commit": will_commit_local,
+                    "delivered_output": bool(spec.delivered_output),
+                    "commit_on_finish": bool(spec.commit_on_finish),
+                },
+            )
+            logged_interrupt = True
+
             if emit_interrupted and not runtime.disconnected:
+                await runtime.flush_logs(timeout=2.0)
                 await self._send_json(
                     runtime.websocket,
                     build_assistant_interrupted_event(
@@ -1005,14 +1205,7 @@ class LiveSessionService:
                     runtime=runtime,
                 )
 
-            if (
-                commit_interrupted
-                and spec.commit_on_finish
-                and not spec.committed
-                and spec.delivered_output
-                and runtime.session_status == "active"
-                and not runtime.disconnected
-            ):
+            if will_commit_local:
                 spec.committed = True
                 await self._commit_turn_safe(
                     runtime,
@@ -1039,7 +1232,37 @@ class LiveSessionService:
                     )
                     logger.warning("OpenAI cancel_response failed: %s", safe_msg)
 
+            partial_text = self.language.normalize_nfc(
+                runtime.cloud_assistant_transcript_buf
+            ).strip()
+            will_commit_cloud = bool(
+                partial_text
+                and commit_interrupted
+                and runtime.session_status == "active"
+                and not runtime.disconnected
+            )
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="ws.assistant_interrupted",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text=partial_text,
+                response_id=cloud_rid,
+                metadata={
+                    "channel": "live_ws",
+                    "reason": reason,
+                    "response_id": cloud_rid,
+                    "unsaved_assistant_text": partial_text,
+                    "commit_interrupted": bool(commit_interrupted),
+                    "will_commit": will_commit_cloud,
+                },
+            )
+            logged_interrupt = True
+
             if emit_interrupted and not runtime.disconnected:
+                await runtime.flush_logs(timeout=2.0)
                 await self._send_json(
                     runtime.websocket,
                     build_assistant_interrupted_event(
@@ -1050,11 +1273,10 @@ class LiveSessionService:
                 )
 
             await self._flush_cloud_user_transcript(runtime)
-            partial_text = runtime.cloud_assistant_transcript_buf.strip()
             if partial_text:
                 runtime.committed_cloud_response_ids.add(cloud_rid)
                 runtime.cloud_assistant_transcript_buf = ""
-                if commit_interrupted and runtime.session_status == "active" and not runtime.disconnected:
+                if will_commit_cloud:
                     u_text = runtime.pending_user.text
                     u_audio = runtime.pending_user.audio_id
                     u_status = runtime.pending_user.transcript_status
@@ -1086,7 +1308,27 @@ class LiveSessionService:
                         f"Upstream cancel error: {exc}", runtime.extra_secrets
                     )
                     logger.warning("OpenAI cancel_response failed: %s", safe_msg)
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="ws.assistant_interrupted",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text="",
+                response_id=target_rid,
+                metadata={
+                    "channel": "live_ws",
+                    "reason": reason,
+                    "response_id": target_rid,
+                    "unsaved_assistant_text": "",
+                    "commit_interrupted": bool(commit_interrupted),
+                    "active_response": False,
+                },
+            )
+            logged_interrupt = True
             if emit_interrupted and not runtime.disconnected:
+                await runtime.flush_logs(timeout=2.0)
                 await self._send_json(
                     runtime.websocket,
                     build_assistant_interrupted_event(
@@ -1095,6 +1337,27 @@ class LiveSessionService:
                     ),
                     runtime=runtime,
                 )
+
+        if not logged_interrupt and emit_interrupted:
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="ws.assistant_interrupted",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text="",
+                response_id=runtime.latest_response_id,
+                metadata={
+                    "channel": "live_ws",
+                    "reason": reason,
+                    "response_id": runtime.latest_response_id,
+                    "unsaved_assistant_text": "",
+                    "commit_interrupted": bool(commit_interrupted),
+                    "active_response": False,
+                },
+            )
+            await runtime.flush_logs(timeout=2.0)
 
         if emit_listening and runtime.session_status == "active" and not runtime.disconnected:
             await self._send_json(
@@ -1280,6 +1543,24 @@ class LiveSessionService:
                     reason="speech_started",
                     commit_interrupted=True,
                 )
+            else:
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="assistant",
+                    source=runtime.provider,
+                    event_type="ws.assistant_interrupted",
+                    is_final=True,
+                    language=runtime.language_mode,
+                    raw_text="",
+                    response_id=runtime.latest_response_id,
+                    metadata={
+                        "channel": "live_ws",
+                        "reason": "speech_started",
+                        "response_id": runtime.latest_response_id,
+                        "unsaved_assistant_text": "",
+                        "active_response": False,
+                    },
+                )
             return
 
         if ev_type == "response.created":
@@ -1289,6 +1570,17 @@ class LiveSessionService:
             runtime.active_cloud_response_id = rid
             runtime.cloud_assistant_transcript_buf = ""
             runtime.cloud_sent_audio_delta = False
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="ws.assistant_speak",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text="",
+                response_id=rid,
+                metadata={"channel": "live_ws", "provider": runtime.provider},
+            )
             await self._send_json(
                 runtime.websocket,
                 build_live_state_event("assistant_speaking", response_id=rid),
@@ -1302,6 +1594,16 @@ class LiveSessionService:
             delta = str(ev.get("text") or "")
             if delta:
                 runtime.cloud_user_transcript_buf += delta
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="user",
+                    source=runtime.provider,
+                    event_type="user.transcript.delta",
+                    is_final=False,
+                    language=runtime.language_mode,
+                    raw_text=delta,
+                    metadata={"channel": "live_ws", "provider": runtime.provider},
+                )
                 await self._send_json(
                     runtime.websocket,
                     build_user_transcript_event(text=delta, is_final=False),
@@ -1316,6 +1618,16 @@ class LiveSessionService:
             runtime.cloud_user_transcript_buf = ""
             if final_text:
                 runtime.pending_user.append_text(final_text, "transcribed")
+            self._enqueue_ws_log(
+                runtime,
+                speaker="user",
+                source=runtime.provider,
+                event_type="user.transcript.done",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text=final_text,
+                metadata={"channel": "live_ws", "provider": runtime.provider},
+            )
             await self._send_json(
                 runtime.websocket,
                 build_user_transcript_event(text=final_text, is_final=True),
@@ -1332,12 +1644,24 @@ class LiveSessionService:
             was_new = runtime.active_cloud_response_id is None
             rid = self._ensure_active_cloud_response_id(runtime)
             if was_new:
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="assistant",
+                    source=runtime.provider,
+                    event_type="ws.assistant_speak",
+                    is_final=True,
+                    language=runtime.language_mode,
+                    raw_text="",
+                    response_id=rid,
+                    metadata={"channel": "live_ws", "provider": runtime.provider},
+                )
                 await self._send_json(
                     runtime.websocket,
                     build_live_state_event("assistant_speaking", response_id=rid),
                     runtime=runtime,
                 )
             runtime.cloud_sent_audio_delta = True
+            # INV-7: NEVER log raw PCM or audio.delta frames to transcript_logs
             await self._send_json(
                 runtime.websocket,
                 build_audio_output_delta_event(
@@ -1360,12 +1684,34 @@ class LiveSessionService:
             was_new = runtime.active_cloud_response_id is None
             rid = self._ensure_active_cloud_response_id(runtime)
             if was_new:
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="assistant",
+                    source=runtime.provider,
+                    event_type="ws.assistant_speak",
+                    is_final=True,
+                    language=runtime.language_mode,
+                    raw_text="",
+                    response_id=rid,
+                    metadata={"channel": "live_ws", "provider": runtime.provider},
+                )
                 await self._send_json(
                     runtime.websocket,
                     build_live_state_event("assistant_speaking", response_id=rid),
                     runtime=runtime,
                 )
             runtime.cloud_assistant_transcript_buf += delta
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="assistant.transcript.delta",
+                is_final=False,
+                language=runtime.language_mode,
+                raw_text=delta,
+                response_id=rid,
+                metadata={"channel": "live_ws", "provider": runtime.provider},
+            )
             await self._send_json(
                 runtime.websocket,
                 build_assistant_transcript_event(
@@ -1388,12 +1734,34 @@ class LiveSessionService:
             was_new = runtime.active_cloud_response_id is None
             rid = self._ensure_active_cloud_response_id(runtime)
             if was_new:
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="assistant",
+                    source=runtime.provider,
+                    event_type="ws.assistant_speak",
+                    is_final=True,
+                    language=runtime.language_mode,
+                    raw_text=full_text,
+                    response_id=rid,
+                    metadata={"channel": "live_ws", "provider": runtime.provider},
+                )
                 await self._send_json(
                     runtime.websocket,
                     build_live_state_event("assistant_speaking", response_id=rid),
                     runtime=runtime,
                 )
             runtime.cloud_assistant_transcript_buf = full_text
+            self._enqueue_ws_log(
+                runtime,
+                speaker="assistant",
+                source=runtime.provider,
+                event_type="assistant.transcript.done",
+                is_final=True,
+                language=runtime.language_mode,
+                raw_text=full_text,
+                response_id=rid,
+                metadata={"channel": "live_ws", "provider": runtime.provider},
+            )
             await self._send_json(
                 runtime.websocket,
                 build_assistant_transcript_event(
@@ -1412,9 +1780,30 @@ class LiveSessionService:
             already_cancelled = (
                 cancelled_id is not None and cancelled_id in runtime.cancelled_response_ids
             )
+            partial_text = self.language.normalize_nfc(
+                runtime.cloud_assistant_transcript_buf
+            ).strip()
+            if not already_cancelled:
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="assistant",
+                    source=runtime.provider,
+                    event_type="ws.assistant_interrupted",
+                    is_final=True,
+                    language=runtime.language_mode,
+                    raw_text=partial_text,
+                    response_id=cancelled_id,
+                    metadata={
+                        "channel": "live_ws",
+                        "reason": "upstream_interrupted",
+                        "response_id": cancelled_id,
+                        "unsaved_assistant_text": partial_text,
+                    },
+                )
             if cancelled_id is not None:
                 runtime.record_cancelled_response(cancelled_id)
-                if not already_cancelled:
+                if not already_cancelled and not runtime.disconnected:
+                    await runtime.flush_logs(timeout=2.0)
                     await self._send_json(
                         runtime.websocket,
                         build_assistant_interrupted_event(
@@ -1425,9 +1814,6 @@ class LiveSessionService:
                     )
 
             await self._flush_cloud_user_transcript(runtime)
-            partial_text = self.language.normalize_nfc(
-                runtime.cloud_assistant_transcript_buf
-            ).strip()
             runtime.cloud_assistant_transcript_buf = ""
             runtime.cloud_sent_audio_delta = False
 
@@ -1484,6 +1870,17 @@ class LiveSessionService:
                 and isinstance(runtime.adapter, GeminiLiveAdapter)
                 and assistant_text
             ):
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="assistant",
+                    source=runtime.provider,
+                    event_type="assistant.transcript.done",
+                    is_final=True,
+                    language=runtime.language_mode,
+                    raw_text=assistant_text,
+                    response_id=rid,
+                    metadata={"channel": "live_ws", "provider": runtime.provider},
+                )
                 await self._send_json(
                     runtime.websocket,
                     build_assistant_transcript_event(
@@ -1590,6 +1987,17 @@ class LiveSessionService:
 
         if payload.language_mode is not None:
             runtime.language_mode = payload.language_mode
+
+        self._enqueue_ws_log(
+            runtime,
+            speaker="user",
+            source="live_ws",
+            event_type="ws.text_input",
+            is_final=True,
+            language=runtime.language_mode,
+            raw_text=clean_text,
+            metadata={"channel": "live_ws", "provider": runtime.provider},
+        )
 
         # Interrupt any active output before handling new text turn
         if runtime.active_playback is not None or runtime.active_cloud_response_id is not None:
@@ -1728,6 +2136,21 @@ class LiveSessionService:
                 transcript_status: TranscriptStatus = (
                     "user_edited" if hint_text else "browser_caption"
                 )
+                self._enqueue_ws_log(
+                    runtime,
+                    speaker="user",
+                    source="live_ws",
+                    event_type="ws.input_commit",
+                    is_final=True,
+                    language=runtime.language_mode,
+                    raw_text=user_text,
+                    audio_id=None,
+                    metadata={
+                        "channel": "live_ws",
+                        "duration_ms": duration_ms,
+                        "transcript_status": transcript_status,
+                    },
+                )
                 await self._send_json(
                     runtime.websocket,
                     build_user_transcript_event(text=user_text, is_final=True),
@@ -1765,6 +2188,21 @@ class LiveSessionService:
                     transcript_status = (
                         "user_edited" if hint_text else "browser_caption"
                     )
+                    self._enqueue_ws_log(
+                        runtime,
+                        speaker="user",
+                        source="live_ws",
+                        event_type="ws.input_commit",
+                        is_final=True,
+                        language=runtime.language_mode,
+                        raw_text=user_text,
+                        audio_id=audio_id,
+                        metadata={
+                            "channel": "live_ws",
+                            "duration_ms": duration_ms,
+                            "transcript_status": transcript_status,
+                        },
+                    )
                     await self._send_json(
                         runtime.websocket,
                         build_user_transcript_event(text=user_text, is_final=True),
@@ -1773,6 +2211,21 @@ class LiveSessionService:
                 else:
                     # INV-8: Honest transcript_status='none' when no caption exists
                     transcript_status = "none"
+                    self._enqueue_ws_log(
+                        runtime,
+                        speaker="user",
+                        source="live_ws",
+                        event_type="ws.input_commit",
+                        is_final=True,
+                        language=runtime.language_mode,
+                        raw_text="",
+                        audio_id=audio_id,
+                        metadata={
+                            "channel": "live_ws",
+                            "duration_ms": duration_ms,
+                            "transcript_status": "none",
+                        },
+                    )
 
             if runtime.active_playback is not None:
                 await self._cancel_active_playback(
@@ -1823,6 +2276,26 @@ class LiveSessionService:
             return
 
         # Cloud mode input.commit: record optional browser/hint caption only if no cloud STT overwrote it
+        cloud_status: TranscriptStatus = (
+            "browser_caption"
+            if (user_text and not runtime.pending_user.text)
+            else runtime.pending_user.transcript_status
+        )
+        self._enqueue_ws_log(
+            runtime,
+            speaker="user",
+            source=runtime.provider,
+            event_type="ws.input_commit",
+            is_final=True,
+            language=runtime.language_mode,
+            raw_text=user_text,
+            audio_id=None,
+            metadata={
+                "channel": "live_ws",
+                "duration_ms": duration_ms,
+                "transcript_status": cloud_status,
+            },
+        )
         if user_text and not runtime.pending_user.text:
             runtime.pending_user.append_text(user_text, "browser_caption")
 
@@ -1871,6 +2344,7 @@ class LiveSessionService:
         if "reason" in payload.model_fields_set:
             req_kwargs["reason"] = payload.reason
 
+        await runtime.flush_logs(timeout=2.0)
         try:
             pause_out = await asyncio.to_thread(
                 self.biographer.pause_session,
@@ -1888,6 +2362,7 @@ class LiveSessionService:
             )
             return
 
+        await runtime.flush_logs(timeout=2.0)
         await self._send_json(
             runtime.websocket,
             build_session_paused_event(pause_out.model_dump(mode="json")),
@@ -2008,6 +2483,7 @@ class LiveSessionService:
             commit_interrupted=False,
             emit_listening=False,
         )
+        await runtime.flush_logs(timeout=2.0)
         await self._send_json(
             runtime.websocket,
             build_session_paused_event(pause_out.model_dump(mode="json")),
@@ -2301,6 +2777,8 @@ class LiveSessionService:
             system_instructions=system_instructions,
         )
 
+        runtime.log_worker_task = asyncio.create_task(self._log_writer_loop(runtime))
+
         def _on_external_pause(pause_out: SessionPauseOut) -> None:
             runtime.session_status = "paused"
             runtime.pcm_buffer.clear()
@@ -2589,6 +3067,20 @@ class LiveSessionService:
                                 runtime.interim_caption = ""
                             else:
                                 runtime.interim_caption = clean_cap
+                            self._enqueue_ws_log(
+                                runtime,
+                                speaker="user",
+                                source="browser_stt",
+                                event_type=(
+                                    "ws.user_caption_final"
+                                    if ev.is_final
+                                    else "ws.user_caption_interim"
+                                ),
+                                is_final=bool(ev.is_final),
+                                language=runtime.language_mode,
+                                raw_text=clean_cap,
+                                metadata={"channel": "live_ws"},
+                            )
                     elif isinstance(ev, LiveTextInputPayload):
                         await self._handle_client_text_input(runtime, ev)
                     elif isinstance(ev, LiveInputCommitPayload):
@@ -2644,6 +3136,8 @@ class LiveSessionService:
         finally:
             self._unregister_handle(session_id, handle)
             runtime.disconnected = True
+            with suppress(asyncio.CancelledError):
+                await runtime.flush_logs(timeout=2.0)
             if runtime.active_playback is not None and runtime.active_playback.task is not None:
                 if not runtime.active_playback.task.done():
                     runtime.active_playback.task.cancel()
@@ -2668,3 +3162,5 @@ class LiveSessionService:
                 except Exception:
                     pass
                 runtime.upstream_conn = None
+            with suppress(asyncio.CancelledError):
+                await self._stop_log_worker(runtime, timeout=2.0)

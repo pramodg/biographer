@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import sqlite3
@@ -33,6 +34,7 @@ from app.schemas.api import (
     SessionPauseRequest,
     SessionResumeOut,
     SessionResumeRequest,
+    TranscriptLogOut,
     TranscriptStatus,
     TurnCreate,
     TurnOut,
@@ -44,7 +46,9 @@ from app.services.interfaces import (
     LLMProviderClientProtocol,
     MemoryServiceProtocol,
     StoreProtocol,
+    TranscriptLogServiceProtocol,
 )
+from app.services.transcript_logs import TranscriptLogService
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _DEVANAGARI_WORD_RE = re.compile(r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+")
@@ -1203,6 +1207,7 @@ class BiographerEngine:
         language: LanguageServiceProtocol,
         llm_client: LLMProviderClientProtocol,
         memory: MemoryServiceProtocol,
+        transcript_logs: TranscriptLogServiceProtocol | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -1210,8 +1215,175 @@ class BiographerEngine:
         self.language = language
         self.llm_client = llm_client
         self.memory = memory
+        self.transcript_logs: TranscriptLogServiceProtocol = (
+            transcript_logs
+            if transcript_logs is not None
+            else TranscriptLogService(config=config, language=language)
+        )
         self._local_engine = LocalBiographerEngine(language=language)
         self.lock_registry = SessionLockRegistry()
+
+    def _supports_extract_provenance_kwargs(self) -> bool:
+        try:
+            sig = inspect.signature(self.memory.extract_and_upsert)
+        except (TypeError, ValueError):
+            return False
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return True
+        return {
+            "turn_id",
+            "transcript_log_id",
+            "source_quote",
+            "source_timestamp",
+            "source_timestamp_ms",
+        }.issubset(params.keys())
+
+    def _attach_memory_provenance(
+        self,
+        *,
+        profile_id: str,
+        session_id: str,
+        memories: list[MemoryItemOut],
+        turn_id: str,
+        transcript_log_id: str,
+        audio_id: str | None,
+        source_quote: str,
+        source_timestamp: str,
+        source_timestamp_ms: int,
+    ) -> None:
+        clean_quote = redact_secrets(source_quote[:280])
+        targets: list[tuple[str, str]] = []
+        seen_mem_ids: set[str] = set()
+        for mem in memories:
+            if mem.id not in seen_mem_ids:
+                seen_mem_ids.add(mem.id)
+                targets.append((mem.id, mem.label[:160]))
+
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    unlinked_rows = conn.execute(
+                        """
+                        SELECT DISTINCT target_id, target_excerpt
+                        FROM provenance_links
+                        WHERE profile_id = ?
+                          AND target_type = 'memory_item'
+                          AND session_id = ?
+                          AND turn_id IS NULL
+                          AND transcript_log_id IS NULL
+                          AND source_quote = ?
+                        """,
+                        (profile_id, session_id, clean_quote),
+                    ).fetchall()
+                    for row in unlinked_rows:
+                        tid = str(row["target_id"])
+                        if tid not in seen_mem_ids:
+                            seen_mem_ids.add(tid)
+                            targets.append((tid, str(row["target_excerpt"] or "")[:160]))
+
+                    if not targets:
+                        return
+
+                    for target_id, target_excerpt in targets:
+                        existing = conn.execute(
+                            """
+                            SELECT 1
+                            FROM provenance_links
+                            WHERE profile_id = ?
+                              AND target_type = 'memory_item'
+                              AND target_id = ?
+                              AND session_id = ?
+                              AND turn_id = ?
+                              AND transcript_log_id = ?
+                            LIMIT 1
+                            """,
+                            (profile_id, target_id, session_id, turn_id, transcript_log_id),
+                        ).fetchone()
+                        conn.execute(
+                            """
+                            DELETE FROM provenance_links
+                            WHERE profile_id = ?
+                              AND target_type = 'memory_item'
+                              AND target_id = ?
+                              AND session_id = ?
+                              AND turn_id IS NULL
+                              AND transcript_log_id IS NULL
+                              AND source_quote = ?
+                            """,
+                            (profile_id, target_id, session_id, clean_quote),
+                        )
+                        if existing is not None:
+                            continue
+                        batch.stage_provenance_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            target_type="memory_item",
+                            target_id=target_id,
+                            source_kind="turn",
+                            target_excerpt=target_excerpt,
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            transcript_log_id=transcript_log_id,
+                            audio_id=audio_id,
+                            source_quote=clean_quote,
+                            source_timestamp=source_timestamp,
+                            source_timestamp_ms=source_timestamp_ms,
+                        )
+            batch.flush_after_commit()
+
+    def _extract_memories_with_provenance(
+        self,
+        *,
+        profile_id: str,
+        session_id: str,
+        text: str,
+        affect_tag: AffectTag,
+        turn_id: str | None = None,
+        transcript_log_id: str | None = None,
+        audio_id: str | None = None,
+        source_quote: str | None = None,
+        source_timestamp: str | None = None,
+        source_timestamp_ms: int | None = None,
+    ) -> list[MemoryItemOut]:
+        quote = (source_quote if source_quote is not None else text)[:280]
+        if self._supports_extract_provenance_kwargs():
+            return self.memory.extract_and_upsert(
+                profile_id,
+                session_id,
+                text,
+                affect_tag,
+                turn_id=turn_id,
+                transcript_log_id=transcript_log_id,
+                source_quote=quote,
+                source_timestamp=source_timestamp,
+                source_timestamp_ms=source_timestamp_ms,
+            )
+        extracted = self.memory.extract_and_upsert(
+            profile_id,
+            session_id,
+            text,
+            affect_tag,
+        )
+        if (
+            extracted
+            and turn_id is not None
+            and transcript_log_id is not None
+            and source_timestamp is not None
+            and source_timestamp_ms is not None
+        ):
+            self._attach_memory_provenance(
+                profile_id=profile_id,
+                session_id=session_id,
+                memories=extracted,
+                turn_id=turn_id,
+                transcript_log_id=transcript_log_id,
+                audio_id=audio_id,
+                source_quote=quote,
+                source_timestamp=source_timestamp,
+                source_timestamp_ms=source_timestamp_ms,
+            )
+        return extracted
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionOut:
@@ -1494,107 +1666,142 @@ class BiographerEngine:
         now = _utc_now()
 
         try:
-            with closing(get_connection(self.config.db_path)) as conn:
-                with begin_immediate(conn):
-                    max_row = conn.execute(
-                        "SELECT COALESCE(MAX(session_number), 0) AS max_num FROM sessions WHERE profile_id = ?",
-                        (profile_id,),
-                    ).fetchone()
-                    actual_session_number = max(
-                        plan.session_number,
-                        int(max_row["max_num"]) + 1 if max_row else 1,
-                    )
-                    if clean_title:
-                        final_title = clean_title
-                    elif focus_chapter is not None:
-                        final_title = (
-                            f"अध्याय चर्चा: {focus_chapter['title']}"
-                            if language_mode == "hindi"
-                            else f"Explore: {focus_chapter['title']}"
+            with self.transcript_logs.profile_write_guard(profile_id) as batch:
+                with closing(get_connection(self.config.db_path)) as conn:
+                    with begin_immediate(conn):
+                        max_row = conn.execute(
+                            "SELECT COALESCE(MAX(session_number), 0) AS max_num FROM sessions WHERE profile_id = ?",
+                            (profile_id,),
+                        ).fetchone()
+                        actual_session_number = max(
+                            plan.session_number,
+                            int(max_row["max_num"]) + 1 if max_row else 1,
                         )
-                    else:
-                        final_title = (
-                            f"सत्र {actual_session_number}"
-                            if language_mode == "hindi"
-                            else f"Session {actual_session_number}"
-                        )
+                        if clean_title:
+                            final_title = clean_title
+                        elif focus_chapter is not None:
+                            final_title = (
+                                f"अध्याय चर्चा: {focus_chapter['title']}"
+                                if language_mode == "hindi"
+                                else f"Explore: {focus_chapter['title']}"
+                            )
+                        else:
+                            final_title = (
+                                f"सत्र {actual_session_number}"
+                                if language_mode == "hindi"
+                                else f"Session {actual_session_number}"
+                            )
 
-                    conn.execute(
-                        """
-                        INSERT INTO sessions (
-                            id, profile_id, session_number, title, language_mode,
-                            session_goal, opening_hook, target_thread_ids_json,
-                            status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
-                        """,
-                        (
-                            session_id,
-                            profile_id,
-                            actual_session_number,
-                            final_title,
-                            language_mode,
-                            session_goal,
-                            opening_hook,
-                            json.dumps(target_thread_ids),
-                            now,
-                            now,
-                        ),
-                    )
-
-                    # Guardrail 1: Lead-only tracking — set last_prompted_session_id ONLY on lead target
-                    greeting_affect: AffectTag = "nostalgia_warm"
-                    if target_thread_ids and focus_chapter is None and focus_annotation is None:
-                        lead_id = target_thread_ids[0]
                         conn.execute(
                             """
-                            UPDATE memory_items
-                            SET last_prompted_session_id = ?, updated_at = ?
-                            WHERE id = ? AND profile_id = ?
+                            INSERT INTO sessions (
+                                id, profile_id, session_number, title, language_mode,
+                                session_goal, opening_hook, target_thread_ids_json,
+                                status, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                             """,
-                            (session_id, now, lead_id, profile_id),
+                            (
+                                session_id,
+                                profile_id,
+                                actual_session_number,
+                                final_title,
+                                language_mode,
+                                session_goal,
+                                opening_hook,
+                                json.dumps(target_thread_ids),
+                                now,
+                                now,
+                            ),
                         )
-                        lead_row = conn.execute(
-                            "SELECT emotional_valence FROM memory_items WHERE id = ? AND profile_id = ?",
-                            (lead_id, profile_id),
-                        ).fetchone()
-                        if lead_row is not None and lead_row["emotional_valence"] in (
-                            "tender_grief",
-                            "grief_loss",
-                        ):
-                            greeting_affect = "grief_loss"
 
-                    greeting_script = self.language.detect_script_mode(
-                        opening_hook, language_mode
-                    )
-                    greeting_tts = self.language.build_tts_hints(
-                        opening_hook, greeting_script, greeting_affect
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO turns (
-                            id, session_id, profile_id, turn_index, role, text,
-                            script_mode, affect_tag, audio_id, transcript_status,
-                            engine_used, provider, model, tts_hints_json, created_at
-                        ) VALUES (?, ?, ?, 0, 'assistant', ?, ?, ?, NULL, 'none', 'local', 'local', ?, ?, ?)
-                        """,
-                        (
-                            greeting_turn_id,
-                            session_id,
-                            profile_id,
-                            opening_hook,
-                            greeting_script,
-                            greeting_affect,
-                            DEFAULT_PROVIDER_MODELS["local"],
-                            json.dumps(greeting_tts),
-                            now,
-                        ),
-                    )
-                    created = conn.execute(
-                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
-                        (session_id, profile_id),
-                    ).fetchone()
-                    assert created is not None
-                    return self._row_to_session(created)
+                        # Guardrail 1: Lead-only tracking — set last_prompted_session_id ONLY on lead target
+                        greeting_affect: AffectTag = "nostalgia_warm"
+                        if target_thread_ids and focus_chapter is None and focus_annotation is None:
+                            lead_id = target_thread_ids[0]
+                            conn.execute(
+                                """
+                                UPDATE memory_items
+                                SET last_prompted_session_id = ?, updated_at = ?
+                                WHERE id = ? AND profile_id = ?
+                                """,
+                                (session_id, now, lead_id, profile_id),
+                            )
+                            lead_row = conn.execute(
+                                "SELECT emotional_valence FROM memory_items WHERE id = ? AND profile_id = ?",
+                                (lead_id, profile_id),
+                            ).fetchone()
+                            if lead_row is not None and lead_row["emotional_valence"] in (
+                                "tender_grief",
+                                "grief_loss",
+                            ):
+                                greeting_affect = "grief_loss"
+
+                        greeting_script = self.language.detect_script_mode(
+                            opening_hook, language_mode
+                        )
+                        greeting_tts = self.language.build_tts_hints(
+                            opening_hook, greeting_script, greeting_affect
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO turns (
+                                id, session_id, profile_id, turn_index, role, text,
+                                script_mode, affect_tag, audio_id, transcript_status,
+                                engine_used, provider, model, tts_hints_json, created_at
+                            ) VALUES (?, ?, ?, 0, 'assistant', ?, ?, ?, NULL, 'none', 'local', 'local', ?, ?, ?)
+                            """,
+                            (
+                                greeting_turn_id,
+                                session_id,
+                                profile_id,
+                                opening_hook,
+                                greeting_script,
+                                greeting_affect,
+                                DEFAULT_PROVIDER_MODELS["local"],
+                                json.dumps(greeting_tts),
+                                now,
+                            ),
+                        )
+
+                        greeting_meta: dict[str, Any] = {
+                            "session_number": actual_session_number,
+                            "language_mode": language_mode,
+                            "affect_tag": greeting_affect,
+                            "turn_index": 0,
+                        }
+                        if payload.focus_chapter_id:
+                            greeting_meta["focus_chapter_id"] = payload.focus_chapter_id
+                        elif focus_chapter is not None:
+                            greeting_meta["focus_chapter_id"] = focus_chapter["id"]
+                        if payload.focus_annotation_id:
+                            greeting_meta["focus_annotation_id"] = payload.focus_annotation_id
+
+                        batch.stage_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            session_id=session_id,
+                            chapter_id=focus_chapter["id"] if focus_chapter is not None else None,
+                            speaker="assistant",
+                            source="local",
+                            event_type="session.greeting",
+                            is_final=True,
+                            language=language_mode,
+                            raw_text=opening_hook,
+                            turn_id=greeting_turn_id,
+                            annotation_id=(
+                                focus_annotation["id"] if focus_annotation is not None else None
+                            ),
+                            metadata=greeting_meta,
+                            created_at=now,
+                        )
+                        created = conn.execute(
+                            "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                            (session_id, profile_id),
+                        ).fetchone()
+                        assert created is not None
+                        session_out = self._row_to_session(created)
+                batch.flush_after_commit()
+                return session_out
         except sqlite3.IntegrityError as exc:
             raise BiographerAppError(
                 409,
@@ -1851,6 +2058,201 @@ class BiographerEngine:
             f"Session '{session_id}' is paused. Resume before adding turns.",
         )
 
+    def _insert_turn_pair_and_logs_locked(
+        self,
+        *,
+        session_id: str,
+        profile_id: str,
+        user_text: str,
+        user_script_mode: str,
+        user_affect: AffectTag,
+        audio_id: str | None,
+        transcript_status: TranscriptStatus,
+        user_tts: dict[str, Any],
+        assistant_text: str,
+        assistant_script_mode: str,
+        assistant_affect: AffectTag,
+        assistant_tts: dict[str, Any],
+        engine_used: str,
+        provider: ProviderName,
+        model: str | None,
+        requested_language: str = "auto",
+        stt_transcript_text: str | None = None,
+        assistant_interrupted: bool = False,
+        channel: str = "rest",
+    ) -> tuple[TurnOut, TurnOut, TranscriptLogOut]:
+        now = _utc_now()
+        user_turn_id = str(uuid.uuid4())
+        assistant_turn_id = str(uuid.uuid4())
+
+        try:
+            with self.transcript_logs.profile_write_guard(profile_id) as batch:
+                with closing(get_connection(self.config.db_path)) as conn:
+                    with begin_immediate(conn):
+                        fresh_sess = conn.execute(
+                            "SELECT profile_id, status FROM sessions WHERE id = ?",
+                            (session_id,),
+                        ).fetchone()
+                        if fresh_sess is None or fresh_sess["profile_id"] != profile_id:
+                            raise BiographerAppError(
+                                404,
+                                "SESSION_NOT_FOUND",
+                                f"Session '{session_id}' was not found.",
+                            )
+                        if fresh_sess["status"] != "active":
+                            raise self._session_not_active_error(
+                                str(fresh_sess["status"]), session_id
+                            )
+
+                        max_row = conn.execute(
+                            "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
+                            (session_id,),
+                        ).fetchone()
+                        next_idx = int(max_row["max_idx"]) + 1 if max_row is not None else 0
+                        user_idx = next_idx
+                        assistant_idx = next_idx + 1
+
+                        conn.execute(
+                            """
+                            INSERT INTO turns (
+                                id, session_id, profile_id, turn_index, role, text,
+                                script_mode, affect_tag, audio_id, transcript_status,
+                                engine_used, provider, model, tts_hints_json, created_at
+                            ) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                user_turn_id,
+                                session_id,
+                                profile_id,
+                                user_idx,
+                                user_text,
+                                user_script_mode,
+                                user_affect,
+                                audio_id,
+                                transcript_status,
+                                engine_used,
+                                provider,
+                                model,
+                                json.dumps(user_tts),
+                                now,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO turns (
+                                id, session_id, profile_id, turn_index, role, text,
+                                script_mode, affect_tag, audio_id, transcript_status,
+                                engine_used, provider, model, tts_hints_json, created_at
+                            ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                assistant_turn_id,
+                                session_id,
+                                profile_id,
+                                assistant_idx,
+                                assistant_text,
+                                assistant_script_mode,
+                                assistant_affect,
+                                engine_used,
+                                provider,
+                                model,
+                                json.dumps(assistant_tts),
+                                now,
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE sessions SET updated_at = ? WHERE id = ? AND profile_id = ?",
+                            (now, session_id, profile_id),
+                        )
+
+                        if stt_transcript_text:
+                            batch.stage_in_tx(
+                                conn,
+                                profile_id=profile_id,
+                                session_id=session_id,
+                                speaker="user",
+                                source=provider,
+                                event_type="turn.user_transcribed",
+                                is_final=True,
+                                language=requested_language,
+                                raw_text=stt_transcript_text,
+                                audio_id=audio_id,
+                                turn_id=user_turn_id,
+                                metadata={
+                                    "status": "succeeded",
+                                    "provider": provider,
+                                    "model": model,
+                                    "channel": channel,
+                                },
+                                created_at=now,
+                            )
+
+                        user_log = batch.stage_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            session_id=session_id,
+                            speaker="user",
+                            source=provider,
+                            event_type="turn.user",
+                            is_final=True,
+                            language=requested_language,
+                            raw_text=user_text,
+                            audio_id=audio_id,
+                            turn_id=user_turn_id,
+                            metadata={
+                                "turn_index": user_idx,
+                                "script_mode": user_script_mode,
+                                "affect_tag": user_affect,
+                                "transcript_status": transcript_status,
+                                "engine_used": engine_used,
+                                "model": model,
+                                "channel": channel,
+                            },
+                            created_at=now,
+                        )
+                        batch.stage_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            session_id=session_id,
+                            speaker="assistant",
+                            source=provider,
+                            event_type="turn.assistant",
+                            is_final=True,
+                            language=requested_language,
+                            raw_text=assistant_text,
+                            turn_id=assistant_turn_id,
+                            metadata={
+                                "turn_index": assistant_idx,
+                                "script_mode": assistant_script_mode,
+                                "affect_tag": assistant_affect,
+                                "engine_used": engine_used,
+                                "model": model,
+                                "assistant_interrupted": bool(assistant_interrupted),
+                                "channel": channel,
+                            },
+                            created_at=now,
+                        )
+
+                        u_row = conn.execute(
+                            "SELECT * FROM turns WHERE id = ?",
+                            (user_turn_id,),
+                        ).fetchone()
+                        a_row = conn.execute(
+                            "SELECT * FROM turns WHERE id = ?",
+                            (assistant_turn_id,),
+                        ).fetchone()
+                        assert u_row is not None and a_row is not None
+                        user_turn_out = self._row_to_turn(u_row)
+                        assistant_turn_out = self._row_to_turn(a_row)
+                batch.flush_after_commit()
+                return user_turn_out, assistant_turn_out, user_log
+        except sqlite3.IntegrityError as exc:
+            raise BiographerAppError(
+                409,
+                "TURN_CONFLICT",
+                "Concurrent turn submission conflict; please retry.",
+            ) from exc
+
     def _insert_turn_pair_locked(
         self,
         *,
@@ -1870,104 +2272,63 @@ class BiographerEngine:
         provider: ProviderName,
         model: str | None,
     ) -> tuple[TurnOut, TurnOut]:
-        now = _utc_now()
-        user_turn_id = str(uuid.uuid4())
-        assistant_turn_id = str(uuid.uuid4())
+        user_turn_out, assistant_turn_out, _user_log = self._insert_turn_pair_and_logs_locked(
+            session_id=session_id,
+            profile_id=profile_id,
+            user_text=user_text,
+            user_script_mode=user_script_mode,
+            user_affect=user_affect,
+            audio_id=audio_id,
+            transcript_status=transcript_status,
+            user_tts=user_tts,
+            assistant_text=assistant_text,
+            assistant_script_mode=assistant_script_mode,
+            assistant_affect=assistant_affect,
+            assistant_tts=assistant_tts,
+            engine_used=engine_used,
+            provider=provider,
+            model=model,
+        )
+        return user_turn_out, assistant_turn_out
 
-        try:
-            with closing(get_connection(self.config.db_path)) as conn:
-                with begin_immediate(conn):
-                    fresh_sess = conn.execute(
-                        "SELECT profile_id, status FROM sessions WHERE id = ?",
-                        (session_id,),
-                    ).fetchone()
-                    if fresh_sess is None or fresh_sess["profile_id"] != profile_id:
-                        raise BiographerAppError(
-                            404,
-                            "SESSION_NOT_FOUND",
-                            f"Session '{session_id}' was not found.",
+    def _record_failed_reply_stt(
+        self,
+        *,
+        profile_id: str,
+        session_id: str,
+        provider: ProviderName,
+        model: str | None,
+        audio_id: str | None,
+        language: str,
+        transcribed_text: str,
+        error_code: str,
+    ) -> None:
+        if not transcribed_text:
+            return
+        with self.lock_registry.acquire(session_id):
+            with self.transcript_logs.profile_write_guard(profile_id) as batch:
+                with closing(get_connection(self.config.db_path)) as conn:
+                    with begin_immediate(conn):
+                        batch.stage_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            session_id=session_id,
+                            speaker="user",
+                            source=provider,
+                            event_type="turn.user_transcribed",
+                            is_final=True,
+                            language=language,
+                            raw_text=transcribed_text,
+                            audio_id=audio_id,
+                            metadata={
+                                "status": "failed_reply",
+                                "error_code": error_code,
+                                "provider": provider,
+                                "model": model,
+                                "channel": "rest",
+                            },
                         )
-                    if fresh_sess["status"] != "active":
-                        raise self._session_not_active_error(
-                            str(fresh_sess["status"]), session_id
-                        )
-
-                    max_row = conn.execute(
-                        "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
-                        (session_id,),
-                    ).fetchone()
-                    next_idx = int(max_row["max_idx"]) + 1 if max_row is not None else 0
-                    user_idx = next_idx
-                    assistant_idx = next_idx + 1
-
-                    conn.execute(
-                        """
-                        INSERT INTO turns (
-                            id, session_id, profile_id, turn_index, role, text,
-                            script_mode, affect_tag, audio_id, transcript_status,
-                            engine_used, provider, model, tts_hints_json, created_at
-                        ) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            user_turn_id,
-                            session_id,
-                            profile_id,
-                            user_idx,
-                            user_text,
-                            user_script_mode,
-                            user_affect,
-                            audio_id,
-                            transcript_status,
-                            engine_used,
-                            provider,
-                            model,
-                            json.dumps(user_tts),
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO turns (
-                            id, session_id, profile_id, turn_index, role, text,
-                            script_mode, affect_tag, audio_id, transcript_status,
-                            engine_used, provider, model, tts_hints_json, created_at
-                        ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            assistant_turn_id,
-                            session_id,
-                            profile_id,
-                            assistant_idx,
-                            assistant_text,
-                            assistant_script_mode,
-                            assistant_affect,
-                            engine_used,
-                            provider,
-                            model,
-                            json.dumps(assistant_tts),
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        "UPDATE sessions SET updated_at = ? WHERE id = ? AND profile_id = ?",
-                        (now, session_id, profile_id),
-                    )
-                    u_row = conn.execute(
-                        "SELECT * FROM turns WHERE id = ?",
-                        (user_turn_id,),
-                    ).fetchone()
-                    a_row = conn.execute(
-                        "SELECT * FROM turns WHERE id = ?",
-                        (assistant_turn_id,),
-                    ).fetchone()
-                    assert u_row is not None and a_row is not None
-                    return self._row_to_turn(u_row), self._row_to_turn(a_row)
-        except sqlite3.IntegrityError as exc:
-            raise BiographerAppError(
-                409,
-                "TURN_CONFLICT",
-                "Concurrent turn submission conflict; please retry.",
-            ) from exc
+                batch.flush_after_commit()
 
     def submit_turn(
         self,
@@ -2167,27 +2528,44 @@ class BiographerEngine:
                 assistant_tts = self.language.build_tts_hints(
                     assistant_text, assistant_script_mode, assistant_affect
                 )
-                user_turn_out, assistant_turn_out = self._insert_turn_pair_locked(
-                    session_id=session_id,
-                    profile_id=session.profile_id,
-                    user_text=effective_user_text,
-                    user_script_mode=user_script_mode,
-                    user_affect=user_affect,
-                    audio_id=audio_id,
-                    transcript_status=effective_transcript_status,
-                    user_tts=user_tts,
-                    assistant_text=assistant_text,
-                    assistant_script_mode=assistant_script_mode,
-                    assistant_affect=assistant_affect,
-                    assistant_tts=assistant_tts,
-                    engine_used=engine_used,
-                    provider=resolved_provider,
-                    model=resolved_model,
+                user_turn_out, assistant_turn_out, user_log = (
+                    self._insert_turn_pair_and_logs_locked(
+                        session_id=session_id,
+                        profile_id=session.profile_id,
+                        user_text=effective_user_text,
+                        user_script_mode=user_script_mode,
+                        user_affect=user_affect,
+                        audio_id=audio_id,
+                        transcript_status=effective_transcript_status,
+                        user_tts=user_tts,
+                        assistant_text=assistant_text,
+                        assistant_script_mode=assistant_script_mode,
+                        assistant_affect=assistant_affect,
+                        assistant_tts=assistant_tts,
+                        engine_used=engine_used,
+                        provider=resolved_provider,
+                        model=resolved_model,
+                        requested_language=requested_lang,
+                        channel="rest",
+                    )
                 )
+                if effective_user_text:
+                    self._attach_memory_provenance(
+                        profile_id=session.profile_id,
+                        session_id=session_id,
+                        memories=extracted_memories,
+                        turn_id=user_turn_out.id,
+                        transcript_log_id=user_log.id,
+                        audio_id=audio_id,
+                        source_quote=effective_user_text[:280],
+                        source_timestamp=user_log.created_at,
+                        source_timestamp_ms=user_log.timestamp_ms,
+                    )
         else:
             assert resolved_api_key is not None
             engine_used = "live_llm"
             memories_snapshot = self.memory.list_memories(session.profile_id)
+            stt_transcript_text: str | None = None
 
             if not raw_user_text and audio_id is not None:
                 assert audio_bytes is not None and audio_mime is not None
@@ -2238,6 +2616,8 @@ class BiographerEngine:
                         ) from exc
                     effective_user_text = self.language.normalize_nfc(tx.text).strip()
                     effective_transcript_status = "transcribed" if effective_user_text else "none"
+                    if effective_user_text:
+                        stt_transcript_text = effective_user_text
                 else:
                     effective_transcript_status = "none"
             else:
@@ -2287,9 +2667,31 @@ class BiographerEngine:
                     audio_mime=send_audio_mime,
                     base_url=resolved_base_url,
                 )
-            except BiographerAppError:
+            except BiographerAppError as exc:
+                if stt_transcript_text:
+                    self._record_failed_reply_stt(
+                        profile_id=session.profile_id,
+                        session_id=session_id,
+                        provider=resolved_provider,
+                        model=resolved_model,
+                        audio_id=audio_id,
+                        language=requested_lang,
+                        transcribed_text=stt_transcript_text,
+                        error_code=exc.code,
+                    )
                 raise
             except Exception as exc:  # pragma: no cover - defensive secret scrub
+                if stt_transcript_text:
+                    self._record_failed_reply_stt(
+                        profile_id=session.profile_id,
+                        session_id=session_id,
+                        provider=resolved_provider,
+                        model=resolved_model,
+                        audio_id=audio_id,
+                        language=requested_lang,
+                        transcribed_text=stt_transcript_text,
+                        error_code="LLM_UPSTREAM_ERROR",
+                    )
                 raise BiographerAppError(
                     502,
                     "LLM_UPSTREAM_ERROR",
@@ -2310,6 +2712,8 @@ class BiographerEngine:
                 effective_transcript_status = (
                     "transcribed" if effective_user_text else "none"
                 )
+                if effective_user_text:
+                    stt_transcript_text = effective_user_text
                 user_script_mode = self.language.detect_script_mode(
                     effective_user_text, requested_lang
                 )
@@ -2329,30 +2733,41 @@ class BiographerEngine:
                 assistant_text, assistant_script_mode, assistant_affect
             )
             with self.lock_registry.acquire(session_id):
-                user_turn_out, assistant_turn_out = self._insert_turn_pair_locked(
-                    session_id=session_id,
-                    profile_id=session.profile_id,
-                    user_text=effective_user_text,
-                    user_script_mode=user_script_mode,
-                    user_affect=user_affect,
-                    audio_id=audio_id,
-                    transcript_status=effective_transcript_status,
-                    user_tts=user_tts,
-                    assistant_text=assistant_text,
-                    assistant_script_mode=assistant_script_mode,
-                    assistant_affect=assistant_affect,
-                    assistant_tts=assistant_tts,
-                    engine_used=engine_used,
-                    provider=resolved_provider,
-                    model=resolved_model,
+                user_turn_out, assistant_turn_out, user_log = (
+                    self._insert_turn_pair_and_logs_locked(
+                        session_id=session_id,
+                        profile_id=session.profile_id,
+                        user_text=effective_user_text,
+                        user_script_mode=user_script_mode,
+                        user_affect=user_affect,
+                        audio_id=audio_id,
+                        transcript_status=effective_transcript_status,
+                        user_tts=user_tts,
+                        assistant_text=assistant_text,
+                        assistant_script_mode=assistant_script_mode,
+                        assistant_affect=assistant_affect,
+                        assistant_tts=assistant_tts,
+                        engine_used=engine_used,
+                        provider=resolved_provider,
+                        model=resolved_model,
+                        requested_language=requested_lang,
+                        stt_transcript_text=stt_transcript_text,
+                        channel="rest",
+                    )
                 )
                 # Extract memories after committing turns when live provider produced/received text
                 if effective_user_text:
-                    extracted_memories = self.memory.extract_and_upsert(
-                        session.profile_id,
-                        session_id,
-                        effective_user_text,
-                        user_affect,
+                    extracted_memories = self._extract_memories_with_provenance(
+                        profile_id=session.profile_id,
+                        session_id=session_id,
+                        text=effective_user_text,
+                        affect_tag=user_affect,
+                        turn_id=user_turn_out.id,
+                        transcript_log_id=user_log.id,
+                        audio_id=audio_id,
+                        source_quote=effective_user_text[:280],
+                        source_timestamp=user_log.created_at,
+                        source_timestamp_ms=user_log.timestamp_ms,
                     )
 
         updated_memories = self.memory.list_memories(session.profile_id)
@@ -2825,54 +3240,77 @@ class BiographerEngine:
             )
             now = _utc_now()
 
-            with closing(get_connection(self.config.db_path)) as conn:
-                with begin_immediate(conn):
-                    fresh_row = conn.execute(
-                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
-                        (session_id, payload.profile_id),
-                    ).fetchone()
-                    if fresh_row is None:
-                        raise BiographerAppError(
-                            404,
-                            "SESSION_NOT_FOUND",
-                            f"Session '{session_id}' was not found.",
+            with self.transcript_logs.profile_write_guard(payload.profile_id) as batch:
+                with closing(get_connection(self.config.db_path)) as conn:
+                    with begin_immediate(conn):
+                        fresh_row = conn.execute(
+                            "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                            (session_id, payload.profile_id),
+                        ).fetchone()
+                        if fresh_row is None:
+                            raise BiographerAppError(
+                                404,
+                                "SESSION_NOT_FOUND",
+                                f"Session '{session_id}' was not found.",
+                            )
+                        if fresh_row["status"] == "completed":
+                            raise BiographerAppError(
+                                409,
+                                "SESSION_COMPLETED",
+                                f"Session '{session_id}' is already completed.",
+                            )
+                        paused_at = (
+                            str(fresh_row["paused_at"])
+                            if fresh_row["status"] == "paused" and fresh_row["paused_at"]
+                            else now
                         )
-                    if fresh_row["status"] == "completed":
-                        raise BiographerAppError(
-                            409,
-                            "SESSION_COMPLETED",
-                            f"Session '{session_id}' is already completed.",
+                        conn.execute(
+                            """
+                            UPDATE sessions
+                            SET status = 'paused',
+                                paused_at = ?,
+                                pause_summary = ?,
+                                active_thread_snapshot_json = ?,
+                                updated_at = ?
+                            WHERE id = ? AND profile_id = ?
+                            """,
+                            (
+                                paused_at,
+                                pause_summary,
+                                json.dumps(snapshot, ensure_ascii=False),
+                                now,
+                                session_id,
+                                payload.profile_id,
+                            ),
                         )
-                    paused_at = (
-                        str(fresh_row["paused_at"])
-                        if fresh_row["status"] == "paused" and fresh_row["paused_at"]
-                        else now
-                    )
-                    conn.execute(
-                        """
-                        UPDATE sessions
-                        SET status = 'paused',
-                            paused_at = ?,
-                            pause_summary = ?,
-                            active_thread_snapshot_json = ?,
-                            updated_at = ?
-                        WHERE id = ? AND profile_id = ?
-                        """,
-                        (
-                            paused_at,
-                            pause_summary,
-                            json.dumps(snapshot, ensure_ascii=False),
-                            now,
-                            session_id,
-                            payload.profile_id,
-                        ),
-                    )
-                    updated_row = conn.execute(
-                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
-                        (session_id, payload.profile_id),
-                    ).fetchone()
-                    assert updated_row is not None
-                    updated_session = self._row_to_session(updated_row)
+                        batch.stage_in_tx(
+                            conn,
+                            profile_id=payload.profile_id,
+                            session_id=session_id,
+                            speaker="system",
+                            source="api",
+                            event_type="session.pause",
+                            is_final=True,
+                            language=session.language_mode or "auto",
+                            raw_text=pause_summary,
+                            metadata={
+                                "draft_user_text": snapshot.get("draft_user_text"),
+                                "interrupted_assistant_text": snapshot.get(
+                                    "interrupted_assistant_text"
+                                ),
+                                "reason": snapshot.get("reason"),
+                                "paused_at": paused_at,
+                                "paused_affect": paused_affect,
+                            },
+                            created_at=now,
+                        )
+                        updated_row = conn.execute(
+                            "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                            (session_id, payload.profile_id),
+                        ).fetchone()
+                        assert updated_row is not None
+                        updated_session = self._row_to_session(updated_row)
+                batch.flush_after_commit()
 
             return SessionPauseOut(
                 session=updated_session,
@@ -2973,59 +3411,82 @@ class BiographerEngine:
             resume_turn: TurnOut | None = None
             resume_turn_id = str(uuid.uuid4())
 
-            with closing(get_connection(self.config.db_path)) as conn:
-                with begin_immediate(conn):
-                    cur = conn.execute(
-                        """
-                        UPDATE sessions
-                        SET status = 'active', updated_at = ?
-                        WHERE id = ? AND profile_id = ? AND status = 'paused'
-                        """,
-                        (now, session_id, payload.profile_id),
-                    )
-                    if cur.rowcount == 1:
-                        was_paused = True
-                        max_row = conn.execute(
-                            "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
-                            (session_id,),
-                        ).fetchone()
-                        next_idx = (
-                            int(max_row["max_idx"]) + 1 if max_row is not None else 0
-                        )
-                        conn.execute(
+            with self.transcript_logs.profile_write_guard(payload.profile_id) as batch:
+                with closing(get_connection(self.config.db_path)) as conn:
+                    with begin_immediate(conn):
+                        cur = conn.execute(
                             """
-                            INSERT INTO turns (
-                                id, session_id, profile_id, turn_index, role, text,
-                                script_mode, affect_tag, audio_id, transcript_status,
-                                engine_used, provider, model, tts_hints_json, created_at
-                            ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', 'local', 'local', ?, ?, ?)
+                            UPDATE sessions
+                            SET status = 'active', updated_at = ?
+                            WHERE id = ? AND profile_id = ? AND status = 'paused'
                             """,
-                            (
-                                resume_turn_id,
-                                session_id,
-                                session.profile_id,
-                                next_idx,
-                                resume_prompt,
-                                recap_script,
-                                recap_affect,
-                                DEFAULT_PROVIDER_MODELS["local"],
-                                json.dumps(tts_hints),
-                                now,
-                            ),
+                            (now, session_id, payload.profile_id),
                         )
-                        t_row = conn.execute(
-                            "SELECT * FROM turns WHERE id = ?",
-                            (resume_turn_id,),
-                        ).fetchone()
-                        assert t_row is not None
-                        resume_turn = self._row_to_turn(t_row)
+                        if cur.rowcount == 1:
+                            was_paused = True
+                            max_row = conn.execute(
+                                "SELECT COALESCE(MAX(turn_index), -1) AS max_idx FROM turns WHERE session_id = ?",
+                                (session_id,),
+                            ).fetchone()
+                            next_idx = (
+                                int(max_row["max_idx"]) + 1 if max_row is not None else 0
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO turns (
+                                    id, session_id, profile_id, turn_index, role, text,
+                                    script_mode, affect_tag, audio_id, transcript_status,
+                                    engine_used, provider, model, tts_hints_json, created_at
+                                ) VALUES (?, ?, ?, ?, 'assistant', ?, ?, ?, NULL, 'none', 'local', 'local', ?, ?, ?)
+                                """,
+                                (
+                                    resume_turn_id,
+                                    session_id,
+                                    session.profile_id,
+                                    next_idx,
+                                    resume_prompt,
+                                    recap_script,
+                                    recap_affect,
+                                    DEFAULT_PROVIDER_MODELS["local"],
+                                    json.dumps(tts_hints),
+                                    now,
+                                ),
+                            )
+                            t_row = conn.execute(
+                                "SELECT * FROM turns WHERE id = ?",
+                                (resume_turn_id,),
+                            ).fetchone()
+                            assert t_row is not None
+                            resume_turn = self._row_to_turn(t_row)
 
-                    updated_row = conn.execute(
-                        "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
-                        (session_id, payload.profile_id),
-                    ).fetchone()
-                    assert updated_row is not None
-                    updated_session = self._row_to_session(updated_row)
+                            batch.stage_in_tx(
+                                conn,
+                                profile_id=payload.profile_id,
+                                session_id=session_id,
+                                speaker="system",
+                                source="local",
+                                event_type="session.resume",
+                                is_final=True,
+                                language=requested_lang,
+                                raw_text=resume_prompt,
+                                turn_id=resume_turn.id,
+                                metadata={
+                                    "was_paused": True,
+                                    "selected_thread": safe_selected_thread,
+                                    "paused_affect": paused_affect,
+                                    "resume_turn_id": resume_turn.id,
+                                },
+                                created_at=now,
+                            )
+
+                        updated_row = conn.execute(
+                            "SELECT * FROM sessions WHERE id = ? AND profile_id = ?",
+                            (session_id, payload.profile_id),
+                        ).fetchone()
+                        assert updated_row is not None
+                        updated_session = self._row_to_session(updated_row)
+                if was_paused:
+                    batch.flush_after_commit()
 
             return SessionResumeOut(
                 session=updated_session,
@@ -3137,31 +3598,42 @@ class BiographerEngine:
                 or DEFAULT_PROVIDER_MODELS.get(provider)
             )
 
-            user_turn_out, assistant_turn_out = self._insert_turn_pair_locked(
-                session_id=session_id,
-                profile_id=profile_id,
-                user_text=clean_user_text,
-                user_script_mode=user_script_mode,
-                user_affect=user_affect,
-                audio_id=clean_audio_id,
-                transcript_status=effective_transcript_status,
-                user_tts=user_tts,
-                assistant_text=clean_assistant_text,
-                assistant_script_mode=assistant_script_mode,
-                assistant_affect=assistant_affect,
-                assistant_tts=assistant_tts,
-                engine_used=engine_used,
-                provider=provider,
-                model=resolved_model,
+            user_turn_out, assistant_turn_out, user_log = (
+                self._insert_turn_pair_and_logs_locked(
+                    session_id=session_id,
+                    profile_id=profile_id,
+                    user_text=clean_user_text,
+                    user_script_mode=user_script_mode,
+                    user_affect=user_affect,
+                    audio_id=clean_audio_id,
+                    transcript_status=effective_transcript_status,
+                    user_tts=user_tts,
+                    assistant_text=clean_assistant_text,
+                    assistant_script_mode=assistant_script_mode,
+                    assistant_affect=assistant_affect,
+                    assistant_tts=assistant_tts,
+                    engine_used=engine_used,
+                    provider=provider,
+                    model=resolved_model,
+                    requested_language=requested_lang,
+                    assistant_interrupted=bool(assistant_interrupted),
+                    channel="live_ws",
+                )
             )
 
             extracted_memories: list[MemoryItemOut] = []
             if clean_user_text:
-                extracted_memories = self.memory.extract_and_upsert(
-                    profile_id,
-                    session_id,
-                    clean_user_text,
-                    user_affect,
+                extracted_memories = self._extract_memories_with_provenance(
+                    profile_id=profile_id,
+                    session_id=session_id,
+                    text=clean_user_text,
+                    affect_tag=user_affect,
+                    turn_id=user_turn_out.id,
+                    transcript_log_id=user_log.id,
+                    audio_id=clean_audio_id,
+                    source_quote=clean_user_text[:280],
+                    source_timestamp=user_log.created_at,
+                    source_timestamp_ms=user_log.timestamp_ms,
                 )
 
             updated_memories = self.memory.list_memories(profile_id)

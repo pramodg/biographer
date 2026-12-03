@@ -24,7 +24,12 @@ from app.schemas.api import (
     MemoryStatus,
     SessionGoalPlanOut,
 )
-from app.services.interfaces import LanguageServiceProtocol
+from app.services.interfaces import (
+    LanguageServiceProtocol,
+    TranscriptLogServiceProtocol,
+    TranscriptWriteBatchProtocol,
+)
+from app.services.transcript_logs import TranscriptLogService
 
 _VALID_ITEM_TYPES: frozenset[str] = frozenset(
     {"person", "place", "era", "theme", "sensory_cue", "open_thread", "style_pref"}
@@ -439,9 +444,15 @@ class MemoryService:
         self,
         config: AppConfig,
         language: LanguageServiceProtocol,
+        transcript_logs: TranscriptLogServiceProtocol | None = None,
     ) -> None:
         self.config = config
         self.language = language
+        self.transcript_logs: TranscriptLogServiceProtocol = (
+            transcript_logs
+            if transcript_logs is not None
+            else TranscriptLogService(config=self.config, language=self.language)
+        )
 
     @staticmethod
     def _ensure_profile_exists(conn: sqlite3.Connection, profile_id: str) -> sqlite3.Row:
@@ -783,129 +794,228 @@ class MemoryService:
         if payload.script_form:
             attrs.setdefault("script_form", payload.script_form.strip())
 
-        with closing(get_connection(self.config.db_path)) as conn:
-            with begin_immediate(conn):
-                self._ensure_profile_exists(conn, profile_id)
-                return self._upsert_memory_row(
-                    conn,
-                    profile_id=profile_id,
-                    item_type=payload.item_type,
-                    label=nfc_label,
-                    canonical_key=payload.canonical_key,
-                    era=payload.era,
-                    emotional_valence=valence,
-                    status=payload.status,
-                    attributes=attrs,
-                    increment_mention=True,
-                    allow_reopen_terminal=True,
-                )
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    self._ensure_profile_exists(conn, profile_id)
+                    item = self._upsert_memory_row(
+                        conn,
+                        profile_id=profile_id,
+                        item_type=payload.item_type,
+                        label=nfc_label,
+                        canonical_key=payload.canonical_key,
+                        era=payload.era,
+                        emotional_valence=valence,
+                        status=payload.status,
+                        attributes=attrs,
+                        increment_mention=True,
+                        allow_reopen_terminal=True,
+                    )
+                    lang_mode = self.language.detect_script_mode(item.label, "auto")
+                    log_out = batch.stage_in_tx(
+                        conn,
+                        profile_id=profile_id,
+                        speaker="user",
+                        source="api",
+                        event_type="memory.created",
+                        raw_text=item.label,
+                        session_id=None,
+                        is_final=True,
+                        language=lang_mode,
+                        metadata={
+                            "memory_item_id": item.id,
+                            "item_type": item.item_type,
+                            "canonical_key": item.canonical_key,
+                            "status": item.status,
+                            "mention_count": item.mention_count,
+                        },
+                    )
+                    batch.stage_provenance_in_tx(
+                        conn,
+                        profile_id=profile_id,
+                        target_type="memory_item",
+                        target_id=item.id,
+                        source_kind="manual",
+                        target_excerpt=item.label,
+                        session_id=None,
+                        transcript_log_id=log_out.id,
+                        source_quote=payload.label,
+                        source_timestamp=log_out.created_at,
+                        source_timestamp_ms=log_out.timestamp_ms,
+                    )
+            batch.flush_after_commit()
+            return item
 
     def update_memory(
         self, profile_id: str, item_id: str, payload: MemoryItemUpdate
     ) -> MemoryItemOut:
-        with closing(get_connection(self.config.db_path)) as conn:
-            with begin_immediate(conn):
-                self._ensure_profile_exists(conn, profile_id)
-                existing = conn.execute(
-                    """
-                    SELECT *
-                    FROM memory_items
-                    WHERE id = ? AND profile_id = ?
-                    """,
-                    (item_id, profile_id),
-                ).fetchone()
-                if existing is None:
-                    raise BiographerAppError(
-                        404,
-                        "MEMORY_NOT_FOUND",
-                        f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    self._ensure_profile_exists(conn, profile_id)
+                    existing = conn.execute(
+                        """
+                        SELECT *
+                        FROM memory_items
+                        WHERE id = ? AND profile_id = ?
+                        """,
+                        (item_id, profile_id),
+                    ).fetchone()
+                    if existing is None:
+                        raise BiographerAppError(
+                            404,
+                            "MEMORY_NOT_FOUND",
+                            f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
+                        )
+
+                    new_label = existing["label"]
+                    aliases = _safe_json_list(existing["aliases_json"])
+                    if "label" in payload.model_fields_set and payload.label is not None:
+                        cleaned = self.language.normalize_nfc(payload.label).strip()
+                        if not cleaned:
+                            raise BiographerAppError(
+                                422,
+                                "INVALID_MEMORY_LABEL",
+                                "Memory label must not be empty or whitespace.",
+                            )
+                        new_label = cleaned
+                        aliases = self._merge_aliases(aliases, [cleaned])
+
+                    new_era = (
+                        payload.era if "era" in payload.model_fields_set else existing["era"]
                     )
+                    new_valence = existing["emotional_valence"]
+                    if payload.emotional_valence is not None:
+                        cleaned_val = payload.emotional_valence.strip()
+                        if not cleaned_val:
+                            raise BiographerAppError(
+                                422,
+                                "INVALID_VALENCE",
+                                "emotional_valence must not be empty.",
+                            )
+                        new_valence = cleaned_val
 
-                new_label = existing["label"]
-                aliases = _safe_json_list(existing["aliases_json"])
-                if "label" in payload.model_fields_set and payload.label is not None:
-                    cleaned = self.language.normalize_nfc(payload.label).strip()
-                    if not cleaned:
-                        raise BiographerAppError(
-                            422,
-                            "INVALID_MEMORY_LABEL",
-                            "Memory label must not be empty or whitespace.",
-                        )
-                    new_label = cleaned
-                    aliases = self._merge_aliases(aliases, [cleaned])
+                    new_status = (
+                        payload.status if payload.status is not None else existing["status"]
+                    )
+                    new_attrs = (
+                        dict(payload.attributes)
+                        if payload.attributes is not None
+                        else _safe_json_dict(existing["attributes_json"])
+                    )
+                    now = _utc_now()
 
-                new_era = (
-                    payload.era if "era" in payload.model_fields_set else existing["era"]
-                )
-                new_valence = existing["emotional_valence"]
-                if payload.emotional_valence is not None:
-                    cleaned_val = payload.emotional_valence.strip()
-                    if not cleaned_val:
-                        raise BiographerAppError(
-                            422,
-                            "INVALID_VALENCE",
-                            "emotional_valence must not be empty.",
-                        )
-                    new_valence = cleaned_val
-
-                new_status = (
-                    payload.status if payload.status is not None else existing["status"]
-                )
-                new_attrs = (
-                    dict(payload.attributes)
-                    if payload.attributes is not None
-                    else _safe_json_dict(existing["attributes_json"])
-                )
-                now = _utc_now()
-
-                conn.execute(
-                    """
-                    UPDATE memory_items
-                    SET label = ?,
-                        aliases_json = ?,
-                        era = ?,
-                        emotional_valence = ?,
-                        status = ?,
-                        attributes_json = ?,
-                        updated_at = ?
-                    WHERE id = ? AND profile_id = ?
-                    """,
-                    (
-                        new_label,
-                        json.dumps(aliases, ensure_ascii=False),
-                        new_era,
-                        new_valence,
-                        new_status,
-                        json.dumps(new_attrs, ensure_ascii=False),
-                        now,
-                        item_id,
-                        profile_id,
-                    ),
-                )
-                updated = conn.execute(
-                    "SELECT * FROM memory_items WHERE id = ? AND profile_id = ?",
-                    (item_id, profile_id),
-                ).fetchone()
-                assert updated is not None
-                return self._row_to_memory(updated)
+                    conn.execute(
+                        """
+                        UPDATE memory_items
+                        SET label = ?,
+                            aliases_json = ?,
+                            era = ?,
+                            emotional_valence = ?,
+                            status = ?,
+                            attributes_json = ?,
+                            updated_at = ?
+                        WHERE id = ? AND profile_id = ?
+                        """,
+                        (
+                            new_label,
+                            json.dumps(aliases, ensure_ascii=False),
+                            new_era,
+                            new_valence,
+                            new_status,
+                            json.dumps(new_attrs, ensure_ascii=False),
+                            now,
+                            item_id,
+                            profile_id,
+                        ),
+                    )
+                    updated = conn.execute(
+                        "SELECT * FROM memory_items WHERE id = ? AND profile_id = ?",
+                        (item_id, profile_id),
+                    ).fetchone()
+                    assert updated is not None
+                    item = self._row_to_memory(updated)
+                    lang_mode = self.language.detect_script_mode(item.label, "auto")
+                    batch.stage_in_tx(
+                        conn,
+                        profile_id=profile_id,
+                        speaker="user",
+                        source="api",
+                        event_type="memory.updated",
+                        raw_text=item.label,
+                        session_id=None,
+                        is_final=True,
+                        language=lang_mode,
+                        metadata={
+                            "memory_item_id": item.id,
+                            "item_type": item.item_type,
+                            "canonical_key": item.canonical_key,
+                            "status": item.status,
+                            "previous_status": existing["status"],
+                        },
+                    )
+            batch.flush_after_commit()
+            return item
 
     def delete_memory(self, profile_id: str, item_id: str) -> None:
-        with closing(get_connection(self.config.db_path)) as conn:
-            with begin_immediate(conn):
-                self._ensure_profile_exists(conn, profile_id)
-                cur = conn.execute(
-                    """
-                    DELETE FROM memory_items
-                    WHERE id = ? AND profile_id = ?
-                    """,
-                    (item_id, profile_id),
-                )
-                if cur.rowcount == 0:
-                    raise BiographerAppError(
-                        404,
-                        "MEMORY_NOT_FOUND",
-                        f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    self._ensure_profile_exists(conn, profile_id)
+                    row = conn.execute(
+                        """
+                        SELECT id, label, item_type
+                        FROM memory_items
+                        WHERE id = ? AND profile_id = ?
+                        """,
+                        (item_id, profile_id),
+                    ).fetchone()
+                    if row is None:
+                        raise BiographerAppError(
+                            404,
+                            "MEMORY_NOT_FOUND",
+                            f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
+                        )
+                    conn.execute(
+                        """
+                        DELETE FROM provenance_links
+                        WHERE profile_id = ?
+                          AND target_type = 'memory_item'
+                          AND target_id = ?
+                        """,
+                        (profile_id, item_id),
                     )
+                    cur = conn.execute(
+                        """
+                        DELETE FROM memory_items
+                        WHERE id = ? AND profile_id = ?
+                        """,
+                        (item_id, profile_id),
+                    )
+                    if cur.rowcount == 0:
+                        raise BiographerAppError(
+                            404,
+                            "MEMORY_NOT_FOUND",
+                            f"Memory item '{item_id}' was not found for profile '{profile_id}'.",
+                        )
+                    lang_mode = self.language.detect_script_mode(row["label"], "auto")
+                    batch.stage_in_tx(
+                        conn,
+                        profile_id=profile_id,
+                        speaker="user",
+                        source="api",
+                        event_type="memory.deleted",
+                        raw_text=row["label"],
+                        session_id=None,
+                        is_final=True,
+                        language=lang_mode,
+                        metadata={
+                            "deleted_memory_id": item_id,
+                            "label": row["label"],
+                            "item_type": row["item_type"],
+                        },
+                    )
+            batch.flush_after_commit()
 
     def _match_threads_to_defer(
         self,
@@ -1119,129 +1229,250 @@ class MemoryService:
 
         return candidates, detected_era, years
 
+    @staticmethod
+    def _stage_memory_provenance_if_absent(
+        conn: sqlite3.Connection,
+        batch: TranscriptWriteBatchProtocol,
+        *,
+        profile_id: str,
+        item_id: str,
+        item_label: str,
+        session_id: str,
+        turn_id: str | None,
+        transcript_log_id: str | None,
+        source_kind: str,
+        source_quote: str,
+        source_timestamp: str | None,
+        source_timestamp_ms: int | None,
+    ) -> None:
+        existing_link = conn.execute(
+            """
+            SELECT 1
+            FROM provenance_links
+            WHERE profile_id = ?
+              AND target_type = 'memory_item'
+              AND target_id = ?
+              AND session_id IS ?
+              AND turn_id IS ?
+              AND transcript_log_id IS ?
+            LIMIT 1
+            """,
+            (profile_id, item_id, session_id, turn_id, transcript_log_id),
+        ).fetchone()
+        if existing_link is not None:
+            return
+        batch.stage_provenance_in_tx(
+            conn,
+            profile_id=profile_id,
+            target_type="memory_item",
+            target_id=item_id,
+            source_kind=source_kind,
+            target_excerpt=item_label,
+            session_id=session_id,
+            turn_id=turn_id,
+            transcript_log_id=transcript_log_id,
+            source_quote=source_quote,
+            source_timestamp=source_timestamp,
+            source_timestamp_ms=source_timestamp_ms,
+        )
+
     def extract_and_upsert(
         self,
         profile_id: str,
         session_id: str,
         text: str,
         affect_tag: AffectTag,
+        turn_id: str | None = None,
+        transcript_log_id: str | None = None,
+        source_quote: str | None = None,
+        source_timestamp: str | None = None,
+        source_timestamp_ms: int | None = None,
     ) -> list[MemoryItemOut]:
         nfc_text = self.language.normalize_nfc(text).strip()
         valence = _AFFECT_TO_VALENCE.get(affect_tag, "neutral")
+        resolved_quote = source_quote or nfc_text[:280]
+        source_kind = "turn" if turn_id else "transcript_log"
 
-        with closing(get_connection(self.config.db_path)) as conn:
-            with begin_immediate(conn):
-                self._ensure_profile_exists(conn, profile_id)
-                sess_row = conn.execute(
-                    "SELECT id FROM sessions WHERE id = ? AND profile_id = ?",
-                    (session_id, profile_id),
-                ).fetchone()
-                if sess_row is None:
-                    raise BiographerAppError(
-                        404,
-                        "SESSION_NOT_FOUND",
-                        f"Session '{session_id}' was not found for profile '{profile_id}'.",
-                    )
-
-                if not nfc_text:
-                    return []
-
-                if affect_tag == "hesitant_skip":
-                    return self._defer_matching_threads(conn, profile_id, session_id, nfc_text)
-
-                candidates, detected_era, years = self._extract_candidates(nfc_text, affect_tag)
-                attrs: dict[str, Any] = {"last_session_id": session_id}
-                if years:
-                    attrs["years"] = years
-
-                upserted: list[MemoryItemOut] = []
-                people: list[MemoryItemOut] = []
-                places: list[MemoryItemOut] = []
-                cues: list[MemoryItemOut] = []
-                themes: list[MemoryItemOut] = []
-
-                for item_type, surface, explicit_key in candidates:
-                    item = self._upsert_memory_row(
-                        conn,
-                        profile_id=profile_id,
-                        item_type=item_type,
-                        label=surface,
-                        canonical_key=explicit_key,
-                        era=detected_era,
-                        emotional_valence=valence,
-                        status="active",
-                        attributes=attrs,
-                    )
-                    upserted.append(item)
-                    if item_type == "person":
-                        people.append(item)
-                    elif item_type == "place":
-                        places.append(item)
-                    elif item_type == "sensory_cue":
-                        cues.append(item)
-                    elif item_type == "theme":
-                        themes.append(item)
-
-                # Promote any open_thread prompted in this session to 'explored' on substantive reply
-                if len(nfc_text) >= 15:
-                    conn.execute(
-                        """
-                        UPDATE memory_items
-                        SET status = 'explored',
-                            updated_at = ?
-                        WHERE profile_id = ?
-                          AND item_type = 'open_thread'
-                          AND status = 'active'
-                          AND last_prompted_session_id = ?
-                        """,
-                        (_utc_now(), profile_id, session_id),
-                    )
-
-                # Synthesize/upsert a cross-script open_thread from the strongest anchors
-                thread_label: str | None = None
-                if people and places:
-                    thread_label = f"{people[0].label} — {places[0].label}"
-                elif people and cues:
-                    thread_label = f"{people[0].label} — {cues[0].label}"
-                elif places and themes:
-                    thread_label = f"{places[0].label} — {themes[0].label}"
-                elif people:
-                    thread_label = people[0].label
-                elif places:
-                    thread_label = places[0].label
-                elif themes:
-                    thread_label = themes[0].label
-                elif cues:
-                    thread_label = cues[0].label
-
-                if thread_label:
-                    # If an existing open_thread was prompted in an earlier session, promote active->explored
-                    cand_key = self._derive_canonical_key(thread_label)
-                    existing_thread = self._find_matching_row(
-                        conn, profile_id, "open_thread", cand_key, thread_label
-                    )
-                    should_explore = bool(
-                        existing_thread is not None
-                        and existing_thread["status"] == "active"
-                        and (
-                            existing_thread["last_prompted_session_id"] is not None
-                            or int(existing_thread["mention_count"]) >= 1
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            result_items: list[MemoryItemOut] = []
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    self._ensure_profile_exists(conn, profile_id)
+                    sess_row = conn.execute(
+                        "SELECT id FROM sessions WHERE id = ? AND profile_id = ?",
+                        (session_id, profile_id),
+                    ).fetchone()
+                    if sess_row is None:
+                        raise BiographerAppError(
+                            404,
+                            "SESSION_NOT_FOUND",
+                            f"Session '{session_id}' was not found for profile '{profile_id}'.",
                         )
-                    )
-                    thread_item = self._upsert_memory_row(
-                        conn,
-                        profile_id=profile_id,
-                        item_type="open_thread",
-                        label=thread_label,
-                        era=detected_era,
-                        emotional_valence=valence,
-                        status="active",
-                        attributes=attrs,
-                        promote_to_explored=should_explore,
-                    )
-                    upserted.append(thread_item)
 
-                return upserted
+                    if not nfc_text:
+                        return []
+
+                    if affect_tag == "hesitant_skip":
+                        deferred_items = self._defer_matching_threads(
+                            conn, profile_id, session_id, nfc_text
+                        )
+                        for item in deferred_items:
+                            self._stage_memory_provenance_if_absent(
+                                conn,
+                                batch,
+                                profile_id=profile_id,
+                                item_id=item.id,
+                                item_label=item.label,
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                transcript_log_id=transcript_log_id,
+                                source_kind=source_kind,
+                                source_quote=resolved_quote,
+                                source_timestamp=source_timestamp,
+                                source_timestamp_ms=source_timestamp_ms,
+                            )
+                        result_items = deferred_items
+                    else:
+                        candidates, detected_era, years = self._extract_candidates(
+                            nfc_text, affect_tag
+                        )
+                        attrs: dict[str, Any] = {"last_session_id": session_id}
+                        if years:
+                            attrs["years"] = years
+
+                        upserted: list[MemoryItemOut] = []
+                        people: list[MemoryItemOut] = []
+                        places: list[MemoryItemOut] = []
+                        cues: list[MemoryItemOut] = []
+                        themes: list[MemoryItemOut] = []
+
+                        for item_type, surface, explicit_key in candidates:
+                            item = self._upsert_memory_row(
+                                conn,
+                                profile_id=profile_id,
+                                item_type=item_type,
+                                label=surface,
+                                canonical_key=explicit_key,
+                                era=detected_era,
+                                emotional_valence=valence,
+                                status="active",
+                                attributes=attrs,
+                            )
+                            upserted.append(item)
+                            if item_type == "person":
+                                people.append(item)
+                            elif item_type == "place":
+                                places.append(item)
+                            elif item_type == "sensory_cue":
+                                cues.append(item)
+                            elif item_type == "theme":
+                                themes.append(item)
+
+                        # Promote any open_thread prompted in this session to 'explored' on substantive reply
+                        promoted_rows: list[sqlite3.Row] = []
+                        if len(nfc_text) >= 15:
+                            promoted_rows = conn.execute(
+                                """
+                                SELECT id, label
+                                FROM memory_items
+                                WHERE profile_id = ?
+                                  AND item_type = 'open_thread'
+                                  AND status = 'active'
+                                  AND last_prompted_session_id = ?
+                                """,
+                                (profile_id, session_id),
+                            ).fetchall()
+                            if promoted_rows:
+                                conn.execute(
+                                    """
+                                    UPDATE memory_items
+                                    SET status = 'explored',
+                                        updated_at = ?
+                                    WHERE profile_id = ?
+                                      AND item_type = 'open_thread'
+                                      AND status = 'active'
+                                      AND last_prompted_session_id = ?
+                                    """,
+                                    (_utc_now(), profile_id, session_id),
+                                )
+
+                        # Synthesize/upsert a cross-script open_thread from the strongest anchors
+                        thread_label: str | None = None
+                        if people and places:
+                            thread_label = f"{people[0].label} — {places[0].label}"
+                        elif people and cues:
+                            thread_label = f"{people[0].label} — {cues[0].label}"
+                        elif places and themes:
+                            thread_label = f"{places[0].label} — {themes[0].label}"
+                        elif people:
+                            thread_label = people[0].label
+                        elif places:
+                            thread_label = places[0].label
+                        elif themes:
+                            thread_label = themes[0].label
+                        elif cues:
+                            thread_label = cues[0].label
+
+                        if thread_label:
+                            # If an existing open_thread was prompted in an earlier session, promote active->explored
+                            cand_key = self._derive_canonical_key(thread_label)
+                            existing_thread = self._find_matching_row(
+                                conn, profile_id, "open_thread", cand_key, thread_label
+                            )
+                            should_explore = bool(
+                                existing_thread is not None
+                                and existing_thread["status"] == "active"
+                                and (
+                                    existing_thread["last_prompted_session_id"] is not None
+                                    or int(existing_thread["mention_count"]) >= 1
+                                )
+                            )
+                            thread_item = self._upsert_memory_row(
+                                conn,
+                                profile_id=profile_id,
+                                item_type="open_thread",
+                                label=thread_label,
+                                era=detected_era,
+                                emotional_valence=valence,
+                                status="active",
+                                attributes=attrs,
+                                promote_to_explored=should_explore,
+                            )
+                            upserted.append(thread_item)
+
+                        for item in upserted:
+                            self._stage_memory_provenance_if_absent(
+                                conn,
+                                batch,
+                                profile_id=profile_id,
+                                item_id=item.id,
+                                item_label=item.label,
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                transcript_log_id=transcript_log_id,
+                                source_kind=source_kind,
+                                source_quote=resolved_quote,
+                                source_timestamp=source_timestamp,
+                                source_timestamp_ms=source_timestamp_ms,
+                            )
+                        for prow in promoted_rows:
+                            self._stage_memory_provenance_if_absent(
+                                conn,
+                                batch,
+                                profile_id=profile_id,
+                                item_id=prow["id"],
+                                item_label=prow["label"],
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                transcript_log_id=transcript_log_id,
+                                source_kind=source_kind,
+                                source_quote=resolved_quote,
+                                source_timestamp=source_timestamp,
+                                source_timestamp_ms=source_timestamp_ms,
+                            )
+                        result_items = upserted
+            batch.flush_after_commit()
+            return result_items
 
     def _build_blocked_entity_matcher(
         self, memories: list[MemoryItemOut]

@@ -24,6 +24,7 @@ from app.schemas.api import (
     BookExportOut,
     ChapterDetailOut,
     ChapterExpandRequest,
+    ChapterProvenanceOut,
     ChapterRestoreRequest,
     ChapterRevisionOut,
     ChapterSummaryOut,
@@ -35,13 +36,17 @@ from app.schemas.api import (
     SearchOut,
     StoryEntryOut,
     TimelineOut,
+    TranscriptLogOut,
 )
 from app.services.interfaces import (
     LanguageServiceProtocol,
     LLMProviderClientProtocol,
     MemoryServiceProtocol,
     StoreProtocol,
+    TranscriptLogServiceProtocol,
+    TranscriptWriteBatchProtocol,
 )
+from app.services.transcript_logs import TranscriptLogService
 
 _VALID_ERAS: tuple[LifeEra, ...] = (
     "bachpan",
@@ -456,6 +461,27 @@ def _ensure_sentence_end(text: str, use_hindi: bool) -> str:
     return stripped + ("।" if use_hindi else ".")
 
 
+def _redact_json_strings(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return redact_secrets(obj)
+    if isinstance(obj, list):
+        return [_redact_json_strings(item) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (redact_secrets(k) if isinstance(k, str) else k): _redact_json_strings(v)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+_TEMPLATE_INTRO_NFC_SET: frozenset[str] = frozenset(
+    unicodedata.normalize("NFC", val)
+    for tmpl in _CHAPTER_TEMPLATES.values()
+    for key, val in tmpl.items()
+    if key.startswith("intro_")
+)
+
+
 class BookService:
     """Compiles interview turns into hybrid timeline entries and versioned book chapters."""
 
@@ -466,12 +492,503 @@ class BookService:
         language: LanguageServiceProtocol,
         llm_client: LLMProviderClientProtocol,
         memory: MemoryServiceProtocol,
+        transcript_logs: TranscriptLogServiceProtocol | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.language = language
         self.llm_client = llm_client
         self.memory = memory
+        self.transcript_logs: TranscriptLogServiceProtocol = (
+            transcript_logs
+            if transcript_logs is not None
+            else TranscriptLogService(config=self.config, language=self.language)
+        )
+
+    def _split_paragraphs_nfc(self, content: str) -> list[str]:
+        nfc = self.language.normalize_nfc(content or "")
+        return [p for p in nfc.split("\n\n") if p.strip()]
+
+    def _is_template_intro(self, paragraph: str) -> bool:
+        return self.language.normalize_nfc(paragraph).strip() in _TEMPLATE_INTRO_NFC_SET
+
+    @staticmethod
+    def _lookup_turn_transcript_log(
+        conn: sqlite3.Connection, profile_id: str, turn_id: str | None
+    ) -> tuple[str | None, str | None, int | None]:
+        if not turn_id:
+            return None, None, None
+        row = conn.execute(
+            """
+            SELECT id, created_at, timestamp_ms
+            FROM transcript_logs
+            WHERE profile_id = ? AND turn_id = ?
+            ORDER BY CASE event_type
+                WHEN 'turn.user' THEN 0
+                WHEN 'turn.user_transcribed' THEN 1
+                ELSE 2
+            END ASC,
+            seq DESC
+            LIMIT 1
+            """,
+            (profile_id, turn_id),
+        ).fetchone()
+        if row is None:
+            return None, None, None
+        return row["id"], row["created_at"], int(row["timestamp_ms"])
+
+    def _resolve_story_entry_source(
+        self,
+        conn: sqlite3.Connection,
+        profile_id: str,
+        entry: StoryEntryOut,
+    ) -> dict[str, Any]:
+        session_id: str | None = None
+        turn_id: str | None = entry.source_turn_id
+        audio_id: str | None = entry.source_audio_id
+        source_quote = self.language.normalize_nfc(entry.narrative_text)[:280]
+        source_timestamp: str | None = entry.created_at
+        source_timestamp_ms: int | None = None
+        transcript_log_id: str | None = None
+
+        if turn_id:
+            t_row = conn.execute(
+                """
+                SELECT id, session_id, audio_id, text, created_at
+                FROM turns
+                WHERE id = ? AND profile_id = ?
+                """,
+                (turn_id, profile_id),
+            ).fetchone()
+            if t_row is not None:
+                session_id = t_row["session_id"]
+                audio_id = audio_id or t_row["audio_id"]
+                if t_row["text"]:
+                    source_quote = self.language.normalize_nfc(t_row["text"])[:280]
+                source_timestamp = t_row["created_at"] or source_timestamp
+            tl_id, tl_ts, tl_ts_ms = self._lookup_turn_transcript_log(
+                conn, profile_id, turn_id
+            )
+            transcript_log_id = tl_id
+            if tl_ts:
+                source_timestamp = tl_ts
+            if tl_ts_ms is not None:
+                source_timestamp_ms = tl_ts_ms
+
+        return {
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "transcript_log_id": transcript_log_id,
+            "audio_id": audio_id,
+            "source_quote": source_quote,
+            "source_timestamp": source_timestamp,
+            "source_timestamp_ms": source_timestamp_ms,
+        }
+
+    def _paragraph_similarity(self, a: str, b: str) -> float:
+        a_norm = self.language.normalize_nfc(a).strip().casefold()
+        b_norm = self.language.normalize_nfc(b).strip().casefold()
+        if not a_norm or not b_norm:
+            return 0.0
+        if a_norm == b_norm:
+            return 1.0
+        seq_ratio = difflib.SequenceMatcher(None, a_norm, b_norm).ratio()
+        a_toks = {t for t in _TOKEN_SCAN_RE.findall(a_norm) if t}
+        b_toks = {t for t in _TOKEN_SCAN_RE.findall(b_norm) if t}
+        if a_toks and b_toks:
+            jaccard = len(a_toks & b_toks) / len(a_toks | b_toks)
+        else:
+            jaccard = 0.0
+        return 0.55 * seq_ratio + 0.45 * jaccard
+
+    def _align_paragraphs(
+        self, base_paras: list[str], new_paras: list[str]
+    ) -> dict[int, int]:
+        """Map new paragraph index -> base paragraph index via SequenceMatcher + token overlap."""
+        if not base_paras or not new_paras:
+            return {}
+        alignment: dict[int, int] = {}
+        matched_base: set[int] = set()
+        replace_hunks: list[tuple[int, int, int, int]] = []
+
+        sm = difflib.SequenceMatcher(None, base_paras, new_paras, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for offset in range(i2 - i1):
+                    b_idx = i1 + offset
+                    n_idx = j1 + offset
+                    alignment[n_idx] = b_idx
+                    matched_base.add(b_idx)
+            elif tag == "replace":
+                replace_hunks.append((i1, i2, j1, j2))
+
+        for i1, i2, j1, j2 in replace_hunks:
+            candidates: list[tuple[float, int, int, int]] = []
+            for b_idx in range(i1, i2):
+                if b_idx in matched_base:
+                    continue
+                for n_idx in range(j1, j2):
+                    if n_idx in alignment:
+                        continue
+                    score = self._paragraph_similarity(base_paras[b_idx], new_paras[n_idx])
+                    if score >= 0.35:
+                        rel_dist = abs((b_idx - i1) - (n_idx - j1))
+                        candidates.append((score, -rel_dist, b_idx, n_idx))
+            candidates.sort(reverse=True)
+            for _score, _neg_dist, b_idx, n_idx in candidates:
+                if b_idx in matched_base or n_idx in alignment:
+                    continue
+                alignment[n_idx] = b_idx
+                matched_base.add(b_idx)
+
+        rem_base = [b_idx for b_idx in range(len(base_paras)) if b_idx not in matched_base]
+        rem_new = [n_idx for n_idx in range(len(new_paras)) if n_idx not in alignment]
+        if rem_base and rem_new:
+            move_candidates: list[tuple[float, int, int, int]] = []
+            for b_idx in rem_base:
+                for n_idx in rem_new:
+                    score = self._paragraph_similarity(base_paras[b_idx], new_paras[n_idx])
+                    if score >= 0.55:
+                        move_candidates.append((score, -abs(b_idx - n_idx), b_idx, n_idx))
+            move_candidates.sort(reverse=True)
+            for _score, _neg_dist, b_idx, n_idx in move_candidates:
+                if b_idx in matched_base or n_idx in alignment:
+                    continue
+                alignment[n_idx] = b_idx
+                matched_base.add(b_idx)
+
+        return alignment
+
+    def _synthesize_legacy_para_sources(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        chapter_id: str,
+        paras: list[str],
+    ) -> dict[int, list[dict[str, Any]]]:
+        """Fallback alignment to story_entries when a base revision predates provenance_links."""
+        if not paras:
+            return {}
+        entry_rows = conn.execute(
+            """
+            SELECT *
+            FROM story_entries
+            WHERE profile_id = ? AND chapter_id = ?
+            ORDER BY COALESCE(year_start, 9999) ASC, created_at ASC, id ASC
+            """,
+            (profile_id, chapter_id),
+        ).fetchall()
+        if not entry_rows:
+            return {}
+        entries = [self._row_to_story_entry(r) for r in entry_rows]
+        use_hi = any(_DEVANAGARI_RE.search(p) for p in paras)
+        entry_paras = [
+            _strip_markdown_syntax(self._format_entry_paragraph(e, use_hindi=use_hi))
+            for e in entries
+        ]
+        # Alignment returns new_idx(paras) -> base_idx(entry_paras)
+        matched = self._align_paragraphs(entry_paras, paras)
+        out: dict[int, list[dict[str, Any]]] = {}
+        for p_idx, e_idx in matched.items():
+            if self._is_template_intro(paras[p_idx]):
+                continue
+            src = self._resolve_story_entry_source(conn, profile_id, entries[e_idx])
+            out[p_idx] = [
+                {
+                    "session_id": src["session_id"],
+                    "turn_id": src["turn_id"],
+                    "annotation_id": None,
+                    "transcript_log_id": src["transcript_log_id"],
+                    "audio_id": src["audio_id"],
+                    "source_kind": "turn" if src["turn_id"] else "story_entry",
+                    "source_quote": src["source_quote"],
+                    "source_timestamp": src["source_timestamp"],
+                    "source_timestamp_ms": src["source_timestamp_ms"],
+                    "confidence": 1.0,
+                }
+            ]
+        return out
+
+    def _stage_compiled_chapter_provenance_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        batch: TranscriptWriteBatchProtocol,
+        profile_id: str,
+        chapter_id: str,
+        rev_id: str,
+        content: str,
+        entries: list[StoryEntryOut],
+        entry_sources: dict[str, dict[str, Any]],
+        use_hindi: bool,
+        now: str,
+        skip_intro: bool = True,
+        base_para_offset: int = 0,
+    ) -> None:
+        paras = self._split_paragraphs_nfc(content)
+        if not paras:
+            return
+        start_idx = 0
+        if skip_intro and base_para_offset == 0 and self._is_template_intro(paras[0]):
+            start_idx = 1
+
+        # Build exact paragraph sequence for each entry
+        entry_para_pairs: list[tuple[str, StoryEntryOut]] = []
+        for entry in entries:
+            formatted = _strip_markdown_syntax(
+                self._format_entry_paragraph(entry, use_hindi=use_hindi)
+            )
+            sub_paras = self._split_paragraphs_nfc(formatted)
+            if not sub_paras:
+                continue
+            for sp in sub_paras:
+                entry_para_pairs.append((sp, entry))
+
+        seen_rev_keys: set[tuple[Any, ...]] = set()
+        for entry in entries:
+            src = entry_sources.get(entry.id)
+            if src is None:
+                src = self._resolve_story_entry_source(conn, profile_id, entry)
+                entry_sources[entry.id] = src
+            rev_key = (
+                src["session_id"],
+                src["turn_id"],
+                src["transcript_log_id"],
+                src["audio_id"],
+                "story_entry",
+            )
+            if rev_key not in seen_rev_keys:
+                seen_rev_keys.add(rev_key)
+                batch.stage_provenance_in_tx(
+                    conn,
+                    profile_id=profile_id,
+                    target_type="chapter_revision",
+                    target_id=rev_id,
+                    source_kind="story_entry",
+                    target_excerpt=entry.title[:160],
+                    session_id=src["session_id"],
+                    turn_id=src["turn_id"],
+                    transcript_log_id=src["transcript_log_id"],
+                    audio_id=src["audio_id"],
+                    source_quote=src["source_quote"],
+                    source_timestamp=src["source_timestamp"],
+                    source_timestamp_ms=src["source_timestamp_ms"],
+                    created_at=now,
+                )
+
+        target_indices = range(max(base_para_offset, start_idx), len(paras))
+        pair_cursor = 0
+        for p_idx in target_indices:
+            p_text = paras[p_idx]
+            matched_entry: StoryEntryOut | None = None
+            if pair_cursor < len(entry_para_pairs) and entry_para_pairs[pair_cursor][0] == p_text:
+                matched_entry = entry_para_pairs[pair_cursor][1]
+                pair_cursor += 1
+            else:
+                best_score = -1.0
+                best_pair_idx = -1
+                for cand_idx, (cand_text, _cand_entry) in enumerate(entry_para_pairs):
+                    sc = self._paragraph_similarity(cand_text, p_text)
+                    if sc > best_score:
+                        best_score = sc
+                        best_pair_idx = cand_idx
+                if best_pair_idx != -1 and best_score >= 0.35:
+                    matched_entry = entry_para_pairs[best_pair_idx][1]
+                    pair_cursor = max(pair_cursor, best_pair_idx + 1)
+
+            if matched_entry is None:
+                continue
+            src = entry_sources.get(matched_entry.id)
+            if src is None:
+                src = self._resolve_story_entry_source(conn, profile_id, matched_entry)
+                entry_sources[matched_entry.id] = src
+            batch.stage_provenance_in_tx(
+                conn,
+                profile_id=profile_id,
+                target_type="chapter_paragraph",
+                target_id=rev_id,
+                target_sub_index=p_idx,
+                target_excerpt=p_text[:160],
+                source_kind="turn" if src["turn_id"] else "story_entry",
+                session_id=src["session_id"],
+                turn_id=src["turn_id"],
+                transcript_log_id=src["transcript_log_id"],
+                audio_id=src["audio_id"],
+                source_quote=src["source_quote"],
+                source_timestamp=src["source_timestamp"],
+                source_timestamp_ms=src["source_timestamp_ms"],
+                created_at=now,
+            )
+
+    def _carry_forward_revision_provenance_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        batch: TranscriptWriteBatchProtocol,
+        profile_id: str,
+        chapter_id: str,
+        from_revision_id: str,
+        to_revision_id: str,
+        from_content: str,
+        to_content: str,
+        now: str,
+    ) -> None:
+        base_links = conn.execute(
+            """
+            SELECT *
+            FROM provenance_links
+            WHERE profile_id = ?
+              AND target_id = ?
+              AND target_type IN ('chapter_revision', 'chapter_paragraph')
+            ORDER BY COALESCE(target_sub_index, -1) ASC, created_at ASC, id ASC
+            """,
+            (profile_id, from_revision_id),
+        ).fetchall()
+
+        from_paras = self._split_paragraphs_nfc(from_content)
+        to_paras = self._split_paragraphs_nfc(to_content)
+        alignment = (
+            {i: i for i in range(len(to_paras))}
+            if from_content == to_content
+            else self._align_paragraphs(from_paras, to_paras)
+        )
+
+        seen_rev: set[tuple[Any, ...]] = set()
+        base_para_map: dict[int, list[dict[str, Any]]] = {}
+        for row in base_links:
+            if row["target_type"] == "chapter_revision":
+                r_key = (
+                    row["source_kind"],
+                    row["session_id"],
+                    row["turn_id"],
+                    row["annotation_id"],
+                    row["transcript_log_id"],
+                    row["audio_id"],
+                )
+                if r_key in seen_rev:
+                    continue
+                seen_rev.add(r_key)
+                batch.stage_provenance_in_tx(
+                    conn,
+                    profile_id=profile_id,
+                    target_type="chapter_revision",
+                    target_id=to_revision_id,
+                    source_kind=row["source_kind"],
+                    target_excerpt=row["target_excerpt"],
+                    session_id=row["session_id"],
+                    turn_id=row["turn_id"],
+                    annotation_id=row["annotation_id"],
+                    transcript_log_id=row["transcript_log_id"],
+                    audio_id=row["audio_id"],
+                    source_quote=row["source_quote"],
+                    source_timestamp=row["source_timestamp"],
+                    source_timestamp_ms=row["source_timestamp_ms"],
+                    confidence=float(row["confidence"]),
+                    created_at=now,
+                )
+            elif row["target_type"] == "chapter_paragraph" and row["target_sub_index"] is not None:
+                sub_idx = int(row["target_sub_index"])
+                base_para_map.setdefault(sub_idx, []).append(
+                    {
+                        "session_id": row["session_id"],
+                        "turn_id": row["turn_id"],
+                        "annotation_id": row["annotation_id"],
+                        "transcript_log_id": row["transcript_log_id"],
+                        "audio_id": row["audio_id"],
+                        "source_kind": row["source_kind"],
+                        "source_quote": row["source_quote"],
+                        "source_timestamp": row["source_timestamp"],
+                        "source_timestamp_ms": row["source_timestamp_ms"],
+                        "confidence": float(row["confidence"]),
+                    }
+                )
+
+        if not base_para_map and from_paras:
+            base_para_map = self._synthesize_legacy_para_sources(
+                conn,
+                profile_id=profile_id,
+                chapter_id=chapter_id,
+                paras=from_paras,
+            )
+
+        for n_idx, n_para in enumerate(to_paras):
+            b_idx = alignment.get(n_idx)
+            if b_idx is None:
+                continue
+            seen_p: set[tuple[Any, ...]] = set()
+            for src in base_para_map.get(b_idx, []):
+                p_key = (
+                    src["source_kind"],
+                    src["session_id"],
+                    src["turn_id"],
+                    src["annotation_id"],
+                    src["transcript_log_id"],
+                    src["audio_id"],
+                )
+                if p_key in seen_p:
+                    continue
+                seen_p.add(p_key)
+                batch.stage_provenance_in_tx(
+                    conn,
+                    profile_id=profile_id,
+                    target_type="chapter_paragraph",
+                    target_id=to_revision_id,
+                    target_sub_index=n_idx,
+                    target_excerpt=n_para[:160],
+                    source_kind=src["source_kind"],
+                    session_id=src["session_id"],
+                    turn_id=src["turn_id"],
+                    annotation_id=src["annotation_id"],
+                    transcript_log_id=src["transcript_log_id"],
+                    audio_id=src["audio_id"],
+                    source_quote=src["source_quote"],
+                    source_timestamp=src["source_timestamp"],
+                    source_timestamp_ms=src["source_timestamp_ms"],
+                    confidence=src["confidence"],
+                    created_at=now,
+                )
+
+    def _persist_book_audio_transcribed_logs(
+        self,
+        *,
+        profile_id: str,
+        chapter_id: str,
+        specs: list[dict[str, Any]],
+        status: str,
+        error_code: str | None = None,
+    ) -> list[TranscriptLogOut]:
+        if not specs:
+            return []
+        committed: list[TranscriptLogOut] = []
+        now = _utc_now()
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    for spec in specs:
+                        meta = dict(spec.get("metadata") or {})
+                        meta["status"] = status
+                        if error_code:
+                            meta["error_code"] = error_code
+                        log_out = batch.stage_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            speaker=spec.get("speaker", "user"),
+                            source=spec.get("source", "local"),
+                            event_type="book.audio_transcribed",
+                            raw_text=spec.get("raw_text", ""),
+                            session_id=None,
+                            chapter_id=chapter_id,
+                            is_final=True,
+                            language=spec.get("language") or "auto",
+                            audio_id=spec.get("audio_id"),
+                            annotation_id=spec.get("annotation_id"),
+                            metadata=meta,
+                            created_at=now,
+                        )
+                        committed.append(log_out)
+            batch.flush_after_commit()
+        return committed
 
     @staticmethod
     def _ensure_profile_row(conn: sqlite3.Connection, profile_id: str) -> sqlite3.Row:
@@ -941,118 +1458,161 @@ class BookService:
         profile_memories = self.memory.list_memories(profile_id)
         now = _utc_now()
 
-        with closing(get_connection(self.config.db_path)) as conn:
-            with begin_immediate(conn):
-                profile_row = self._ensure_profile_row(conn, profile_id)
-                target_lang = payload.language_mode or profile_row["preferred_language"] or "auto"
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    profile_row = self._ensure_profile_row(conn, profile_id)
+                    target_lang = payload.language_mode or profile_row["preferred_language"] or "auto"
 
-                selected_session_ids: list[str] | None = None
-                if payload.session_ids is not None:
-                    selected_session_ids = list(dict.fromkeys(payload.session_ids))
-                    if selected_session_ids:
+                    selected_session_ids: list[str] | None = None
+                    if payload.session_ids is not None:
+                        selected_session_ids = list(dict.fromkeys(payload.session_ids))
+                        if selected_session_ids:
+                            placeholders = ",".join("?" for _ in selected_session_ids)
+                            found_rows = conn.execute(
+                                f"""
+                                SELECT id
+                                FROM sessions
+                                WHERE profile_id = ? AND id IN ({placeholders})
+                                """,
+                                (profile_id, *selected_session_ids),
+                            ).fetchall()
+                            if len(found_rows) != len(selected_session_ids):
+                                raise BiographerAppError(
+                                    404,
+                                    "SESSION_NOT_FOUND",
+                                    "One or more session_ids do not exist for this profile.",
+                                )
+
+                    # Query eligible user turns chronologically
+                    if selected_session_ids is not None and not selected_session_ids:
+                        turn_rows: list[sqlite3.Row] = []
+                    elif selected_session_ids:
                         placeholders = ",".join("?" for _ in selected_session_ids)
-                        found_rows = conn.execute(
+                        turn_rows = conn.execute(
                             f"""
-                            SELECT id
-                            FROM sessions
-                            WHERE profile_id = ? AND id IN ({placeholders})
+                            SELECT t.*, s.session_number
+                            FROM turns t
+                            JOIN sessions s ON s.id = t.session_id
+                            WHERE t.profile_id = ?
+                              AND s.profile_id = ?
+                              AND t.role = 'user'
+                              AND t.session_id IN ({placeholders})
+                            ORDER BY s.session_number ASC, t.turn_index ASC, t.created_at ASC
                             """,
-                            (profile_id, *selected_session_ids),
+                            (profile_id, profile_id, *selected_session_ids),
                         ).fetchall()
-                        if len(found_rows) != len(selected_session_ids):
-                            raise BiographerAppError(
-                                404,
-                                "SESSION_NOT_FOUND",
-                                "One or more session_ids do not exist for this profile.",
-                            )
+                    else:
+                        turn_rows = conn.execute(
+                            """
+                            SELECT t.*, s.session_number
+                            FROM turns t
+                            JOIN sessions s ON s.id = t.session_id
+                            WHERE t.profile_id = ?
+                              AND s.profile_id = ?
+                              AND t.role = 'user'
+                            ORDER BY s.session_number ASC, t.turn_index ASC, t.created_at ASC
+                            """,
+                            (profile_id, profile_id),
+                        ).fetchall()
 
-                # Query eligible user turns chronologically
-                if selected_session_ids is not None and not selected_session_ids:
-                    turn_rows: list[sqlite3.Row] = []
-                elif selected_session_ids:
-                    placeholders = ",".join("?" for _ in selected_session_ids)
-                    turn_rows = conn.execute(
-                        f"""
-                        SELECT t.*, s.session_number
-                        FROM turns t
-                        JOIN sessions s ON s.id = t.session_id
-                        WHERE t.profile_id = ?
-                          AND s.profile_id = ?
-                          AND t.role = 'user'
-                          AND t.session_id IN ({placeholders})
-                        ORDER BY s.session_number ASC, t.turn_index ASC, t.created_at ASC
-                        """,
-                        (profile_id, profile_id, *selected_session_ids),
-                    ).fetchall()
-                else:
-                    turn_rows = conn.execute(
-                        """
-                        SELECT t.*, s.session_number
-                        FROM turns t
-                        JOIN sessions s ON s.id = t.session_id
-                        WHERE t.profile_id = ?
-                          AND s.profile_id = ?
-                          AND t.role = 'user'
-                        ORDER BY s.session_number ASC, t.turn_index ASC, t.created_at ASC
-                        """,
-                        (profile_id, profile_id),
-                    ).fetchall()
+                    distilled_entries_by_era: dict[LifeEra, list[StoryEntryOut]] = {}
+                    new_entries_by_era: dict[LifeEra, list[StoryEntryOut]] = {}
+                    updated_existing_eras: set[LifeEra] = set()
+                    entry_sources: dict[str, dict[str, Any]] = {}
 
-                distilled_entries_by_era: dict[LifeEra, list[StoryEntryOut]] = {}
-                new_entries_by_era: dict[LifeEra, list[StoryEntryOut]] = {}
-                updated_existing_eras: set[LifeEra] = set()
-                for turn in turn_rows:
-                    if turn["affect_tag"] == "hesitant_skip":
-                        continue
-                    clean_text = self.language.normalize_nfc(turn["text"] or "").strip()
-                    if not clean_text:
-                        # Uncaptioned audio-only or empty turns are never fabricated (INV-8)
-                        continue
+                    for turn in turn_rows:
+                        if turn["affect_tag"] == "hesitant_skip":
+                            continue
+                        clean_text = self.language.normalize_nfc(turn["text"] or "").strip()
+                        if not clean_text:
+                            # Uncaptioned audio-only or empty turns are never fabricated (INV-8)
+                            continue
 
-                    meta = self._distill_turn_metadata(
-                        text=clean_text,
-                        affect_tag=turn["affect_tag"],
-                        profile_memories=profile_memories,
-                    )
-                    era: LifeEra = meta["era"]
+                        meta = self._distill_turn_metadata(
+                            text=clean_text,
+                            affect_tag=turn["affect_tag"],
+                            profile_memories=profile_memories,
+                        )
+                        era: LifeEra = meta["era"]
 
-                    existing_entry = conn.execute(
-                        """
-                        SELECT *
-                        FROM story_entries
-                        WHERE profile_id = ? AND source_turn_id = ?
-                        """,
-                        (profile_id, turn["id"]),
-                    ).fetchone()
+                        existing_entry = conn.execute(
+                            """
+                            SELECT *
+                            FROM story_entries
+                            WHERE profile_id = ? AND source_turn_id = ?
+                            """,
+                            (profile_id, turn["id"]),
+                        ).fetchone()
 
-                    is_new_entry = False
-                    if existing_entry is not None:
-                        entry_id = existing_entry["id"]
-                        if existing_entry["reconciled_revision_id"] is None:
-                            changed = (
-                                existing_entry["era"] != era
-                                or existing_entry["narrative_text"] != meta["narrative_text"]
-                                or existing_entry["title"] != meta["title"]
-                                or existing_entry["year_start"] != meta["year_start"]
-                            )
-                            if changed:
-                                updated_existing_eras.add(era)
+                        is_new_entry = False
+                        changed = False
+                        if existing_entry is not None:
+                            entry_id = existing_entry["id"]
+                            if existing_entry["reconciled_revision_id"] is None:
+                                changed = (
+                                    existing_entry["era"] != era
+                                    or existing_entry["narrative_text"] != meta["narrative_text"]
+                                    or existing_entry["title"] != meta["title"]
+                                    or existing_entry["year_start"] != meta["year_start"]
+                                )
+                                if changed:
+                                    updated_existing_eras.add(era)
+                                conn.execute(
+                                    """
+                                    UPDATE story_entries
+                                    SET era = ?,
+                                        year_start = ?,
+                                        year_end = ?,
+                                        title = ?,
+                                        narrative_text = ?,
+                                        search_aliases = ?,
+                                        topic_tags_json = ?,
+                                        people_tags_json = ?,
+                                        place_tags_json = ?,
+                                        updated_at = ?
+                                    WHERE id = ? AND profile_id = ?
+                                    """,
+                                    (
+                                        era,
+                                        meta["year_start"],
+                                        meta["year_end"],
+                                        meta["title"],
+                                        meta["narrative_text"],
+                                        meta["search_aliases"],
+                                        json.dumps(meta["topic_tags"], ensure_ascii=False),
+                                        json.dumps(meta["people_tags"], ensure_ascii=False),
+                                        json.dumps(meta["place_tags"], ensure_ascii=False),
+                                        now,
+                                        entry_id,
+                                        profile_id,
+                                    ),
+                                )
+                                self._upsert_story_fts(
+                                    conn,
+                                    entry_id=entry_id,
+                                    profile_id=profile_id,
+                                    title=meta["title"],
+                                    narrative_text=meta["narrative_text"],
+                                    search_aliases=meta["search_aliases"],
+                                )
+                        else:
+                            is_new_entry = True
+                            entry_id = str(uuid.uuid4())
                             conn.execute(
                                 """
-                                UPDATE story_entries
-                                SET era = ?,
-                                    year_start = ?,
-                                    year_end = ?,
-                                    title = ?,
-                                    narrative_text = ?,
-                                    search_aliases = ?,
-                                    topic_tags_json = ?,
-                                    people_tags_json = ?,
-                                    place_tags_json = ?,
-                                    updated_at = ?
-                                WHERE id = ? AND profile_id = ?
+                                INSERT INTO story_entries (
+                                    id, profile_id, chapter_id, source_turn_id, source_audio_id,
+                                    era, year_start, year_end, title, narrative_text,
+                                    search_aliases, topic_tags_json, people_tags_json,
+                                    place_tags_json, reconciled_revision_id, created_at, updated_at
+                                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                                 """,
                                 (
+                                    entry_id,
+                                    profile_id,
+                                    turn["id"],
+                                    turn["audio_id"],
                                     era,
                                     meta["year_start"],
                                     meta["year_end"],
@@ -1063,8 +1623,7 @@ class BookService:
                                     json.dumps(meta["people_tags"], ensure_ascii=False),
                                     json.dumps(meta["place_tags"], ensure_ascii=False),
                                     now,
-                                    entry_id,
-                                    profile_id,
+                                    now,
                                 ),
                             )
                             self._upsert_story_fts(
@@ -1075,262 +1634,370 @@ class BookService:
                                 narrative_text=meta["narrative_text"],
                                 search_aliases=meta["search_aliases"],
                             )
-                    else:
-                        is_new_entry = True
-                        entry_id = str(uuid.uuid4())
-                        conn.execute(
-                            """
-                            INSERT INTO story_entries (
-                                id, profile_id, chapter_id, source_turn_id, source_audio_id,
-                                era, year_start, year_end, title, narrative_text,
-                                search_aliases, topic_tags_json, people_tags_json,
-                                place_tags_json, reconciled_revision_id, created_at, updated_at
-                            ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-                            """,
-                            (
-                                entry_id,
-                                profile_id,
-                                turn["id"],
-                                turn["audio_id"],
-                                era,
-                                meta["year_start"],
-                                meta["year_end"],
-                                meta["title"],
-                                meta["narrative_text"],
-                                meta["search_aliases"],
-                                json.dumps(meta["topic_tags"], ensure_ascii=False),
-                                json.dumps(meta["people_tags"], ensure_ascii=False),
-                                json.dumps(meta["place_tags"], ensure_ascii=False),
-                                now,
-                                now,
-                            ),
-                        )
-                        self._upsert_story_fts(
-                            conn,
-                            entry_id=entry_id,
-                            profile_id=profile_id,
-                            title=meta["title"],
-                            narrative_text=meta["narrative_text"],
-                            search_aliases=meta["search_aliases"],
-                        )
 
-                    refreshed = conn.execute(
-                        "SELECT * FROM story_entries WHERE id = ? AND profile_id = ?",
-                        (entry_id, profile_id),
-                    ).fetchone()
-                    assert refreshed is not None
-                    entry_out = self._row_to_story_entry(refreshed)
-                    distilled_entries_by_era.setdefault(entry_out.era, []).append(entry_out)
-                    if is_new_entry or entry_out.chapter_id is None:
-                        new_entries_by_era.setdefault(entry_out.era, []).append(entry_out)
-
-                # Group into thematic chapters by chronological era
-                for era in _VALID_ERAS:
-                    entries = distilled_entries_by_era.get(era, [])
-                    if not entries:
-                        continue
-
-                    slug = _CHAPTER_TEMPLATES[era]["slug"]
-                    existing_ch = conn.execute(
-                        """
-                        SELECT *
-                        FROM chapters
-                        WHERE profile_id = ? AND slug = ?
-                        """,
-                        (profile_id, slug),
-                    ).fetchone()
-
-                    if existing_ch is None:
-                        chapter_title, compiled_content = self._compose_chapter_content(
-                            era=era,
-                            entries=entries,
-                            language_mode=target_lang,
+                        tl_id, tl_ts, tl_ts_ms = self._lookup_turn_transcript_log(
+                            conn, profile_id, turn["id"]
                         )
-                        chapter_id = str(uuid.uuid4())
-                        rev_id = str(uuid.uuid4())
-                        conn.execute(
-                            """
-                            INSERT INTO chapters (
-                                id, profile_id, slug, title, era,
-                                current_version, current_revision_id, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
-                            """,
-                            (
-                                chapter_id,
-                                profile_id,
-                                slug,
-                                chapter_title,
-                                era,
-                                rev_id,
-                                now,
-                                now,
-                            ),
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO chapter_revisions (
-                                id, chapter_id, profile_id, version, parent_revision_id,
-                                content, change_summary, engine_used, created_at
-                            ) VALUES (?, ?, ?, 1, NULL, ?, ?, 'local', ?)
-                            """,
-                            (
-                                rev_id,
-                                chapter_id,
-                                profile_id,
-                                compiled_content,
-                                "Initial compilation from interview turns",
-                                now,
-                            ),
-                        )
-                    else:
-                        chapter_id = existing_ch["id"]
-                        cur_rev = conn.execute(
-                            """
-                            SELECT *
-                            FROM chapter_revisions
-                            WHERE id = ? AND chapter_id = ?
-                            """,
-                            (existing_ch["current_revision_id"], chapter_id),
-                        ).fetchone()
-                        cur_content = (
-                            self.language.normalize_nfc(cur_rev["content"])
-                            if cur_rev is not None
-                            else ""
-                        )
-
-                        all_ch_rows = conn.execute(
-                            """
-                            SELECT *
-                            FROM story_entries
-                            WHERE profile_id = ? AND chapter_id = ?
-                            ORDER BY COALESCE(year_start, 9999) ASC, created_at ASC, id ASC
-                            """,
-                            (profile_id, chapter_id),
-                        ).fetchall()
-                        merged_by_id: dict[str, StoryEntryOut] = {
-                            r["id"]: self._row_to_story_entry(r) for r in all_ch_rows
+                        src_info = {
+                            "session_id": turn["session_id"],
+                            "turn_id": turn["id"],
+                            "transcript_log_id": tl_id,
+                            "audio_id": turn["audio_id"],
+                            "source_quote": clean_text[:280],
+                            "source_timestamp": tl_ts or turn["created_at"],
+                            "source_timestamp_ms": tl_ts_ms,
                         }
-                        for e in entries:
-                            merged_by_id[e.id] = e
-                        all_entries = list(merged_by_id.values())
+                        entry_sources[entry_id] = src_info
 
-                        chapter_title, compiled_content = self._compose_chapter_content(
-                            era=era,
-                            entries=all_entries,
-                            language_mode=target_lang,
-                        )
-
-                        added_for_era = new_entries_by_era.get(era, [])
-                        lang_explicitly_changed = (
-                            payload.language_mode is not None
-                            and chapter_title != existing_ch["title"]
-                        )
-                        should_update_chapter = (
-                            era in updated_existing_eras
-                            or bool(added_for_era)
-                            or lang_explicitly_changed
-                        )
-                        if should_update_chapter:
-                            if (
-                                added_for_era
-                                and cur_content
-                                and not lang_explicitly_changed
-                                and era not in updated_existing_eras
-                            ):
-                                # Preserve prior manual/LLM expansions while appending new entries
-                                use_hi = (
-                                    True
-                                    if target_lang == "hindi"
-                                    else (
-                                        False
-                                        if target_lang == "hinglish"
-                                        else bool(_DEVANAGARI_RE.search(cur_content))
-                                    )
-                                )
-                                sorted_added = sorted(
-                                    added_for_era,
-                                    key=lambda e: (e.year_start or 9999, e.created_at, e.id),
-                                )
-                                extra_paras = [
-                                    self._format_entry_paragraph(e, use_hindi=use_hi)
-                                    for e in sorted_added
-                                ]
-                                next_content = self.language.normalize_nfc(
-                                    _strip_markdown_syntax(
-                                        "\n\n".join([cur_content, *extra_paras])
-                                    )
-                                )
-                            else:
-                                next_content = compiled_content
-
-                            if next_content != cur_content or lang_explicitly_changed:
-                                # INV-1: Always insert immutable new revision (version = prev + 1)
-                                prev_version = int(existing_ch["current_version"])
-                                new_version = prev_version + 1
-                                new_rev_id = str(uuid.uuid4())
-                                conn.execute(
-                                    """
-                                    INSERT INTO chapter_revisions (
-                                        id, chapter_id, profile_id, version, parent_revision_id,
-                                        content, change_summary, engine_used, created_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'local', ?)
-                                    """,
-                                    (
-                                        new_rev_id,
-                                        chapter_id,
-                                        profile_id,
-                                        new_version,
-                                        existing_ch["current_revision_id"],
-                                        next_content,
-                                        "Recompiled from interview entries",
-                                        now,
-                                    ),
-                                )
-                                conn.execute(
-                                    """
-                                    UPDATE chapters
-                                    SET title = ?,
-                                        current_version = ?,
-                                        current_revision_id = ?,
-                                        updated_at = ?
-                                    WHERE id = ? AND profile_id = ?
-                                    """,
-                                    (
-                                        chapter_title,
-                                        new_version,
-                                        new_rev_id,
-                                        now,
-                                        chapter_id,
-                                        profile_id,
-                                    ),
-                                )
-                                self._remap_pending_annotations_in_tx(
-                                    conn=conn,
-                                    chapter_id=chapter_id,
-                                    profile_id=profile_id,
-                                    new_revision_id=new_rev_id,
-                                    new_content=next_content,
-                                    now=now,
-                                )
-
-                    # Link distilled story_entries to their chapter
-                    for entry in entries:
-                        if entry.chapter_id != chapter_id:
-                            conn.execute(
-                                """
-                                UPDATE story_entries
-                                SET chapter_id = ?, updated_at = ?
-                                WHERE id = ? AND profile_id = ?
-                                """,
-                                (chapter_id, now, entry.id, profile_id),
+                        has_story_prov = conn.execute(
+                            """
+                            SELECT 1
+                            FROM provenance_links
+                            WHERE profile_id = ?
+                              AND target_type = 'story_entry'
+                              AND target_id = ?
+                            LIMIT 1
+                            """,
+                            (profile_id, entry_id),
+                        ).fetchone()
+                        if has_story_prov is None:
+                            batch.stage_provenance_in_tx(
+                                conn,
+                                profile_id=profile_id,
+                                target_type="story_entry",
+                                target_id=entry_id,
+                                source_kind="turn",
+                                target_excerpt=meta["title"][:160],
+                                session_id=src_info["session_id"],
+                                turn_id=src_info["turn_id"],
+                                transcript_log_id=src_info["transcript_log_id"],
+                                audio_id=src_info["audio_id"],
+                                source_quote=src_info["source_quote"],
+                                source_timestamp=src_info["source_timestamp"],
+                                source_timestamp_ms=src_info["source_timestamp_ms"],
+                                created_at=now,
                             )
 
-                timeline_count = int(
-                    conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM story_entries WHERE profile_id = ?",
-                        (profile_id,),
-                    ).fetchone()["cnt"]
-                )
+                        refreshed = conn.execute(
+                            "SELECT * FROM story_entries WHERE id = ? AND profile_id = ?",
+                            (entry_id, profile_id),
+                        ).fetchone()
+                        assert refreshed is not None
+                        entry_out = self._row_to_story_entry(refreshed)
+                        distilled_entries_by_era.setdefault(entry_out.era, []).append(entry_out)
+                        if is_new_entry or entry_out.chapter_id is None:
+                            new_entries_by_era.setdefault(entry_out.era, []).append(entry_out)
+
+                    # Group into thematic chapters by chronological era
+                    for era in _VALID_ERAS:
+                        entries = distilled_entries_by_era.get(era, [])
+                        if not entries:
+                            continue
+
+                        slug = _CHAPTER_TEMPLATES[era]["slug"]
+                        existing_ch = conn.execute(
+                            """
+                            SELECT *
+                            FROM chapters
+                            WHERE profile_id = ? AND slug = ?
+                            """,
+                            (profile_id, slug),
+                        ).fetchone()
+
+                        if existing_ch is None:
+                            chapter_title, compiled_content = self._compose_chapter_content(
+                                era=era,
+                                entries=entries,
+                                language_mode=target_lang,
+                            )
+                            use_hi_new = (
+                                True
+                                if target_lang == "hindi"
+                                else (
+                                    False
+                                    if target_lang == "hinglish"
+                                    else (
+                                        sum(
+                                            1
+                                            for e in entries
+                                            if _DEVANAGARI_RE.search(e.narrative_text)
+                                        )
+                                        > (len(entries) / 2)
+                                    )
+                                )
+                            )
+                            chapter_id = str(uuid.uuid4())
+                            rev_id = str(uuid.uuid4())
+                            conn.execute(
+                                """
+                                INSERT INTO chapters (
+                                    id, profile_id, slug, title, era,
+                                    current_version, current_revision_id, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+                                """,
+                                (
+                                    chapter_id,
+                                    profile_id,
+                                    slug,
+                                    chapter_title,
+                                    era,
+                                    rev_id,
+                                    now,
+                                    now,
+                                ),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO chapter_revisions (
+                                    id, chapter_id, profile_id, version, parent_revision_id,
+                                    content, change_summary, engine_used, created_at
+                                ) VALUES (?, ?, ?, 1, NULL, ?, ?, 'local', ?)
+                                """,
+                                (
+                                    rev_id,
+                                    chapter_id,
+                                    profile_id,
+                                    compiled_content,
+                                    "Initial compilation from interview turns",
+                                    now,
+                                ),
+                            )
+                            self._stage_compiled_chapter_provenance_in_tx(
+                                conn,
+                                batch=batch,
+                                profile_id=profile_id,
+                                chapter_id=chapter_id,
+                                rev_id=rev_id,
+                                content=compiled_content,
+                                entries=entries,
+                                entry_sources=entry_sources,
+                                use_hindi=use_hi_new,
+                                now=now,
+                                skip_intro=True,
+                                base_para_offset=0,
+                            )
+                        else:
+                            chapter_id = existing_ch["id"]
+                            cur_rev = conn.execute(
+                                """
+                                SELECT *
+                                FROM chapter_revisions
+                                WHERE id = ? AND chapter_id = ?
+                                """,
+                                (existing_ch["current_revision_id"], chapter_id),
+                            ).fetchone()
+                            cur_content = (
+                                self.language.normalize_nfc(cur_rev["content"])
+                                if cur_rev is not None
+                                else ""
+                            )
+
+                            all_ch_rows = conn.execute(
+                                """
+                                SELECT *
+                                FROM story_entries
+                                WHERE profile_id = ? AND chapter_id = ?
+                                ORDER BY COALESCE(year_start, 9999) ASC, created_at ASC, id ASC
+                                """,
+                                (profile_id, chapter_id),
+                            ).fetchall()
+                            merged_by_id: dict[str, StoryEntryOut] = {
+                                r["id"]: self._row_to_story_entry(r) for r in all_ch_rows
+                            }
+                            for e in entries:
+                                merged_by_id[e.id] = e
+                            all_entries = list(merged_by_id.values())
+
+                            chapter_title, compiled_content = self._compose_chapter_content(
+                                era=era,
+                                entries=all_entries,
+                                language_mode=target_lang,
+                            )
+
+                            added_for_era = new_entries_by_era.get(era, [])
+                            lang_explicitly_changed = (
+                                payload.language_mode is not None
+                                and chapter_title != existing_ch["title"]
+                            )
+                            should_update_chapter = (
+                                era in updated_existing_eras
+                                or bool(added_for_era)
+                                or lang_explicitly_changed
+                            )
+                            if should_update_chapter:
+                                appended_mode = bool(
+                                    added_for_era
+                                    and cur_content
+                                    and not lang_explicitly_changed
+                                    and era not in updated_existing_eras
+                                )
+                                if appended_mode:
+                                    # Preserve prior manual/LLM expansions while appending new entries
+                                    use_hi = (
+                                        True
+                                        if target_lang == "hindi"
+                                        else (
+                                            False
+                                            if target_lang == "hinglish"
+                                            else bool(_DEVANAGARI_RE.search(cur_content))
+                                        )
+                                    )
+                                    sorted_added = sorted(
+                                        added_for_era,
+                                        key=lambda e: (e.year_start or 9999, e.created_at, e.id),
+                                    )
+                                    extra_paras = [
+                                        self._format_entry_paragraph(e, use_hindi=use_hi)
+                                        for e in sorted_added
+                                    ]
+                                    next_content = self.language.normalize_nfc(
+                                        _strip_markdown_syntax(
+                                            "\n\n".join([cur_content, *extra_paras])
+                                        )
+                                    )
+                                else:
+                                    sorted_added = []
+                                    use_hi = (
+                                        True
+                                        if target_lang == "hindi"
+                                        else (
+                                            False
+                                            if target_lang == "hinglish"
+                                            else (
+                                                sum(
+                                                    1
+                                                    for e in all_entries
+                                                    if _DEVANAGARI_RE.search(e.narrative_text)
+                                                )
+                                                > (len(all_entries) / 2)
+                                            )
+                                        )
+                                    )
+                                    next_content = compiled_content
+
+                                if next_content != cur_content or lang_explicitly_changed:
+                                    # INV-1: Always insert immutable new revision (version = prev + 1)
+                                    prev_version = int(existing_ch["current_version"])
+                                    new_version = prev_version + 1
+                                    new_rev_id = str(uuid.uuid4())
+                                    conn.execute(
+                                        """
+                                        INSERT INTO chapter_revisions (
+                                            id, chapter_id, profile_id, version, parent_revision_id,
+                                            content, change_summary, engine_used, created_at
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'local', ?)
+                                        """,
+                                        (
+                                            new_rev_id,
+                                            chapter_id,
+                                            profile_id,
+                                            new_version,
+                                            existing_ch["current_revision_id"],
+                                            next_content,
+                                            "Recompiled from interview entries",
+                                            now,
+                                        ),
+                                    )
+                                    conn.execute(
+                                        """
+                                        UPDATE chapters
+                                        SET title = ?,
+                                            current_version = ?,
+                                            current_revision_id = ?,
+                                            updated_at = ?
+                                        WHERE id = ? AND profile_id = ?
+                                        """,
+                                        (
+                                            chapter_title,
+                                            new_version,
+                                            new_rev_id,
+                                            now,
+                                            chapter_id,
+                                            profile_id,
+                                        ),
+                                    )
+                                    self._remap_pending_annotations_in_tx(
+                                        conn=conn,
+                                        chapter_id=chapter_id,
+                                        profile_id=profile_id,
+                                        new_revision_id=new_rev_id,
+                                        new_content=next_content,
+                                        now=now,
+                                    )
+                                    if appended_mode and cur_rev is not None:
+                                        self._carry_forward_revision_provenance_in_tx(
+                                            conn,
+                                            batch=batch,
+                                            profile_id=profile_id,
+                                            chapter_id=chapter_id,
+                                            from_revision_id=cur_rev["id"],
+                                            to_revision_id=new_rev_id,
+                                            from_content=cur_content,
+                                            to_content=next_content,
+                                            now=now,
+                                        )
+                                        base_cnt = len(self._split_paragraphs_nfc(cur_content))
+                                        self._stage_compiled_chapter_provenance_in_tx(
+                                            conn,
+                                            batch=batch,
+                                            profile_id=profile_id,
+                                            chapter_id=chapter_id,
+                                            rev_id=new_rev_id,
+                                            content=next_content,
+                                            entries=sorted_added,
+                                            entry_sources=entry_sources,
+                                            use_hindi=use_hi,
+                                            now=now,
+                                            skip_intro=False,
+                                            base_para_offset=base_cnt,
+                                        )
+                                    elif next_content == cur_content and cur_rev is not None:
+                                        self._carry_forward_revision_provenance_in_tx(
+                                            conn,
+                                            batch=batch,
+                                            profile_id=profile_id,
+                                            chapter_id=chapter_id,
+                                            from_revision_id=cur_rev["id"],
+                                            to_revision_id=new_rev_id,
+                                            from_content=cur_content,
+                                            to_content=next_content,
+                                            now=now,
+                                        )
+                                    else:
+                                        self._stage_compiled_chapter_provenance_in_tx(
+                                            conn,
+                                            batch=batch,
+                                            profile_id=profile_id,
+                                            chapter_id=chapter_id,
+                                            rev_id=new_rev_id,
+                                            content=next_content,
+                                            entries=all_entries,
+                                            entry_sources=entry_sources,
+                                            use_hindi=use_hi,
+                                            now=now,
+                                            skip_intro=True,
+                                            base_para_offset=0,
+                                        )
+
+                        # Link distilled story_entries to their chapter
+                        for entry in entries:
+                            if entry.chapter_id != chapter_id:
+                                conn.execute(
+                                    """
+                                    UPDATE story_entries
+                                    SET chapter_id = ?, updated_at = ?
+                                    WHERE id = ? AND profile_id = ?
+                                    """,
+                                    (chapter_id, now, entry.id, profile_id),
+                                )
+
+                    timeline_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM story_entries WHERE profile_id = ?",
+                            (profile_id,),
+                        ).fetchone()["cnt"]
+                    )
+            batch.flush_after_commit()
 
         chapters = self.list_chapters(profile_id)
         return BookCompileOut(
@@ -1533,11 +2200,90 @@ class BookService:
         ).fetchall()
         entries = [self._row_to_story_entry(r) for r in entry_rows]
 
+        rev_id = rev_row["id"]
+        para_count = len(self._split_paragraphs_nfc(rev_row["content"] or ""))
+        prov_rev_count = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM provenance_links
+                WHERE profile_id = ?
+                  AND target_id = ?
+                  AND (
+                      target_type = 'chapter_revision'
+                      OR (
+                          target_type = 'chapter_paragraph'
+                          AND target_sub_index IS NOT NULL
+                          AND target_sub_index >= 0
+                          AND target_sub_index < ?
+                      )
+                  )
+                """,
+                (profile_id, rev_id, para_count),
+            ).fetchone()["cnt"]
+        )
+        if prov_rev_count == 0 and rev_row["parent_revision_id"]:
+            # Pre-migration revision fallback count matching get_chapter_provenance
+            legacy_ann_cnt = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM annotations
+                    WHERE profile_id = ?
+                      AND chapter_id = ?
+                      AND chapter_revision_id = ?
+                      AND status = 'applied'
+                    """,
+                    (profile_id, chapter_id, rev_row["parent_revision_id"]),
+                ).fetchone()["cnt"]
+            )
+            prov_rev_count += legacy_ann_cnt
+
+        prov_story_count = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM provenance_links
+                WHERE profile_id = ?
+                  AND target_type = 'story_entry'
+                  AND target_id IN (
+                      SELECT id FROM story_entries WHERE chapter_id = ? AND profile_id = ?
+                  )
+                """,
+                (profile_id, chapter_id, profile_id),
+            ).fetchone()["cnt"]
+        )
+        legacy_story_count = 0
+        if entries:
+            linked_story_ids = {
+                r["target_id"]
+                for r in conn.execute(
+                    """
+                    SELECT DISTINCT target_id
+                    FROM provenance_links
+                    WHERE profile_id = ?
+                      AND target_type = 'story_entry'
+                      AND target_id IN (
+                          SELECT id FROM story_entries WHERE chapter_id = ? AND profile_id = ?
+                      )
+                    """,
+                    (profile_id, chapter_id, profile_id),
+                ).fetchall()
+            }
+            legacy_story_count = sum(
+                1
+                for e in entries
+                if e.id not in linked_story_ids
+                and (e.source_turn_id is not None or e.source_audio_id is not None)
+            )
+        provenance_count = prov_rev_count + prov_story_count + legacy_story_count
+
         return ChapterDetailOut(
             chapter=self._row_to_chapter_summary(chapter_row, pending_count),
             revision=self._row_to_revision(rev_row),
             annotations=annotations,
             story_entries=entries,
+            provenance_count=provenance_count,
         )
 
     def get_chapter_detail(self, chapter_id: str) -> ChapterDetailOut:
@@ -1660,186 +2406,267 @@ class BookService:
                 "selected_quote must not be empty.",
             )
 
-        now = _utc_now()
         with closing(get_connection(self.config.db_path)) as conn:
-            with begin_immediate(conn):
-                chapter_row = conn.execute(
-                    "SELECT * FROM chapters WHERE id = ?",
-                    (chapter_id,),
-                ).fetchone()
-                if chapter_row is None:
-                    raise BiographerAppError(
-                        404,
-                        "CHAPTER_NOT_FOUND",
-                        f"Chapter '{chapter_id}' was not found.",
-                    )
-                profile_id = chapter_row["profile_id"]
+            pre_ch = conn.execute(
+                "SELECT profile_id FROM chapters WHERE id = ?",
+                (chapter_id,),
+            ).fetchone()
+            if pre_ch is None:
+                raise BiographerAppError(
+                    404,
+                    "CHAPTER_NOT_FOUND",
+                    f"Chapter '{chapter_id}' was not found.",
+                )
+            profile_id: str = pre_ch["profile_id"]
 
-                # INV-2: Verify audio_id ownership directly against audio_assets
-                if payload.audio_id is not None:
-                    audio_row = conn.execute(
-                        "SELECT id, profile_id FROM audio_assets WHERE id = ?",
-                        (payload.audio_id,),
+        now = _utc_now()
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    chapter_row = conn.execute(
+                        "SELECT * FROM chapters WHERE id = ?",
+                        (chapter_id,),
                     ).fetchone()
-                    if audio_row is None or audio_row["profile_id"] != profile_id:
+                    if chapter_row is None or chapter_row["profile_id"] != profile_id:
                         raise BiographerAppError(
                             404,
-                            "AUDIO_NOT_FOUND",
-                            f"Audio asset '{payload.audio_id}' was not found.",
+                            "CHAPTER_NOT_FOUND",
+                            f"Chapter '{chapter_id}' was not found.",
                         )
 
-                submitted_rev = conn.execute(
-                    """
-                    SELECT *
-                    FROM chapter_revisions
-                    WHERE id = ? AND chapter_id = ? AND profile_id = ?
-                    """,
-                    (payload.chapter_revision_id, chapter_id, profile_id),
-                ).fetchone()
-                if submitted_rev is None:
-                    raise BiographerAppError(
-                        404,
-                        "REVISION_NOT_FOUND",
-                        f"Revision '{payload.chapter_revision_id}' was not found for chapter '{chapter_id}'.",
-                    )
+                    # INV-2: Verify audio_id ownership directly against audio_assets
+                    if payload.audio_id is not None:
+                        audio_row = conn.execute(
+                            "SELECT id, profile_id FROM audio_assets WHERE id = ?",
+                            (payload.audio_id,),
+                        ).fetchone()
+                        if audio_row is None or audio_row["profile_id"] != profile_id:
+                            raise BiographerAppError(
+                                404,
+                                "AUDIO_NOT_FOUND",
+                                f"Audio asset '{payload.audio_id}' was not found.",
+                            )
 
-                current_rev = conn.execute(
-                    """
-                    SELECT *
-                    FROM chapter_revisions
-                    WHERE id = ? AND chapter_id = ? AND profile_id = ?
-                    """,
-                    (chapter_row["current_revision_id"], chapter_id, profile_id),
-                ).fetchone()
-                assert current_rev is not None
-
-                current_content = self.language.normalize_nfc(current_rev["content"])
-                submitted_content = self.language.normalize_nfc(submitted_rev["content"])
-
-                # Validate offsets against the revision the client anchored on
-                start_off = payload.start_offset
-                end_off = payload.end_offset
-                if (
-                    start_off < 0
-                    or end_off <= start_off
-                    or end_off > len(submitted_content)
-                    or submitted_content[start_off:end_off] != nfc_quote
-                ):
-                    raise BiographerAppError(
-                        422,
-                        "INVALID_HIGHLIGHT_ANCHOR",
-                        "Highlight code-point offsets do not match selected_quote on the target revision.",
-                    )
-
-                target_rev_id = current_rev["id"]
-                final_start = start_off
-                final_end = end_off
-                final_prefix = nfc_prefix
-                final_suffix = nfc_suffix
-
-                if submitted_rev["id"] != current_rev["id"]:
-                    remapped = self._find_unique_strict_anchor(
-                        content=current_content,
-                        quote=nfc_quote,
-                        prefix=nfc_prefix,
-                        suffix=nfc_suffix,
-                    )
-                    if remapped is None:
+                    submitted_rev = conn.execute(
+                        """
+                        SELECT *
+                        FROM chapter_revisions
+                        WHERE id = ? AND chapter_id = ? AND profile_id = ?
+                        """,
+                        (payload.chapter_revision_id, chapter_id, profile_id),
+                    ).fetchone()
+                    if submitted_rev is None:
                         raise BiographerAppError(
-                            409,
-                            "STALE_REVISION",
-                            "Chapter was updated to a newer revision and highlight anchor could not be uniquely matched.",
+                            404,
+                            "REVISION_NOT_FOUND",
+                            f"Revision '{payload.chapter_revision_id}' was not found for chapter '{chapter_id}'.",
                         )
-                    final_start, final_end = remapped
-                    final_prefix = current_content[max(0, final_start - 24) : final_start]
-                    final_suffix = current_content[
-                        final_end : min(len(current_content), final_end + 24)
-                    ]
 
-                ann_id = str(uuid.uuid4())
-                conn.execute(
-                    """
-                    INSERT INTO annotations (
-                        id, chapter_id, chapter_revision_id, profile_id,
-                        start_offset, end_offset, selected_quote,
-                        prefix_context, suffix_context, intent,
-                        note_text, audio_id, status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                    """,
-                    (
-                        ann_id,
-                        chapter_id,
-                        target_rev_id,
-                        profile_id,
-                        final_start,
-                        final_end,
-                        nfc_quote,
-                        final_prefix,
-                        final_suffix,
-                        payload.intent,
-                        nfc_note,
-                        payload.audio_id,
-                        now,
-                        now,
-                    ),
-                )
-                created = conn.execute(
-                    "SELECT * FROM annotations WHERE id = ?",
-                    (ann_id,),
-                ).fetchone()
-                assert created is not None
-                return self._row_to_annotation(created)
+                    current_rev = conn.execute(
+                        """
+                        SELECT *
+                        FROM chapter_revisions
+                        WHERE id = ? AND chapter_id = ? AND profile_id = ?
+                        """,
+                        (chapter_row["current_revision_id"], chapter_id, profile_id),
+                    ).fetchone()
+                    assert current_rev is not None
+
+                    current_content = self.language.normalize_nfc(current_rev["content"])
+                    submitted_content = self.language.normalize_nfc(submitted_rev["content"])
+
+                    # Validate offsets against the revision the client anchored on
+                    start_off = payload.start_offset
+                    end_off = payload.end_offset
+                    if (
+                        start_off < 0
+                        or end_off <= start_off
+                        or end_off > len(submitted_content)
+                        or submitted_content[start_off:end_off] != nfc_quote
+                    ):
+                        raise BiographerAppError(
+                            422,
+                            "INVALID_HIGHLIGHT_ANCHOR",
+                            "Highlight code-point offsets do not match selected_quote on the target revision.",
+                        )
+
+                    target_rev_id = current_rev["id"]
+                    final_start = start_off
+                    final_end = end_off
+                    final_prefix = nfc_prefix
+                    final_suffix = nfc_suffix
+
+                    if submitted_rev["id"] != current_rev["id"]:
+                        remapped = self._find_unique_strict_anchor(
+                            content=current_content,
+                            quote=nfc_quote,
+                            prefix=nfc_prefix,
+                            suffix=nfc_suffix,
+                        )
+                        if remapped is None:
+                            raise BiographerAppError(
+                                409,
+                                "STALE_REVISION",
+                                "Chapter was updated to a newer revision and highlight anchor could not be uniquely matched.",
+                            )
+                        final_start, final_end = remapped
+                        final_prefix = current_content[max(0, final_start - 24) : final_start]
+                        final_suffix = current_content[
+                            final_end : min(len(current_content), final_end + 24)
+                        ]
+
+                    ann_id = str(uuid.uuid4())
+                    conn.execute(
+                        """
+                        INSERT INTO annotations (
+                            id, chapter_id, chapter_revision_id, profile_id,
+                            start_offset, end_offset, selected_quote,
+                            prefix_context, suffix_context, intent,
+                            note_text, audio_id, status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                        """,
+                        (
+                            ann_id,
+                            chapter_id,
+                            target_rev_id,
+                            profile_id,
+                            final_start,
+                            final_end,
+                            nfc_quote,
+                            final_prefix,
+                            final_suffix,
+                            payload.intent,
+                            nfc_note,
+                            payload.audio_id,
+                            now,
+                            now,
+                        ),
+                    )
+                    created = conn.execute(
+                        "SELECT * FROM annotations WHERE id = ?",
+                        (ann_id,),
+                    ).fetchone()
+                    assert created is not None
+
+                    log_text = nfc_note if nfc_note else nfc_quote
+                    ann_lang = self.language.detect_script_mode(log_text, "auto")
+                    batch.stage_in_tx(
+                        conn,
+                        profile_id=profile_id,
+                        speaker="user",
+                        source="api",
+                        event_type="book.annotation_created",
+                        raw_text=log_text,
+                        session_id=None,
+                        chapter_id=chapter_id,
+                        is_final=True,
+                        language=ann_lang,
+                        audio_id=payload.audio_id,
+                        annotation_id=ann_id,
+                        metadata={
+                            "chapter_revision_id": target_rev_id,
+                            "intent": payload.intent,
+                            "selected_quote": nfc_quote,
+                            "start_offset": final_start,
+                            "end_offset": final_end,
+                            "status": "pending",
+                        },
+                        created_at=now,
+                    )
+                    ann_out = self._row_to_annotation(created)
+            batch.flush_after_commit()
+            return ann_out
 
     def update_annotation(
         self, annotation_id: str, payload: AnnotationUpdate
     ) -> AnnotationOut:
-        now = _utc_now()
         with closing(get_connection(self.config.db_path)) as conn:
-            with begin_immediate(conn):
-                existing = conn.execute(
-                    "SELECT * FROM annotations WHERE id = ?",
-                    (annotation_id,),
-                ).fetchone()
-                if existing is None:
-                    raise BiographerAppError(
-                        404,
-                        "ANNOTATION_NOT_FOUND",
-                        f"Annotation '{annotation_id}' was not found.",
+            pre_ann = conn.execute(
+                "SELECT profile_id FROM annotations WHERE id = ?",
+                (annotation_id,),
+            ).fetchone()
+            if pre_ann is None:
+                raise BiographerAppError(
+                    404,
+                    "ANNOTATION_NOT_FOUND",
+                    f"Annotation '{annotation_id}' was not found.",
+                )
+            profile_id: str = pre_ann["profile_id"]
+
+        now = _utc_now()
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    existing = conn.execute(
+                        "SELECT * FROM annotations WHERE id = ? AND profile_id = ?",
+                        (annotation_id, profile_id),
+                    ).fetchone()
+                    if existing is None:
+                        raise BiographerAppError(
+                            404,
+                            "ANNOTATION_NOT_FOUND",
+                            f"Annotation '{annotation_id}' was not found.",
+                        )
+
+                    new_status = (
+                        payload.status if payload.status is not None else existing["status"]
                     )
-
-                new_status = (
-                    payload.status if payload.status is not None else existing["status"]
-                )
-                new_intent = (
-                    payload.intent if payload.intent is not None else existing["intent"]
-                )
-                if "note_text" in payload.model_fields_set and payload.note_text is not None:
-                    norm_note = self.language.normalize_nfc(payload.note_text)
-                    new_note = "" if not norm_note.strip() else norm_note.strip()
-                else:
-                    new_note = existing["note_text"]
-
-                if not new_note and not existing["audio_id"]:
-                    raise BiographerAppError(
-                        422,
-                        "EMPTY_ANNOTATION_FEEDBACK",
-                        "Annotation must retain note_text or audio_id feedback.",
+                    new_intent = (
+                        payload.intent if payload.intent is not None else existing["intent"]
                     )
+                    if "note_text" in payload.model_fields_set and payload.note_text is not None:
+                        norm_note = self.language.normalize_nfc(payload.note_text)
+                        new_note = "" if not norm_note.strip() else norm_note.strip()
+                    else:
+                        new_note = existing["note_text"]
 
-                conn.execute(
-                    """
-                    UPDATE annotations
-                    SET status = ?, intent = ?, note_text = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (new_status, new_intent, new_note, now, annotation_id),
-                )
-                updated = conn.execute(
-                    "SELECT * FROM annotations WHERE id = ?",
-                    (annotation_id,),
-                ).fetchone()
-                assert updated is not None
-                return self._row_to_annotation(updated)
+                    if not new_note and not existing["audio_id"]:
+                        raise BiographerAppError(
+                            422,
+                            "EMPTY_ANNOTATION_FEEDBACK",
+                            "Annotation must retain note_text or audio_id feedback.",
+                        )
+
+                    conn.execute(
+                        """
+                        UPDATE annotations
+                        SET status = ?, intent = ?, note_text = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_status, new_intent, new_note, now, annotation_id),
+                    )
+                    updated = conn.execute(
+                        "SELECT * FROM annotations WHERE id = ?",
+                        (annotation_id,),
+                    ).fetchone()
+                    assert updated is not None
+
+                    log_text = new_note if new_note else (existing["selected_quote"] or "")
+                    ann_lang = self.language.detect_script_mode(log_text, "auto")
+                    batch.stage_in_tx(
+                        conn,
+                        profile_id=profile_id,
+                        speaker="user",
+                        source="api",
+                        event_type="book.annotation_updated",
+                        raw_text=log_text,
+                        session_id=None,
+                        chapter_id=existing["chapter_id"],
+                        is_final=True,
+                        language=ann_lang,
+                        audio_id=existing["audio_id"],
+                        annotation_id=annotation_id,
+                        metadata={
+                            "chapter_revision_id": existing["chapter_revision_id"],
+                            "intent": new_intent,
+                            "status": new_status,
+                            "selected_quote": existing["selected_quote"],
+                        },
+                        created_at=now,
+                    )
+                    ann_out = self._row_to_annotation(updated)
+            batch.flush_after_commit()
+            return ann_out
 
     def _load_audio_bytes_contained(
         self, conn: sqlite3.Connection, audio_id: str, expected_profile_id: str
@@ -2161,6 +2988,456 @@ class BookService:
                     search_aliases=new_aliases,
                 )
 
+    def _stage_expand_provenance_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        batch: TranscriptWriteBatchProtocol,
+        profile_id: str,
+        chapter_id: str,
+        base_revision_id: str,
+        new_revision_id: str,
+        base_content: str,
+        new_content: str,
+        selected_anns: list[sqlite3.Row],
+        ann_transcripts: dict[str, str],
+        committed_audio_logs: list[TranscriptLogOut],
+        expand_log: TranscriptLogOut,
+        custom_instruction: str | None,
+        payload_audio_id: str | None,
+        change_summary: str,
+        now: str,
+    ) -> None:
+        base_paras = self._split_paragraphs_nfc(base_content)
+        new_paras = self._split_paragraphs_nfc(new_content)
+
+        tx_log_by_ann_id: dict[str, TranscriptLogOut] = {}
+        req_audio_tx_log: TranscriptLogOut | None = None
+        for tl in committed_audio_logs:
+            if tl.annotation_id is not None:
+                tx_log_by_ann_id.setdefault(tl.annotation_id, tl)
+            elif payload_audio_id is not None and tl.audio_id == payload_audio_id:
+                req_audio_tx_log = tl
+
+        base_prov_rows = conn.execute(
+            """
+            SELECT *
+            FROM provenance_links
+            WHERE profile_id = ?
+              AND target_id = ?
+              AND target_type IN ('chapter_revision', 'chapter_paragraph')
+            ORDER BY COALESCE(target_sub_index, -1) ASC, created_at ASC, id ASC
+            """,
+            (profile_id, base_revision_id),
+        ).fetchall()
+
+        base_para_links: dict[int, list[dict[str, Any]]] = {}
+        seen_rev_keys: set[tuple[Any, ...]] = set()
+        for row in base_prov_rows:
+            if row["target_type"] == "chapter_revision":
+                r_key = (
+                    row["source_kind"],
+                    row["session_id"],
+                    row["turn_id"],
+                    row["annotation_id"],
+                    row["transcript_log_id"],
+                    row["audio_id"],
+                )
+                if r_key in seen_rev_keys:
+                    continue
+                seen_rev_keys.add(r_key)
+                batch.stage_provenance_in_tx(
+                    conn,
+                    profile_id=profile_id,
+                    target_type="chapter_revision",
+                    target_id=new_revision_id,
+                    source_kind=row["source_kind"],
+                    target_excerpt=row["target_excerpt"],
+                    session_id=row["session_id"],
+                    turn_id=row["turn_id"],
+                    annotation_id=row["annotation_id"],
+                    transcript_log_id=row["transcript_log_id"],
+                    audio_id=row["audio_id"],
+                    source_quote=row["source_quote"],
+                    source_timestamp=row["source_timestamp"],
+                    source_timestamp_ms=row["source_timestamp_ms"],
+                    confidence=float(row["confidence"]),
+                    created_at=now,
+                )
+            elif row["target_type"] == "chapter_paragraph" and row["target_sub_index"] is not None:
+                sub_idx = int(row["target_sub_index"])
+                base_para_links.setdefault(sub_idx, []).append(
+                    {
+                        "session_id": row["session_id"],
+                        "turn_id": row["turn_id"],
+                        "annotation_id": row["annotation_id"],
+                        "transcript_log_id": row["transcript_log_id"],
+                        "audio_id": row["audio_id"],
+                        "source_kind": row["source_kind"],
+                        "source_quote": row["source_quote"],
+                        "source_timestamp": row["source_timestamp"],
+                        "source_timestamp_ms": row["source_timestamp_ms"],
+                        "confidence": float(row["confidence"]),
+                    }
+                )
+
+        if not base_para_links and base_paras:
+            base_para_links = self._synthesize_legacy_para_sources(
+                conn,
+                profile_id=profile_id,
+                chapter_id=chapter_id,
+                paras=base_paras,
+            )
+
+        # Stage revision-level links for expand log, applied annotations, and chapter audio STT
+        expand_rev_key = (
+            "transcript_log",
+            None,
+            None,
+            expand_log.annotation_id,
+            expand_log.id,
+            payload_audio_id,
+        )
+        if expand_rev_key not in seen_rev_keys:
+            seen_rev_keys.add(expand_rev_key)
+            batch.stage_provenance_in_tx(
+                conn,
+                profile_id=profile_id,
+                target_type="chapter_revision",
+                target_id=new_revision_id,
+                source_kind="transcript_log",
+                target_excerpt=change_summary[:160],
+                session_id=None,
+                annotation_id=expand_log.annotation_id,
+                transcript_log_id=expand_log.id,
+                audio_id=payload_audio_id,
+                source_quote=expand_log.raw_text[:280],
+                source_timestamp=expand_log.created_at,
+                source_timestamp_ms=expand_log.timestamp_ms,
+                created_at=now,
+            )
+
+        for ann in selected_anns:
+            ann_tx = tx_log_by_ann_id.get(ann["id"])
+            tl_ref = ann_tx.id if ann_tx is not None else expand_log.id
+            ts_ref = ann_tx.created_at if ann_tx is not None else expand_log.created_at
+            ts_ms_ref = ann_tx.timestamp_ms if ann_tx is not None else expand_log.timestamp_ms
+            q_ref = (
+                self.language.normalize_nfc(ann["note_text"]).strip()
+                or ann_transcripts.get(ann["id"], "")
+                or self.language.normalize_nfc(ann["selected_quote"])
+            )[:280]
+            a_key = ("annotation", None, None, ann["id"], tl_ref, ann["audio_id"])
+            if a_key not in seen_rev_keys:
+                seen_rev_keys.add(a_key)
+                batch.stage_provenance_in_tx(
+                    conn,
+                    profile_id=profile_id,
+                    target_type="chapter_revision",
+                    target_id=new_revision_id,
+                    source_kind="annotation",
+                    target_excerpt=self.language.normalize_nfc(ann["selected_quote"])[:160],
+                    session_id=None,
+                    annotation_id=ann["id"],
+                    transcript_log_id=tl_ref,
+                    audio_id=ann["audio_id"],
+                    source_quote=q_ref,
+                    source_timestamp=ts_ref,
+                    source_timestamp_ms=ts_ms_ref,
+                    created_at=now,
+                )
+
+        if req_audio_tx_log is not None:
+            ra_key = ("audio", None, None, None, req_audio_tx_log.id, payload_audio_id)
+            if ra_key not in seen_rev_keys:
+                seen_rev_keys.add(ra_key)
+                batch.stage_provenance_in_tx(
+                    conn,
+                    profile_id=profile_id,
+                    target_type="chapter_revision",
+                    target_id=new_revision_id,
+                    source_kind="audio",
+                    target_excerpt=req_audio_tx_log.raw_text[:160],
+                    session_id=None,
+                    transcript_log_id=req_audio_tx_log.id,
+                    audio_id=payload_audio_id,
+                    source_quote=req_audio_tx_log.raw_text[:280],
+                    source_timestamp=req_audio_tx_log.created_at,
+                    source_timestamp_ms=req_audio_tx_log.timestamp_ms,
+                    created_at=now,
+                )
+
+        # Locate each selected annotation's base paragraph index (matching _expand_locally)
+        base_spans: list[tuple[int, int]] = []
+        cursor = 0
+        for p in base_paras:
+            found = base_content.find(p, cursor)
+            if found == -1:
+                found = cursor
+            base_spans.append((found, found + len(p)))
+            cursor = found + len(p)
+
+        ann_to_base_idx: dict[str, int] = {}
+        anns_by_base_idx: dict[int, list[sqlite3.Row]] = {}
+        for ann in selected_anns:
+            s_off = int(ann["start_offset"])
+            quote = self.language.normalize_nfc(ann["selected_quote"])
+            located: int | None = None
+            for b_idx, (p_start, p_end) in enumerate(base_spans):
+                if p_start <= s_off < p_end:
+                    located = b_idx
+                    break
+            if located is None:
+                for b_idx, p_text in enumerate(base_paras):
+                    if quote and quote in p_text:
+                        located = b_idx
+                        break
+            if located is None and base_paras:
+                located = len(base_paras) - 1
+            if located is not None:
+                ann_to_base_idx[ann["id"]] = located
+                anns_by_base_idx.setdefault(located, []).append(ann)
+
+        alignment = self._align_paragraphs(base_paras, new_paras)
+
+        # Track positional context for inserted follow_paragraphs (after last aligned base_idx)
+        anchor_base_for_new: dict[int, int | None] = {}
+        last_b_idx: int | None = None
+        for n_idx in range(len(new_paras)):
+            if n_idx in alignment:
+                last_b_idx = alignment[n_idx]
+                anchor_base_for_new[n_idx] = last_b_idx
+            else:
+                anchor_base_for_new[n_idx] = last_b_idx
+
+        attached_ann_ids: set[str] = set()
+        new_idx_by_base_idx: dict[int, int] = {b: n for n, b in alignment.items()}
+
+        def _stage_para_link(
+            n_idx: int,
+            n_para: str,
+            seen_keys: set[tuple[Any, ...]],
+            *,
+            source_kind: str,
+            session_id: str | None = None,
+            turn_id: str | None = None,
+            annotation_id: str | None = None,
+            transcript_log_id: str | None = None,
+            audio_id: str | None = None,
+            source_quote: str = "",
+            source_timestamp: str | None = None,
+            source_timestamp_ms: int | None = None,
+            confidence: float = 1.0,
+        ) -> None:
+            key = (source_kind, session_id, turn_id, annotation_id, transcript_log_id, audio_id)
+            if key in seen_keys:
+                return
+            seen_keys.add(key)
+            batch.stage_provenance_in_tx(
+                conn,
+                profile_id=profile_id,
+                target_type="chapter_paragraph",
+                target_id=new_revision_id,
+                target_sub_index=n_idx,
+                target_excerpt=n_para[:160],
+                source_kind=source_kind,
+                session_id=session_id,
+                turn_id=turn_id,
+                annotation_id=annotation_id,
+                transcript_log_id=transcript_log_id,
+                audio_id=audio_id,
+                source_quote=source_quote[:280],
+                source_timestamp=source_timestamp,
+                source_timestamp_ms=source_timestamp_ms,
+                confidence=confidence,
+                created_at=now,
+            )
+
+        def _attach_ann_and_expand(
+            n_idx: int, n_para: str, ann: sqlite3.Row, seen_keys: set[tuple[Any, ...]]
+        ) -> None:
+            attached_ann_ids.add(ann["id"])
+            ann_tx = tx_log_by_ann_id.get(ann["id"])
+            ann_quote = self.language.normalize_nfc(ann["selected_quote"])
+            ann_note = self.language.normalize_nfc(ann["note_text"]).strip()
+            ann_tx_txt = ann_transcripts.get(ann["id"], "")
+            q_text = (ann_note or ann_tx_txt or ann_quote)[:280]
+            if ann_tx is not None:
+                _stage_para_link(
+                    n_idx,
+                    n_para,
+                    seen_keys,
+                    source_kind="annotation",
+                    annotation_id=ann["id"],
+                    transcript_log_id=ann_tx.id,
+                    audio_id=ann["audio_id"],
+                    source_quote=q_text,
+                    source_timestamp=ann_tx.created_at,
+                    source_timestamp_ms=ann_tx.timestamp_ms,
+                )
+            else:
+                _stage_para_link(
+                    n_idx,
+                    n_para,
+                    seen_keys,
+                    source_kind="annotation",
+                    annotation_id=ann["id"],
+                    transcript_log_id=expand_log.id,
+                    audio_id=ann["audio_id"],
+                    source_quote=q_text,
+                    source_timestamp=expand_log.created_at,
+                    source_timestamp_ms=expand_log.timestamp_ms,
+                )
+            _stage_para_link(
+                n_idx,
+                n_para,
+                seen_keys,
+                source_kind="transcript_log",
+                annotation_id=ann["id"],
+                transcript_log_id=expand_log.id,
+                audio_id=ann["audio_id"],
+                source_quote=(expand_log.raw_text or change_summary)[:280],
+                source_timestamp=expand_log.created_at,
+                source_timestamp_ms=expand_log.timestamp_ms,
+            )
+
+        for n_idx, n_para in enumerate(new_paras):
+            seen_keys: set[tuple[Any, ...]] = set()
+            if n_idx in alignment:
+                b_idx = alignment[n_idx]
+                for src in base_para_links.get(b_idx, []):
+                    _stage_para_link(
+                        n_idx,
+                        n_para,
+                        seen_keys,
+                        source_kind=src["source_kind"],
+                        session_id=src["session_id"],
+                        turn_id=src["turn_id"],
+                        annotation_id=src["annotation_id"],
+                        transcript_log_id=src["transcript_log_id"],
+                        audio_id=src["audio_id"],
+                        source_quote=src["source_quote"],
+                        source_timestamp=src["source_timestamp"],
+                        source_timestamp_ms=src["source_timestamp_ms"],
+                        confidence=src["confidence"],
+                    )
+                base_changed = n_para != base_paras[b_idx]
+                for ann in anns_by_base_idx.get(b_idx, []):
+                    if base_changed or ann["intent"] == "correct_fact":
+                        _attach_ann_and_expand(n_idx, n_para, ann, seen_keys)
+                if req_audio_tx_log is not None and not self._is_template_intro(n_para):
+                    if base_changed or (
+                        payload_audio_id and payload_audio_id[:8] in n_para
+                    ):
+                        _stage_para_link(
+                            n_idx,
+                            n_para,
+                            seen_keys,
+                            source_kind="audio",
+                            transcript_log_id=req_audio_tx_log.id,
+                            audio_id=payload_audio_id,
+                            source_quote=req_audio_tx_log.raw_text[:280],
+                            source_timestamp=req_audio_tx_log.created_at,
+                            source_timestamp_ms=req_audio_tx_log.timestamp_ms,
+                        )
+            else:
+                if n_idx == 0 and self._is_template_intro(n_para):
+                    continue
+                # Newly inserted paragraph: match specific annotations, custom_instruction, or audio_id
+                explicit_anns: list[sqlite3.Row] = []
+                for ann in selected_anns:
+                    a_quote = self.language.normalize_nfc(ann["selected_quote"])
+                    a_note = self.language.normalize_nfc(ann["note_text"]).strip()
+                    a_tx = ann_transcripts.get(ann["id"], "")
+                    a_aid = ann["audio_id"]
+                    if (
+                        (a_aid and a_aid[:8] in n_para)
+                        or (a_note and len(a_note) >= 4 and a_note in n_para)
+                        or (a_tx and len(a_tx) >= 4 and a_tx in n_para)
+                        or (a_quote and len(a_quote) >= 4 and a_quote in n_para)
+                    ):
+                        explicit_anns.append(ann)
+
+                matches_req_audio = bool(
+                    payload_audio_id
+                    and (
+                        payload_audio_id[:8] in n_para
+                        or "Atirikt aawaz pratikriya" in n_para
+                        or "अतिरिक्त आवाज़ प्रतिक्रिया" in n_para
+                        or (
+                            req_audio_tx_log is not None
+                            and len(req_audio_tx_log.raw_text) >= 4
+                            and self._paragraph_similarity(req_audio_tx_log.raw_text, n_para) >= 0.35
+                        )
+                    )
+                )
+                matches_custom_inst = bool(
+                    custom_instruction
+                    and (
+                        custom_instruction in n_para
+                        or "Adhyay mein juda naya vivaran" in n_para
+                        or "अध्याय में जुड़ा नया विवरण" in n_para
+                        or self._paragraph_similarity(custom_instruction, n_para) >= 0.35
+                    )
+                )
+
+                if explicit_anns:
+                    for ann in explicit_anns:
+                        _attach_ann_and_expand(n_idx, n_para, ann, seen_keys)
+                elif not matches_req_audio and not matches_custom_inst:
+                    pos_b = anchor_base_for_new.get(n_idx)
+                    if pos_b is not None:
+                        for ann in anns_by_base_idx.get(pos_b, []):
+                            _attach_ann_and_expand(n_idx, n_para, ann, seen_keys)
+
+                if matches_req_audio and payload_audio_id is not None:
+                    _stage_para_link(
+                        n_idx,
+                        n_para,
+                        seen_keys,
+                        source_kind="audio",
+                        transcript_log_id=(
+                            req_audio_tx_log.id if req_audio_tx_log is not None else expand_log.id
+                        ),
+                        audio_id=payload_audio_id,
+                        source_quote=(
+                            req_audio_tx_log.raw_text
+                            if req_audio_tx_log is not None
+                            else (custom_instruction or n_para)
+                        )[:280],
+                        source_timestamp=(
+                            req_audio_tx_log.created_at
+                            if req_audio_tx_log is not None
+                            else expand_log.created_at
+                        ),
+                        source_timestamp_ms=(
+                            req_audio_tx_log.timestamp_ms
+                            if req_audio_tx_log is not None
+                            else expand_log.timestamp_ms
+                        ),
+                    )
+                if matches_custom_inst or not seen_keys:
+                    _stage_para_link(
+                        n_idx,
+                        n_para,
+                        seen_keys,
+                        source_kind="transcript_log",
+                        transcript_log_id=expand_log.id,
+                        audio_id=payload_audio_id,
+                        source_quote=(custom_instruction or expand_log.raw_text or change_summary)[:280],
+                        source_timestamp=expand_log.created_at,
+                        source_timestamp_ms=expand_log.timestamp_ms,
+                    )
+
+        # Ensure every applied annotation is attached to at least one paragraph if an aligned target exists
+        for ann in selected_anns:
+            if ann["id"] in attached_ann_ids:
+                continue
+            b_idx = ann_to_base_idx.get(ann["id"])
+            if b_idx is not None and b_idx in new_idx_by_base_idx:
+                n_idx = new_idx_by_base_idx[b_idx]
+                _attach_ann_and_expand(n_idx, new_paras[n_idx], ann, set())
+
     def expand_chapter(
         self,
         chapter_id: str,
@@ -2258,13 +3535,13 @@ class BookService:
                 ).fetchall()
 
             # Defense-in-depth INV-2 check on annotation audio_ids
-            ann_audios: list[tuple[str, bytes, str]] = []
+            ann_audios: list[tuple[str, str, bytes, str]] = []
             for ann in selected_anns:
                 if ann["audio_id"] is not None:
                     a_bytes, a_mime = self._load_audio_bytes_contained(
                         conn, ann["audio_id"], profile_id
                     )
-                    ann_audios.append((ann["id"], a_bytes, a_mime))
+                    ann_audios.append((ann["id"], ann["audio_id"], a_bytes, a_mime))
 
         if not selected_anns and not custom_instruction and not payload.audio_id:
             raise BiographerAppError(
@@ -2299,6 +3576,10 @@ class BookService:
         )
 
         engine_used = "local"
+        ann_transcripts: dict[str, str] = {}
+        stt_log_specs: list[dict[str, Any]] = []
+        committed_audio_logs: list[TranscriptLogOut] = []
+
         if provider != "local":
             clean_ephemeral_key = (
                 ephemeral_api_key.strip()
@@ -2347,12 +3628,16 @@ class BookService:
 
             audio_bytes_for_llm: bytes | None = None
             audio_mime_for_llm: str | None = None
+            primary_audio_attr: tuple[str | None, str] | None = None
             if req_audio_bytes is not None:
                 audio_bytes_for_llm, audio_mime_for_llm = req_audio_bytes, req_audio_mime
                 extra_ann_audios = ann_audios
+                assert payload.audio_id is not None
+                primary_audio_attr = (None, payload.audio_id)
             elif ann_audios:
-                audio_bytes_for_llm, audio_mime_for_llm = ann_audios[0][1], ann_audios[0][2]
+                audio_bytes_for_llm, audio_mime_for_llm = ann_audios[0][2], ann_audios[0][3]
                 extra_ann_audios = ann_audios[1:]
+                primary_audio_attr = (ann_audios[0][0], ann_audios[0][1])
             else:
                 extra_ann_audios = []
 
@@ -2363,8 +3648,7 @@ class BookService:
                     "Anthropic does not support audio attachments or transcription.",
                 )
 
-            ann_transcripts: dict[str, str] = {}
-            for ann_id, a_bytes, a_mime in extra_ann_audios:
+            for ann_id, ann_audio_id, a_bytes, a_mime in extra_ann_audios:
                 try:
                     tx = self.llm_client.transcribe_audio(
                         provider=provider,
@@ -2375,9 +3659,25 @@ class BookService:
                         language_hint=target_lang,
                         base_url=resolved_base_url,
                     )
-                except BiographerAppError:
+                except BiographerAppError as exc:
+                    if stt_log_specs:
+                        self._persist_book_audio_transcribed_logs(
+                            profile_id=profile_id,
+                            chapter_id=chapter_id,
+                            specs=stt_log_specs,
+                            status="failed_expand",
+                            error_code=exc.code,
+                        )
                     raise
                 except Exception as exc:
+                    if stt_log_specs:
+                        self._persist_book_audio_transcribed_logs(
+                            profile_id=profile_id,
+                            chapter_id=chapter_id,
+                            specs=stt_log_specs,
+                            status="failed_expand",
+                            error_code="LLM_UPSTREAM_ERROR",
+                        )
                     raise BiographerAppError(
                         502,
                         "LLM_UPSTREAM_ERROR",
@@ -2388,6 +3688,22 @@ class BookService:
                 tx_text = self.language.normalize_nfc(tx.text).strip()
                 if tx_text:
                     ann_transcripts[ann_id] = tx_text
+                    stt_log_specs.append(
+                        {
+                            "speaker": "user",
+                            "source": tx.provider or provider,
+                            "raw_text": tx_text,
+                            "language": tx.language or target_lang or "auto",
+                            "audio_id": ann_audio_id,
+                            "annotation_id": ann_id,
+                            "metadata": {
+                                "provider": tx.provider or provider,
+                                "model": tx.model or resolved_model,
+                                "via": "transcribe_audio",
+                                "role": "extra_annotation_audio",
+                            },
+                        }
+                    )
 
             feedback_lines: list[str] = []
             for ann in selected_anns:
@@ -2431,22 +3747,80 @@ class BookService:
                     audio_mime=audio_mime_for_llm,
                     base_url=resolved_base_url,
                 )
-            except BiographerAppError:
+            except BiographerAppError as exc:
+                if stt_log_specs:
+                    self._persist_book_audio_transcribed_logs(
+                        profile_id=profile_id,
+                        chapter_id=chapter_id,
+                        specs=stt_log_specs,
+                        status="failed_expand",
+                        error_code=exc.code,
+                    )
                 raise
             except Exception as exc:
+                if stt_log_specs:
+                    self._persist_book_audio_transcribed_logs(
+                        profile_id=profile_id,
+                        chapter_id=chapter_id,
+                        specs=stt_log_specs,
+                        status="failed_expand",
+                        error_code="LLM_UPSTREAM_ERROR",
+                    )
                 raise BiographerAppError(
                     502,
                     "LLM_UPSTREAM_ERROR",
                     redact_secrets(f"Live provider '{provider}' failed: {exc}", [resolved_key]),
                 ) from exc
 
+            primary_tx_text = self.language.normalize_nfc(
+                result.transcript_text or ""
+            ).strip()
+            if primary_tx_text and primary_audio_attr is not None:
+                p_ann_id, p_audio_id = primary_audio_attr
+                if p_ann_id is not None:
+                    ann_transcripts.setdefault(p_ann_id, primary_tx_text)
+                stt_log_specs.append(
+                    {
+                        "speaker": "user",
+                        "source": result.provider or provider,
+                        "raw_text": primary_tx_text,
+                        "language": target_lang or "auto",
+                        "audio_id": p_audio_id,
+                        "annotation_id": p_ann_id,
+                        "metadata": {
+                            "provider": result.provider or provider,
+                            "model": result.model or resolved_model,
+                            "via": "generate_reply",
+                            "role": "chapter_audio" if p_ann_id is None else "primary_annotation_audio",
+                        },
+                    }
+                )
+
             new_content = self.language.normalize_nfc(_strip_markdown_syntax(result.text))
             if not new_content:
+                if stt_log_specs:
+                    self._persist_book_audio_transcribed_logs(
+                        profile_id=profile_id,
+                        chapter_id=chapter_id,
+                        specs=stt_log_specs,
+                        status="failed_expand",
+                        error_code="LLM_UPSTREAM_ERROR",
+                    )
                 raise BiographerAppError(
                     502,
                     "LLM_UPSTREAM_ERROR",
                     f"Live provider '{provider}' returned empty chapter content.",
                 )
+
+            if stt_log_specs:
+                # Commit STT transcripts in their own tx before chapter_revision tx so 409 rollback never drops them
+                committed_audio_logs = self._persist_book_audio_transcribed_logs(
+                    profile_id=profile_id,
+                    chapter_id=chapter_id,
+                    specs=stt_log_specs,
+                    status="transcribed",
+                )
+
             change_summary = f"Expanded via {result.provider} ({result.model})"
             engine_used = f"{result.provider}:{result.model}"
         else:
@@ -2460,202 +3834,329 @@ class BookService:
 
         # Phase 2: Atomic BEGIN IMMEDIATE persistence with 409 concurrency protection
         now = _utc_now()
-        with closing(get_connection(self.config.db_path)) as conn:
-            try:
-                with begin_immediate(conn):
-                    live_ch = conn.execute(
-                        "SELECT * FROM chapters WHERE id = ?",
-                        (chapter_id,),
-                    ).fetchone()
-                    if live_ch is None:
-                        raise BiographerAppError(
-                            404,
-                            "CHAPTER_NOT_FOUND",
-                            f"Chapter '{chapter_id}' was not found.",
-                        )
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                try:
+                    with begin_immediate(conn):
+                        live_ch = conn.execute(
+                            "SELECT * FROM chapters WHERE id = ?",
+                            (chapter_id,),
+                        ).fetchone()
+                        if live_ch is None:
+                            raise BiographerAppError(
+                                404,
+                                "CHAPTER_NOT_FOUND",
+                                f"Chapter '{chapter_id}' was not found.",
+                            )
 
-                    live_version = int(live_ch["current_version"])
-                    if (
-                        payload.expected_version is not None
-                        and payload.expected_version != live_version
-                    ) or live_ch["current_revision_id"] != base_revision_id:
-                        raise BiographerAppError(
-                            409,
-                            "VERSION_CONFLICT",
-                            f"Chapter revision conflict: current version is {live_version}, expected {payload.expected_version or base_version}.",
-                        )
+                        live_version = int(live_ch["current_version"])
+                        if (
+                            payload.expected_version is not None
+                            and payload.expected_version != live_version
+                        ) or live_ch["current_revision_id"] != base_revision_id:
+                            raise BiographerAppError(
+                                409,
+                                "VERSION_CONFLICT",
+                                f"Chapter revision conflict: current version is {live_version}, expected {payload.expected_version or base_version}.",
+                            )
 
-                    new_version = live_version + 1
-                    new_rev_id = str(uuid.uuid4())
-                    conn.execute(
-                        """
-                        INSERT INTO chapter_revisions (
-                            id, chapter_id, profile_id, version, parent_revision_id,
-                            content, change_summary, engine_used, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            new_rev_id,
-                            chapter_id,
-                            profile_id,
-                            new_version,
-                            base_revision_id,
-                            new_content,
-                            change_summary,
-                            engine_used,
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        UPDATE chapters
-                        SET current_version = ?,
-                            current_revision_id = ?,
-                            updated_at = ?
-                        WHERE id = ? AND profile_id = ?
-                        """,
-                        (new_version, new_rev_id, now, chapter_id, profile_id),
-                    )
-
-                    # Mark applied annotations
-                    for ann in selected_anns:
+                        new_version = live_version + 1
+                        new_rev_id = str(uuid.uuid4())
                         conn.execute(
                             """
-                            UPDATE annotations
-                            SET status = 'applied', updated_at = ?
-                            WHERE id = ? AND chapter_id = ? AND profile_id = ?
+                            INSERT INTO chapter_revisions (
+                                id, chapter_id, profile_id, version, parent_revision_id,
+                                content, change_summary, engine_used, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (now, ann["id"], chapter_id, profile_id),
+                            (
+                                new_rev_id,
+                                chapter_id,
+                                profile_id,
+                                new_version,
+                                base_revision_id,
+                                new_content,
+                                change_summary,
+                                engine_used,
+                                now,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE chapters
+                            SET current_version = ?,
+                                current_revision_id = ?,
+                                updated_at = ?
+                            WHERE id = ? AND profile_id = ?
+                            """,
+                            (new_version, new_rev_id, now, chapter_id, profile_id),
                         )
 
-                    # DP-5: Reconcile linked story_entries & story_fts for correct_fact
-                    correct_fact_anns = [
-                        ann for ann in selected_anns if ann["intent"] == "correct_fact"
-                    ]
-                    self._reconcile_story_entries_dp5(
-                        conn=conn,
-                        chapter_id=chapter_id,
-                        profile_id=profile_id,
-                        new_revision_id=new_rev_id,
-                        correct_fact_annotations=correct_fact_anns,
-                        now=now,
-                    )
+                        # Mark applied annotations
+                        for ann in selected_anns:
+                            conn.execute(
+                                """
+                                UPDATE annotations
+                                SET status = 'applied', updated_at = ?
+                                WHERE id = ? AND chapter_id = ? AND profile_id = ?
+                                """,
+                                (now, ann["id"], chapter_id, profile_id),
+                            )
 
-                    # INV-5: Deterministically remap surviving pending annotations
-                    self._remap_pending_annotations_in_tx(
-                        conn=conn,
-                        chapter_id=chapter_id,
-                        profile_id=profile_id,
-                        new_revision_id=new_rev_id,
-                        new_content=new_content,
-                        now=now,
-                    )
+                        # DP-5: Reconcile linked story_entries & story_fts for correct_fact
+                        correct_fact_anns = [
+                            ann for ann in selected_anns if ann["intent"] == "correct_fact"
+                        ]
+                        self._reconcile_story_entries_dp5(
+                            conn=conn,
+                            chapter_id=chapter_id,
+                            profile_id=profile_id,
+                            new_revision_id=new_rev_id,
+                            correct_fact_annotations=correct_fact_anns,
+                            now=now,
+                        )
 
-                    return self._load_chapter_detail_from_conn(conn, chapter_id)
-            except sqlite3.IntegrityError as exc:
-                raise BiographerAppError(
-                    409,
-                    "VERSION_CONFLICT",
-                    "Concurrent chapter revision collision detected.",
-                ) from exc
+                        # INV-5: Deterministically remap surviving pending annotations
+                        self._remap_pending_annotations_in_tx(
+                            conn=conn,
+                            chapter_id=chapter_id,
+                            profile_id=profile_id,
+                            new_revision_id=new_rev_id,
+                            new_content=new_content,
+                            now=now,
+                        )
+
+                        expand_raw_text = (
+                            custom_instruction
+                            or "; ".join(
+                                filter(
+                                    None,
+                                    [
+                                        (
+                                            self.language.normalize_nfc(a["note_text"]).strip()
+                                            or ann_transcripts.get(a["id"], "")
+                                            or self.language.normalize_nfc(a["selected_quote"])
+                                        )
+                                        for a in selected_anns
+                                    ],
+                                )
+                            )
+                            or change_summary
+                        )
+                        expand_log = batch.stage_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            speaker="user",
+                            source=provider if provider != "local" else "local",
+                            event_type="book.expand",
+                            raw_text=expand_raw_text,
+                            session_id=None,
+                            chapter_id=chapter_id,
+                            is_final=True,
+                            language="hindi" if use_hindi else "hinglish",
+                            audio_id=payload.audio_id,
+                            annotation_id=selected_anns[0]["id"] if len(selected_anns) == 1 else None,
+                            metadata={
+                                "base_revision_id": base_revision_id,
+                                "new_revision_id": new_rev_id,
+                                "base_version": live_version,
+                                "new_version": new_version,
+                                "engine_used": engine_used,
+                                "annotation_ids": [a["id"] for a in selected_anns],
+                                "custom_instruction": custom_instruction or "",
+                            },
+                            created_at=now,
+                        )
+                        self._stage_expand_provenance_in_tx(
+                            conn,
+                            batch=batch,
+                            profile_id=profile_id,
+                            chapter_id=chapter_id,
+                            base_revision_id=base_revision_id,
+                            new_revision_id=new_rev_id,
+                            base_content=current_content,
+                            new_content=new_content,
+                            selected_anns=selected_anns,
+                            ann_transcripts=ann_transcripts,
+                            committed_audio_logs=committed_audio_logs,
+                            expand_log=expand_log,
+                            custom_instruction=custom_instruction,
+                            payload_audio_id=payload.audio_id,
+                            change_summary=change_summary,
+                            now=now,
+                        )
+
+                        detail = self._load_chapter_detail_from_conn(conn, chapter_id)
+                except sqlite3.IntegrityError as exc:
+                    raise BiographerAppError(
+                        409,
+                        "VERSION_CONFLICT",
+                        "Concurrent chapter revision collision detected.",
+                    ) from exc
+            batch.flush_after_commit()
+            return detail
 
     def restore_revision(
         self, chapter_id: str, version: int, payload: ChapterRestoreRequest
     ) -> ChapterDetailOut:
-        now = _utc_now()
         with closing(get_connection(self.config.db_path)) as conn:
-            try:
-                with begin_immediate(conn):
-                    chapter_row = conn.execute(
-                        "SELECT * FROM chapters WHERE id = ?",
-                        (chapter_id,),
-                    ).fetchone()
-                    if chapter_row is None:
-                        raise BiographerAppError(
-                            404,
-                            "CHAPTER_NOT_FOUND",
-                            f"Chapter '{chapter_id}' was not found.",
-                        )
-                    profile_id = chapter_row["profile_id"]
-
-                    target_rev = conn.execute(
-                        """
-                        SELECT *
-                        FROM chapter_revisions
-                        WHERE chapter_id = ? AND profile_id = ? AND version = ?
-                        """,
-                        (chapter_id, profile_id, version),
-                    ).fetchone()
-                    if target_rev is None:
-                        raise BiographerAppError(
-                            404,
-                            "REVISION_NOT_FOUND",
-                            f"Revision v{version} for chapter '{chapter_id}' was not found.",
-                        )
-
-                    current_version = int(chapter_row["current_version"])
-                    if (
-                        payload.expected_version is not None
-                        and payload.expected_version != current_version
-                    ):
-                        raise BiographerAppError(
-                            409,
-                            "VERSION_CONFLICT",
-                            f"Expected chapter version {payload.expected_version}, but current version is {current_version}.",
-                        )
-
-                    new_version = current_version + 1
-                    new_rev_id = str(uuid.uuid4())
-                    restored_content = self.language.normalize_nfc(target_rev["content"])
-                    reason_clean = self.language.normalize_nfc(payload.reason).strip()
-                    summary = f"Restored from v{version}" + (
-                        f": {reason_clean}" if reason_clean else ""
-                    )
-
-                    conn.execute(
-                        """
-                        INSERT INTO chapter_revisions (
-                            id, chapter_id, profile_id, version, parent_revision_id,
-                            content, change_summary, engine_used, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            new_rev_id,
-                            chapter_id,
-                            profile_id,
-                            new_version,
-                            chapter_row["current_revision_id"],
-                            restored_content,
-                            summary,
-                            target_rev["engine_used"],
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        UPDATE chapters
-                        SET current_version = ?,
-                            current_revision_id = ?,
-                            updated_at = ?
-                        WHERE id = ? AND profile_id = ?
-                        """,
-                        (new_version, new_rev_id, now, chapter_id, profile_id),
-                    )
-                    self._remap_pending_annotations_in_tx(
-                        conn=conn,
-                        chapter_id=chapter_id,
-                        profile_id=profile_id,
-                        new_revision_id=new_rev_id,
-                        new_content=restored_content,
-                        now=now,
-                    )
-                    return self._load_chapter_detail_from_conn(conn, chapter_id)
-            except sqlite3.IntegrityError as exc:
+            pre_ch = conn.execute(
+                "SELECT profile_id FROM chapters WHERE id = ?",
+                (chapter_id,),
+            ).fetchone()
+            if pre_ch is None:
                 raise BiographerAppError(
-                    409,
-                    "VERSION_CONFLICT",
-                    "Concurrent chapter restore collision detected.",
-                ) from exc
+                    404,
+                    "CHAPTER_NOT_FOUND",
+                    f"Chapter '{chapter_id}' was not found.",
+                )
+            profile_id: str = pre_ch["profile_id"]
+
+        now = _utc_now()
+        with self.transcript_logs.profile_write_guard(profile_id) as batch:
+            with closing(get_connection(self.config.db_path)) as conn:
+                try:
+                    with begin_immediate(conn):
+                        chapter_row = conn.execute(
+                            "SELECT * FROM chapters WHERE id = ?",
+                            (chapter_id,),
+                        ).fetchone()
+                        if chapter_row is None or chapter_row["profile_id"] != profile_id:
+                            raise BiographerAppError(
+                                404,
+                                "CHAPTER_NOT_FOUND",
+                                f"Chapter '{chapter_id}' was not found.",
+                            )
+
+                        target_rev = conn.execute(
+                            """
+                            SELECT *
+                            FROM chapter_revisions
+                            WHERE chapter_id = ? AND profile_id = ? AND version = ?
+                            """,
+                            (chapter_id, profile_id, version),
+                        ).fetchone()
+                        if target_rev is None:
+                            raise BiographerAppError(
+                                404,
+                                "REVISION_NOT_FOUND",
+                                f"Revision v{version} for chapter '{chapter_id}' was not found.",
+                            )
+
+                        current_version = int(chapter_row["current_version"])
+                        if (
+                            payload.expected_version is not None
+                            and payload.expected_version != current_version
+                        ):
+                            raise BiographerAppError(
+                                409,
+                                "VERSION_CONFLICT",
+                                f"Expected chapter version {payload.expected_version}, but current version is {current_version}.",
+                            )
+
+                        new_version = current_version + 1
+                        new_rev_id = str(uuid.uuid4())
+                        restored_content = self.language.normalize_nfc(target_rev["content"])
+                        reason_clean = self.language.normalize_nfc(payload.reason).strip()
+                        summary = f"Restored from v{version}" + (
+                            f": {reason_clean}" if reason_clean else ""
+                        )
+
+                        conn.execute(
+                            """
+                            INSERT INTO chapter_revisions (
+                                id, chapter_id, profile_id, version, parent_revision_id,
+                                content, change_summary, engine_used, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new_rev_id,
+                                chapter_id,
+                                profile_id,
+                                new_version,
+                                chapter_row["current_revision_id"],
+                                restored_content,
+                                summary,
+                                target_rev["engine_used"],
+                                now,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE chapters
+                            SET current_version = ?,
+                                current_revision_id = ?,
+                                updated_at = ?
+                            WHERE id = ? AND profile_id = ?
+                            """,
+                            (new_version, new_rev_id, now, chapter_id, profile_id),
+                        )
+                        self._remap_pending_annotations_in_tx(
+                            conn=conn,
+                            chapter_id=chapter_id,
+                            profile_id=profile_id,
+                            new_revision_id=new_rev_id,
+                            new_content=restored_content,
+                            now=now,
+                        )
+
+                        restore_lang = self.language.detect_script_mode(
+                            restored_content or summary, "auto"
+                        )
+                        restore_log = batch.stage_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            speaker="user",
+                            source="api",
+                            event_type="book.restore",
+                            raw_text=summary,
+                            session_id=None,
+                            chapter_id=chapter_id,
+                            is_final=True,
+                            language=restore_lang,
+                            metadata={
+                                "restored_from_version": version,
+                                "target_revision_id": target_rev["id"],
+                                "new_revision_id": new_rev_id,
+                                "new_version": new_version,
+                                "reason": reason_clean,
+                            },
+                            created_at=now,
+                        )
+                        self._carry_forward_revision_provenance_in_tx(
+                            conn,
+                            batch=batch,
+                            profile_id=profile_id,
+                            chapter_id=chapter_id,
+                            from_revision_id=target_rev["id"],
+                            to_revision_id=new_rev_id,
+                            from_content=restored_content,
+                            to_content=restored_content,
+                            now=now,
+                        )
+                        batch.stage_provenance_in_tx(
+                            conn,
+                            profile_id=profile_id,
+                            target_type="chapter_revision",
+                            target_id=new_rev_id,
+                            source_kind="transcript_log",
+                            target_excerpt=summary[:160],
+                            session_id=None,
+                            transcript_log_id=restore_log.id,
+                            source_quote=summary[:280],
+                            source_timestamp=restore_log.created_at,
+                            source_timestamp_ms=restore_log.timestamp_ms,
+                            created_at=now,
+                        )
+                        detail = self._load_chapter_detail_from_conn(conn, chapter_id)
+                except sqlite3.IntegrityError as exc:
+                    raise BiographerAppError(
+                        409,
+                        "VERSION_CONFLICT",
+                        "Concurrent chapter restore collision detected.",
+                    ) from exc
+            batch.flush_after_commit()
+            return detail
 
     def export_book(self, profile_id: str, fmt: str = "markdown") -> BookExportOut:
         clean_fmt = (fmt or "markdown").strip().lower()
@@ -2710,6 +4211,14 @@ class BookService:
             ).fetchall()
             timeline_entries = [self._row_to_story_entry(r) for r in tl_rows]
 
+        profile_prov = self.transcript_logs.get_profile_provenance(profile_id)
+        chapter_provs: list[ChapterProvenanceOut] = [
+            self.transcript_logs.get_chapter_provenance(
+                detail.chapter.id, version=detail.revision.version
+            )
+            for detail in chapter_details
+        ]
+
         safe_name = re.sub(r"[^A-Za-z0-9_-]+", "-", profile_row["display_name"]).strip("-")
         slug_name = safe_name.lower() if safe_name else profile_id[:8]
 
@@ -2717,14 +4226,29 @@ class BookService:
             payload = {
                 "profile": {
                     "id": profile_row["id"],
-                    "display_name": profile_row["display_name"],
+                    "display_name": redact_secrets(profile_row["display_name"]),
                     "preferred_language": profile_row["preferred_language"],
-                    "bio_note": profile_row["bio_note"],
+                    "bio_note": redact_secrets(profile_row["bio_note"]),
                 },
-                "chapters": [detail.model_dump() for detail in chapter_details],
-                "timeline": [entry.model_dump() for entry in timeline_entries],
+                "chapters": [
+                    _redact_json_strings(detail.model_dump(mode="json"))
+                    for detail in chapter_details
+                ],
+                "timeline": [
+                    _redact_json_strings(entry.model_dump(mode="json"))
+                    for entry in timeline_entries
+                ],
+                "provenance": {
+                    "summary": _redact_json_strings(profile_prov.model_dump(mode="json")),
+                    "chapters": {
+                        cp.chapter_id: _redact_json_strings(cp.model_dump(mode="json"))
+                        for cp in chapter_provs
+                    },
+                },
             }
-            content = json.dumps(payload, ensure_ascii=False, indent=2)
+            content = unicodedata.normalize(
+                "NFC", json.dumps(payload, ensure_ascii=False, indent=2)
+            )
             return BookExportOut(
                 profile_id=profile_id,
                 format="json",
@@ -2733,18 +4257,20 @@ class BookService:
             )
 
         lines: list[str] = [
-            f"# {profile_row['display_name']} — Life Story Book",
+            f"# {redact_secrets(profile_row['display_name'])} — Life Story Book",
             "",
         ]
         if profile_row["bio_note"]:
-            lines.extend([self.language.normalize_nfc(profile_row["bio_note"]), ""])
+            lines.extend(
+                [redact_secrets(self.language.normalize_nfc(profile_row["bio_note"])), ""]
+            )
 
         for detail in chapter_details:
             ch = detail.chapter
             rev = detail.revision
-            lines.append(f"## {ch.title} (v{rev.version})")
+            lines.append(f"## {redact_secrets(ch.title)} (v{rev.version})")
             lines.append("")
-            lines.append(self.language.normalize_nfc(rev.content))
+            lines.append(redact_secrets(self.language.normalize_nfc(rev.content)))
             lines.append("")
 
         if timeline_entries:
@@ -2757,11 +4283,76 @@ class BookService:
                     else ""
                 )
                 lines.append(
-                    f"- {year_part}({entry.era}) {entry.title}: {entry.narrative_text}"
+                    redact_secrets(
+                        f"- {year_part}({entry.era}) {entry.title}: {entry.narrative_text}"
+                    )
                 )
             lines.append("")
 
-        md_content = unicodedata.normalize("NFC", "\n".join(lines))
+        lines.append("## Provenance & Source Logs")
+        lines.append("")
+        lines.append(
+            f"- Profile Transcript Logs: {profile_prov.transcript_log_count} total "
+            f"({profile_prov.final_log_count} final) | Provenance Links: {profile_prov.provenance_link_count}"
+        )
+        lines.append("")
+
+        def _format_source_line(src: Any) -> str:
+            parts: list[str] = [f"[{src.source_kind}]"]
+            if src.session_number is not None:
+                sess_label = f"Session {src.session_number}"
+                if src.session_id:
+                    sess_label += f" ({src.session_id})"
+                parts.append(sess_label)
+            elif src.session_id:
+                parts.append(f"session={src.session_id}")
+            if src.turn_index is not None:
+                turn_label = f"Turn {src.turn_index}"
+                if src.turn_id:
+                    turn_label += f" ({src.turn_id})"
+                parts.append(turn_label)
+            elif src.turn_id:
+                parts.append(f"turn={src.turn_id}")
+            if src.annotation_id:
+                parts.append(f"annotation={src.annotation_id}")
+            if src.transcript_log_id:
+                log_label = f"log={src.transcript_log_id}"
+                if src.log_seq is not None:
+                    log_label += f" (seq={src.log_seq})"
+                parts.append(log_label)
+            if src.audio_id:
+                parts.append(f"audio={src.audio_id}")
+            if src.source_timestamp:
+                parts.append(f"UTC={src.source_timestamp}")
+            quote_clean = redact_secrets(src.source_quote or "").replace("\n", " ").strip()
+            if quote_clean:
+                parts.append(f'quote="{quote_clean[:140]}"')
+            return " | ".join(parts)
+
+        for cp in chapter_provs:
+            lines.append(f"### {redact_secrets(cp.chapter_title)} (v{cp.version})")
+            lines.append("")
+            for r_src in cp.revision_sources:
+                lines.append(f"- Revision Source: {_format_source_line(r_src)}")
+            for s_src in cp.story_entry_sources:
+                lines.append(f"- Story Entry ({s_src.target_id}): {_format_source_line(s_src)}")
+            for para in cp.paragraphs:
+                if para.sources:
+                    for p_src in para.sources:
+                        lines.append(
+                            f"- Paragraph {para.paragraph_index} "
+                            f'("{redact_secrets(para.paragraph_excerpt[:80])}"): '
+                            f"{_format_source_line(p_src)}"
+                        )
+                else:
+                    lines.append(
+                        f"- Paragraph {para.paragraph_index} "
+                        f'("{redact_secrets(para.paragraph_excerpt[:80])}"): '
+                        "No linked source (chapter intro)"
+                    )
+            lines.append("")
+
+        md_content = unicodedata.normalize("NFC", redact_secrets("\n".join(lines)))
         return BookExportOut(
             profile_id=profile_id,
             format="markdown",

@@ -5,14 +5,18 @@
 import {
   createMemory,
   deleteMemory,
+  getMemoryProvenance,
   getNextSessionPreview,
   listMemories,
   updateMemory,
 } from "./api.js";
 import {
+  PROVENANCE_LABELS,
   formatFriendlyError,
   formatMemoryTypeLabel,
   formatMemoryValenceLabel,
+  formatProvenanceSourceLabel,
+  formatTimestampUtc,
 } from "./ui_labels.js";
 
 function el(tag, className, text) {
@@ -65,6 +69,60 @@ function formatStatusLabel(status) {
 function formatEraLabel(era) {
   const key = String(era || "").trim();
   return ERA_LABELS[key] || key;
+}
+
+function renderMemoryProvenanceSources(drawerEl, sources) {
+  drawerEl.replaceChildren();
+  const list = Array.isArray(sources) ? sources : [];
+  if (list.length === 0) {
+    drawerEl.appendChild(el("p", "muted-text", PROVENANCE_LABELS.no_sources));
+    return;
+  }
+  for (const rec of list) {
+    const itemEl = el("div", "provenance-source-item");
+    const meta = el("div", "provenance-meta");
+    meta.appendChild(
+      el("span", "badge badge-sage", formatProvenanceSourceLabel(rec.source_kind))
+    );
+    if (rec.session_number !== null && rec.session_number !== undefined) {
+      const sessText = rec.session_title
+        ? `Session ${rec.session_number}: ${rec.session_title}`
+        : `Session ${rec.session_number}`;
+      meta.appendChild(el("span", "badge", sessText));
+    }
+    if (rec.turn_index !== null && rec.turn_index !== undefined) {
+      meta.appendChild(el("span", "badge badge-muted", `Turn ${rec.turn_index}`));
+    }
+    if (rec.log_seq !== null && rec.log_seq !== undefined) {
+      meta.appendChild(el("span", "badge badge-muted", `Log #${rec.log_seq}`));
+    }
+    meta.appendChild(
+      el(
+        "span",
+        "badge badge-muted",
+        formatTimestampUtc(rec.source_timestamp || rec.created_at, rec.source_timestamp_ms)
+      )
+    );
+    if (typeof rec.session_offset_ms === "number" && Number.isFinite(rec.session_offset_ms)) {
+      const sec = Math.max(0, Math.round(rec.session_offset_ms / 1000));
+      meta.appendChild(el("span", "badge badge-muted", `+${sec}s`));
+    }
+    itemEl.appendChild(meta);
+
+    if (rec.source_quote && String(rec.source_quote).trim()) {
+      itemEl.appendChild(el("blockquote", "provenance-quote", String(rec.source_quote).trim()));
+    }
+    if (rec.audio_playback_url) {
+      const audioBox = el("div", "provenance-audio");
+      const audioEl = document.createElement("audio");
+      audioEl.controls = true;
+      audioEl.preload = "metadata";
+      audioEl.src = rec.audio_playback_url;
+      audioBox.appendChild(audioEl);
+      itemEl.appendChild(audioBox);
+    }
+    drawerEl.appendChild(itemEl);
+  }
 }
 
 export function mountMemoryView(container, state) {
@@ -455,6 +513,41 @@ export function mountMemoryView(container, state) {
       editForm.appendChild(editValGroup);
       editForm.appendChild(editActions);
       card.appendChild(editForm);
+
+      const provDetails = el("details", "provenance-details");
+      const provSummary = el("summary", null, PROVENANCE_LABELS.summary_toggle);
+      const provDrawer = el("div", "provenance-drawer");
+      provDetails.appendChild(provSummary);
+      provDetails.appendChild(provDrawer);
+
+      let provLoaded = false;
+      let provLoading = false;
+      provDetails.addEventListener("toggle", async () => {
+        if (!provDetails.open || provLoaded || provLoading || !state.profileId) {
+          return;
+        }
+        const reqProfileId = state.profileId;
+        provLoading = true;
+        provDrawer.replaceChildren(el("p", "muted-text", "Loading..."));
+        try {
+          const provRes = await getMemoryProvenance(reqProfileId, item.id);
+          if (!provDetails.isConnected || state.profileId !== reqProfileId) {
+            return;
+          }
+          provLoaded = true;
+          renderMemoryProvenanceSources(provDrawer, provRes?.sources || []);
+        } catch (err) {
+          if (!provDetails.isConnected || state.profileId !== reqProfileId) {
+            return;
+          }
+          provDrawer.replaceChildren(
+            el("p", "muted-text", formatFriendlyError(err?.code, err?.message))
+          );
+        } finally {
+          provLoading = false;
+        }
+      });
+      card.appendChild(provDetails);
 
       listEl.appendChild(card);
     }

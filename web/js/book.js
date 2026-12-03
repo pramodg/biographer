@@ -10,6 +10,7 @@ import {
   exportBook,
   getAudioStreamUrl,
   getChapterDetail,
+  getChapterProvenance,
   getTimeline,
   listChapters,
   listRevisions,
@@ -19,7 +20,12 @@ import {
   uploadAudio,
 } from "./api.js";
 import { createAudioController } from "./audio.js";
-import { formatFriendlyError } from "./ui_labels.js";
+import {
+  PROVENANCE_LABELS,
+  formatFriendlyError,
+  formatProvenanceSourceLabel,
+  formatTimestampUtc,
+} from "./ui_labels.js";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -208,6 +214,60 @@ function renderBracketedSnippet(container, snippetText) {
   }
 }
 
+function renderProvenanceSources(drawerEl, sources, emptyText = PROVENANCE_LABELS.no_sources) {
+  drawerEl.replaceChildren();
+  const list = Array.isArray(sources) ? sources : [];
+  if (list.length === 0) {
+    drawerEl.appendChild(el("p", "muted-text", emptyText));
+    return;
+  }
+  for (const rec of list) {
+    const item = el("div", "provenance-source-item");
+    const meta = el("div", "provenance-meta");
+    meta.appendChild(
+      el("span", "badge badge-sage", formatProvenanceSourceLabel(rec.source_kind))
+    );
+    if (rec.session_number !== null && rec.session_number !== undefined) {
+      const sessText = rec.session_title
+        ? `Session ${rec.session_number}: ${rec.session_title}`
+        : `Session ${rec.session_number}`;
+      meta.appendChild(el("span", "badge", sessText));
+    }
+    if (rec.turn_index !== null && rec.turn_index !== undefined) {
+      meta.appendChild(el("span", "badge badge-muted", `Turn ${rec.turn_index}`));
+    }
+    if (rec.log_seq !== null && rec.log_seq !== undefined) {
+      meta.appendChild(el("span", "badge badge-muted", `Log #${rec.log_seq}`));
+    }
+    meta.appendChild(
+      el(
+        "span",
+        "badge badge-muted",
+        formatTimestampUtc(rec.source_timestamp || rec.created_at, rec.source_timestamp_ms)
+      )
+    );
+    if (typeof rec.session_offset_ms === "number" && Number.isFinite(rec.session_offset_ms)) {
+      const sec = Math.max(0, Math.round(rec.session_offset_ms / 1000));
+      meta.appendChild(el("span", "badge badge-muted", `+${sec}s`));
+    }
+    item.appendChild(meta);
+
+    if (rec.source_quote && String(rec.source_quote).trim()) {
+      item.appendChild(el("blockquote", "provenance-quote", String(rec.source_quote).trim()));
+    }
+    if (rec.audio_playback_url) {
+      const audioBox = el("div", "provenance-audio");
+      const audioEl = document.createElement("audio");
+      audioEl.controls = true;
+      audioEl.preload = "metadata";
+      audioEl.src = rec.audio_playback_url;
+      audioBox.appendChild(audioEl);
+      item.appendChild(audioBox);
+    }
+    drawerEl.appendChild(item);
+  }
+}
+
 export function mountBookView(container, state) {
   const audioCtrl = createAudioController();
   let subTab = "chapters";
@@ -222,6 +282,31 @@ export function mountBookView(container, state) {
   let activeDiff = null;
   let lastExport = null;
   let isBookListening = false;
+  let loadEpoch = 0;
+  const chapterProvenanceCache = new Map();
+  const chapterProvenanceInFlight = new Map();
+
+  async function fetchChapterProvenanceCached(chapterId, revisionId, version) {
+    const cacheKey = `${chapterId}:${revisionId}`;
+    if (chapterProvenanceCache.has(cacheKey)) {
+      return chapterProvenanceCache.get(cacheKey);
+    }
+    if (chapterProvenanceInFlight.has(cacheKey)) {
+      return chapterProvenanceInFlight.get(cacheKey);
+    }
+    const req = getChapterProvenance(chapterId, { version })
+      .then((res) => {
+        chapterProvenanceCache.set(cacheKey, res);
+        chapterProvenanceInFlight.delete(cacheKey);
+        return res;
+      })
+      .catch((err) => {
+        chapterProvenanceInFlight.delete(cacheKey);
+        throw err;
+      });
+    chapterProvenanceInFlight.set(cacheKey, req);
+    return req;
+  }
 
   container.replaceChildren();
 
@@ -636,20 +721,30 @@ export function mountBookView(container, state) {
     restoreBtn.id = "restore-revision-btn";
     restoreBtn.type = "button";
     restoreBtn.addEventListener("click", async () => {
+      loadEpoch += 1;
+      const opEpoch = loadEpoch;
       const targetVer = Number(revSelect.value || 1);
       try {
-        activeDetail = await restoreRevision(chapter.id, targetVer, {
+        const restored = await restoreRevision(chapter.id, targetVer, {
           expected_version: chapter.current_version,
           reason: `Restored v${targetVer} from Book UI`,
         });
+        if (opEpoch !== loadEpoch) {
+          return;
+        }
+        activeDetail = restored;
         pendingSelection = null;
         activeDiff = null;
-        await reloadAfterChapterChange(chapter.id);
-        state.notifyStatus(
-          `संस्करण v${targetVer} को नए सुरक्षित रूप v${activeDetail.chapter.current_version} के रूप में सहेजा गया। Restored v${targetVer} as v${activeDetail.chapter.current_version}.`
-        );
+        await reloadAfterChapterChange(chapter.id, opEpoch);
+        if (opEpoch === loadEpoch) {
+          state.notifyStatus(
+            `संस्करण v${targetVer} को नए सुरक्षित रूप v${activeDetail.chapter.current_version} के रूप में सहेजा गया। Restored v${targetVer} as v${activeDetail.chapter.current_version}.`
+          );
+        }
       } catch (err) {
-        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+        if (opEpoch === loadEpoch) {
+          state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+        }
       }
     });
 
@@ -701,6 +796,44 @@ export function mountBookView(container, state) {
     if (activeDiff) {
       renderDiffBox();
     }
+
+    const chapterProvDetails = el("details", "provenance-details");
+    chapterProvDetails.id = "chapter-provenance-details";
+    const chapterProvSummary = el("summary", null, PROVENANCE_LABELS.summary_toggle);
+    const chapterProvDrawer = el("div", "provenance-drawer");
+    chapterProvDetails.appendChild(chapterProvSummary);
+    chapterProvDetails.appendChild(chapterProvDrawer);
+    let chapterProvRendered = false;
+    chapterProvDetails.addEventListener("toggle", async () => {
+      if (!chapterProvDetails.open || chapterProvRendered) {
+        return;
+      }
+      chapterProvDrawer.replaceChildren(el("p", "muted-text", "Loading..."));
+      try {
+        const prov = await fetchChapterProvenanceCached(
+          chapter.id,
+          revision.id,
+          revision.version
+        );
+        if (!chapterProvDetails.isConnected || activeDetail?.revision?.id !== revision.id) {
+          return;
+        }
+        chapterProvRendered = true;
+        const combined = [
+          ...(prov?.revision_sources || []),
+          ...(prov?.story_entry_sources || []),
+        ];
+        renderProvenanceSources(chapterProvDrawer, combined);
+      } catch (err) {
+        if (!chapterProvDetails.isConnected) {
+          return;
+        }
+        chapterProvDrawer.replaceChildren(
+          el("p", "muted-text", formatFriendlyError(err?.code, err?.message))
+        );
+      }
+    });
+    headerCard.appendChild(chapterProvDetails);
 
     chapterMain.appendChild(headerCard);
 
@@ -770,11 +903,12 @@ export function mountBookView(container, state) {
 
       blockEl.appendChild(pEl);
 
-      // Zero-drag Tap-to-Comment sibling button ONLY for non-empty paragraphs (REQ-9, INV-5)
+      // Zero-drag Tap-to-Comment & Provenance sibling controls ONLY for non-empty paragraphs (REQ-6, REQ-9, INV-5, INV-6)
       if (paraText.trim().length > 0) {
         const segIdx = speakSegments.length;
         speakSegments.push(paraText.trim());
         blockEl.dataset.speakIdx = String(segIdx);
+        blockEl.dataset.paraIndex = String(segIdx);
 
         const actionsRow = el("div", "para-actions");
         const commentBtn = el(
@@ -795,6 +929,44 @@ export function mountBookView(container, state) {
           }
         });
         actionsRow.appendChild(commentBtn);
+
+        const paraProvDetails = el("details", "provenance-details");
+        paraProvDetails.dataset.paraIndex = String(segIdx);
+        const paraProvSummary = el("summary", null, PROVENANCE_LABELS.summary_toggle);
+        const paraProvDrawer = el("div", "provenance-drawer");
+        paraProvDetails.appendChild(paraProvSummary);
+        paraProvDetails.appendChild(paraProvDrawer);
+        let paraProvRendered = false;
+        paraProvDetails.addEventListener("toggle", async () => {
+          if (!paraProvDetails.open || paraProvRendered) {
+            return;
+          }
+          paraProvDrawer.replaceChildren(el("p", "muted-text", "Loading..."));
+          try {
+            const prov = await fetchChapterProvenanceCached(
+              chapter.id,
+              revision.id,
+              revision.version
+            );
+            if (!paraProvDetails.isConnected || activeDetail?.revision?.id !== revision.id) {
+              return;
+            }
+            paraProvRendered = true;
+            const paraMatch = (prov?.paragraphs || []).find(
+              (p) => p.paragraph_index === segIdx
+            );
+            renderProvenanceSources(paraProvDrawer, paraMatch?.sources || []);
+          } catch (err) {
+            if (!paraProvDetails.isConnected) {
+              return;
+            }
+            paraProvDrawer.replaceChildren(
+              el("p", "muted-text", formatFriendlyError(err?.code, err?.message))
+            );
+          }
+        });
+        actionsRow.appendChild(paraProvDetails);
+
         blockEl.appendChild(actionsRow);
       }
 
@@ -1086,6 +1258,8 @@ export function mountBookView(container, state) {
         );
         return;
       }
+      loadEpoch += 1;
+      const opEpoch = loadEpoch;
       saveAnnBtn.disabled = true;
       try {
         await createAnnotation(chapter.id, {
@@ -1099,13 +1273,20 @@ export function mountBookView(container, state) {
           note_text: noteText,
           audio_id: pendingAnnAudio ? pendingAnnAudio.id : null,
         });
+        if (opEpoch !== loadEpoch) {
+          return;
+        }
         pendingSelection = null;
         pendingAnnAudio = null;
         noteInput.value = "";
-        await reloadAfterChapterChange(chapter.id);
-        state.notifyStatus("आपकी टिप्पणी सहेजी गई है। Highlight & feedback saved.");
+        await reloadAfterChapterChange(chapter.id, opEpoch);
+        if (opEpoch === loadEpoch) {
+          state.notifyStatus("आपकी टिप्पणी सहेजी गई है। Highlight & feedback saved.");
+        }
       } catch (err) {
-        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+        if (opEpoch === loadEpoch) {
+          state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+        }
       } finally {
         saveAnnBtn.disabled = false;
       }
@@ -1149,21 +1330,31 @@ export function mountBookView(container, state) {
     expandCard.appendChild(expandInstrGroup);
 
     expandBtn.addEventListener("click", async () => {
+      loadEpoch += 1;
+      const opEpoch = loadEpoch;
       expandBtn.disabled = true;
       try {
-        activeDetail = await expandChapter(chapter.id, {
+        const expanded = await expandChapter(chapter.id, {
           expected_version: chapter.current_version,
           custom_instruction: expandInstr.value.trim() || null,
         });
+        if (opEpoch !== loadEpoch) {
+          return;
+        }
+        activeDetail = expanded;
         expandInstr.value = "";
         pendingSelection = null;
         activeDiff = null;
-        await reloadAfterChapterChange(chapter.id);
-        state.notifyStatus(
-          `अध्याय का नया संस्करण v${activeDetail.chapter.current_version} तैयार हो गया है। Chapter expanded to v${activeDetail.chapter.current_version}.`
-        );
+        await reloadAfterChapterChange(chapter.id, opEpoch);
+        if (opEpoch === loadEpoch) {
+          state.notifyStatus(
+            `अध्याय का नया संस्करण v${activeDetail.chapter.current_version} तैयार हो गया है। Chapter expanded to v${activeDetail.chapter.current_version}.`
+          );
+        }
       } catch (err) {
-        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+        if (opEpoch === loadEpoch) {
+          state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+        }
       } finally {
         expandBtn.disabled = false;
       }
@@ -1233,13 +1424,22 @@ export function mountBookView(container, state) {
           const resolveBtn = el("button", "btn-ghost btn-sm", "✓ पूरा हुआ · Resolve");
           resolveBtn.type = "button";
           resolveBtn.addEventListener("click", async () => {
+            loadEpoch += 1;
+            const opEpoch = loadEpoch;
             resolveBtn.disabled = true;
             try {
               await updateAnnotation(ann.id, { status: "resolved" });
-              await reloadAfterChapterChange(chapter.id);
-              state.notifyStatus("टिप्पणी पूरी हो गई · Annotation marked as resolved.");
+              if (opEpoch !== loadEpoch) {
+                return;
+              }
+              await reloadAfterChapterChange(chapter.id, opEpoch);
+              if (opEpoch === loadEpoch) {
+                state.notifyStatus("टिप्पणी पूरी हो गई · Annotation marked as resolved.");
+              }
             } catch (err) {
-              state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+              if (opEpoch === loadEpoch) {
+                state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+              }
             } finally {
               resolveBtn.disabled = false;
             }
@@ -1463,7 +1663,15 @@ export function mountBookView(container, state) {
     paintEntries(timelineEntries);
   }
 
-  async function loadChapter(chapterId) {
+  async function loadChapter(chapterId, parentEpoch = null) {
+    let opEpoch = parentEpoch;
+    if (opEpoch === null || opEpoch === undefined) {
+      loadEpoch += 1;
+      opEpoch = loadEpoch;
+    } else if (opEpoch !== loadEpoch) {
+      return false;
+    }
+
     if (isBookListening && typeof audioCtrl.stopAllAudio === "function") {
       audioCtrl.stopAllAudio();
     }
@@ -1475,36 +1683,57 @@ export function mountBookView(container, state) {
       revisions = [];
       renderChapterList();
       renderChapterDetail();
-      return;
+      return true;
     }
     try {
-      activeChapterId = chapterId;
       const [detail, revList] = await Promise.all([
         getChapterDetail(chapterId),
         listRevisions(chapterId),
       ]);
+      if (opEpoch !== loadEpoch) {
+        return false;
+      }
+      activeChapterId = chapterId;
       activeDetail = detail;
       revisions = revList || [];
       pendingSelection = null;
       renderChapterList();
       renderChapterDetail();
+      return true;
     } catch (err) {
-      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+      if (opEpoch === loadEpoch) {
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+      }
+      return false;
     }
   }
 
-  async function reloadAfterChapterChange(chapterId) {
+  async function reloadAfterChapterChange(chapterId, parentEpoch = null) {
     if (!state.profileId) {
-      return;
+      return false;
+    }
+    let opEpoch = parentEpoch;
+    if (opEpoch === null || opEpoch === undefined) {
+      loadEpoch += 1;
+      opEpoch = loadEpoch;
+    } else if (opEpoch !== loadEpoch) {
+      return false;
     }
     const [chList, tlRes] = await Promise.all([
       listChapters(state.profileId),
       getTimeline(state.profileId),
     ]);
+    if (opEpoch !== loadEpoch) {
+      return false;
+    }
     chapters = chList || [];
     timelineEntries = tlRes.entries || [];
-    await loadChapter(chapterId);
+    const ok = await loadChapter(chapterId, opEpoch);
+    if (!ok || opEpoch !== loadEpoch) {
+      return false;
+    }
     renderTimelineView();
+    return true;
   }
 
   chaptersSubBtn.addEventListener("click", () => {
@@ -1518,26 +1747,38 @@ export function mountBookView(container, state) {
     if (!state.profileId) {
       return;
     }
+    loadEpoch += 1;
+    const opEpoch = loadEpoch;
     compileBtn.disabled = true;
     try {
       const res = await compileBook(state.profileId, {});
+      if (opEpoch !== loadEpoch) {
+        return;
+      }
       chapters = res.chapters || [];
       const tlRes = await getTimeline(state.profileId);
+      if (opEpoch !== loadEpoch) {
+        return;
+      }
       timelineEntries = tlRes.entries || [];
-      if (chapters.length > 0) {
-        const targetId = chapters.some((c) => c.id === activeChapterId)
-          ? activeChapterId
-          : chapters[0].id;
-        await loadChapter(targetId);
-      } else {
-        await loadChapter(null);
+      const targetId =
+        chapters.length > 0
+          ? chapters.some((c) => c.id === activeChapterId)
+            ? activeChapterId
+            : chapters[0].id
+          : null;
+      const ok = await loadChapter(targetId, opEpoch);
+      if (!ok || opEpoch !== loadEpoch) {
+        return;
       }
       renderTimelineView();
       state.notifyStatus(
         `${chapters.length} अध्याय और ${res.timeline_count} समयरेखा यादें तैयार हैं। Compiled ${chapters.length} chapters and ${res.timeline_count} timeline entries.`
       );
     } catch (err) {
-      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+      if (opEpoch === loadEpoch) {
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+      }
     } finally {
       compileBtn.disabled = false;
     }
@@ -1617,6 +1858,8 @@ export function mountBookView(container, state) {
   });
 
   async function refresh() {
+    loadEpoch += 1;
+    const opEpoch = loadEpoch;
     if (!state.profileId) {
       chapters = [];
       timelineEntries = [];
@@ -1637,19 +1880,47 @@ export function mountBookView(container, state) {
         listChapters(state.profileId),
         getTimeline(state.profileId),
       ]);
+      if (opEpoch !== loadEpoch) {
+        return;
+      }
       chapters = chList || [];
       timelineEntries = tlRes.entries || [];
       const stillValid = chapters.some((c) => c.id === activeChapterId);
-      if (stillValid && activeChapterId) {
-        await loadChapter(activeChapterId);
-      } else if (chapters.length > 0) {
-        await loadChapter(chapters[0].id);
-      } else {
-        await loadChapter(null);
+      const targetChapterId =
+        stillValid && activeChapterId
+          ? activeChapterId
+          : chapters.length > 0
+            ? chapters[0].id
+            : null;
+
+      const noteEl = document.getElementById("annotation-note-input");
+      const hasUnsavedNote = Boolean(noteEl && noteEl.value.trim().length > 0);
+      const hasDirtyDraft = pendingSelection !== null || hasUnsavedNote;
+      const targetSummary = targetChapterId
+        ? chapters.find((c) => c.id === targetChapterId)
+        : null;
+      const currentRevisionId = activeDetail?.revision?.id || null;
+      const revisionUnchanged = Boolean(
+        targetSummary &&
+          currentRevisionId &&
+          targetSummary.current_revision_id === currentRevisionId
+      );
+
+      if (revisionUnchanged && hasDirtyDraft) {
+        renderChapterList();
+        renderTimelineView();
+        return;
+      }
+
+      const ok = await loadChapter(targetChapterId, opEpoch);
+      if (!ok || opEpoch !== loadEpoch) {
+        return;
       }
       renderTimelineView();
     } catch (err) {
-      state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+      if (opEpoch === loadEpoch) {
+        state.notifyStatus(formatFriendlyError(err?.code, err?.message), true);
+      }
     }
   }
 
@@ -1669,6 +1940,9 @@ export function mountBookView(container, state) {
   }
 
   function resetForProfileSwitch() {
+    loadEpoch += 1;
+    chapterProvenanceCache.clear();
+    chapterProvenanceInFlight.clear();
     teardownMedia();
     pendingSelection = null;
     pendingAnnAudio = null;

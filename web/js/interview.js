@@ -8,7 +8,9 @@ import {
   getNextSessionPreview,
   getSessionDetail,
   getSettings,
+  getTranscriptLogsExportUrl,
   listSessions,
+  listSessionTranscriptLogs,
   pauseSession,
   resumeSession,
   submitTurn,
@@ -18,9 +20,12 @@ import {
 import { createAudioController } from "./audio.js";
 import { createLiveSessionClient } from "./live_audio.js";
 import {
+  PROVENANCE_LABELS,
   formatAffectLabel,
   formatFriendlyError,
   formatLiveStateLabel,
+  formatTimestampUtc,
+  formatTranscriptEventLabel,
   syncDocumentLang,
 } from "./ui_labels.js";
 
@@ -70,6 +75,9 @@ export function mountInterviewView(container, state) {
   let micMutedBeforeRecord = false;
   let assistantCaptionAccum = "";
   let pendingTextTurnCount = 0;
+  let rawLogsEpoch = 0;
+  let rawLogsLoadedSessionId = null;
+  let rawLogsLoadedInterim = null;
 
   container.replaceChildren();
 
@@ -305,9 +313,207 @@ export function mountInterviewView(container, state) {
 
   mainPane.appendChild(composer);
 
+  // Raw Timestamped Transcript Logs Drawer (hidden when !activeSessionId)
+  const rawLogsDetails = el("details", "provenance-details hidden");
+  rawLogsDetails.id = "session-raw-logs-details";
+  const rawLogsSummary = el("summary", null, PROVENANCE_LABELS.logs_summary);
+  const rawLogsDrawer = el("div", "provenance-drawer");
+
+  const rawLogsToolbar = el("div", "raw-logs-toolbar");
+  const rawLogsInterimLabel = el("label", "checkbox-row");
+  rawLogsInterimLabel.htmlFor = "session-raw-logs-interim-toggle";
+  const rawLogsInterimCheckbox = el("input");
+  rawLogsInterimCheckbox.id = "session-raw-logs-interim-toggle";
+  rawLogsInterimCheckbox.type = "checkbox";
+  rawLogsInterimCheckbox.checked = false;
+  rawLogsInterimLabel.appendChild(rawLogsInterimCheckbox);
+  rawLogsInterimLabel.appendChild(el("span", null, PROVENANCE_LABELS.logs_include_interim));
+
+  const rawLogsExportActions = el("div", "form-actions");
+  const exportJsonlLink = el("a", "btn-ghost", PROVENANCE_LABELS.logs_download_jsonl);
+  exportJsonlLink.id = "session-raw-logs-export-jsonl";
+  exportJsonlLink.setAttribute("download", "");
+  const exportJsonLink = el("a", "btn-ghost", "JSON डाउनलोड करें · Download JSON");
+  exportJsonLink.id = "session-raw-logs-export-json";
+  exportJsonLink.setAttribute("download", "");
+  rawLogsExportActions.appendChild(exportJsonlLink);
+  rawLogsExportActions.appendChild(exportJsonLink);
+
+  rawLogsToolbar.appendChild(rawLogsInterimLabel);
+  rawLogsToolbar.appendChild(rawLogsExportActions);
+  rawLogsDrawer.appendChild(rawLogsToolbar);
+
+  const rawLogsListEl = el("div", "raw-logs-list");
+  rawLogsListEl.id = "session-raw-logs-list";
+  rawLogsDrawer.appendChild(rawLogsListEl);
+
+  rawLogsDetails.appendChild(rawLogsSummary);
+  rawLogsDetails.appendChild(rawLogsDrawer);
+  mainPane.appendChild(rawLogsDetails);
+
   layout.appendChild(sidebar);
   layout.appendChild(mainPane);
   container.appendChild(layout);
+
+  function updateRawLogsExportLinks() {
+    const includeInterim = rawLogsInterimCheckbox.checked;
+    if (!activeSessionId || !state.profileId) {
+      exportJsonlLink.removeAttribute("href");
+      exportJsonLink.removeAttribute("href");
+      return;
+    }
+    exportJsonlLink.href = getTranscriptLogsExportUrl(state.profileId, {
+      sessionId: activeSessionId,
+      format: "jsonl",
+      includeInterim,
+    });
+    exportJsonLink.href = getTranscriptLogsExportUrl(state.profileId, {
+      sessionId: activeSessionId,
+      format: "json",
+      includeInterim,
+    });
+  }
+
+  function resetRawLogsDrawer({ close = true } = {}) {
+    rawLogsEpoch += 1;
+    rawLogsLoadedSessionId = null;
+    rawLogsLoadedInterim = null;
+    rawLogsListEl.replaceChildren();
+    if (close) {
+      rawLogsDetails.open = false;
+    }
+    if (!activeSessionId || !state.profileId) {
+      rawLogsDetails.classList.add("hidden");
+      rawLogsDetails.open = false;
+    } else {
+      rawLogsDetails.classList.remove("hidden");
+    }
+    updateRawLogsExportLinks();
+  }
+
+  function renderRawLogsList(logs) {
+    rawLogsListEl.replaceChildren();
+    const list = Array.isArray(logs) ? logs : [];
+    if (list.length === 0) {
+      rawLogsListEl.appendChild(el("p", "muted-text", PROVENANCE_LABELS.logs_empty));
+      return;
+    }
+    for (const log of list) {
+      const row = el("div", "raw-log-row");
+      const meta = el("div", "raw-log-meta");
+      meta.appendChild(el("span", "badge", `#${log.seq} · ${log.speaker}`));
+      meta.appendChild(
+        el("span", "badge badge-sage", formatTranscriptEventLabel(log.event_type))
+      );
+      if (!log.is_final) {
+        meta.appendChild(el("span", "badge badge-muted", "interim"));
+      }
+      meta.appendChild(
+        el(
+          "span",
+          "badge badge-muted",
+          formatTimestampUtc(log.created_at, log.timestamp_ms)
+        )
+      );
+      if (typeof log.session_offset_ms === "number" && Number.isFinite(log.session_offset_ms)) {
+        meta.appendChild(
+          el("span", "badge badge-muted", `+${(log.session_offset_ms / 1000).toFixed(1)}s`)
+        );
+      }
+      if (log.source) {
+        meta.appendChild(el("span", "badge badge-muted", log.source));
+      }
+      row.appendChild(meta);
+
+      const textVal =
+        log.raw_text && String(log.raw_text).length > 0
+          ? String(log.raw_text)
+          : log.audio_id
+            ? "[audio clip]"
+            : "—";
+      row.appendChild(el("p", "raw-log-text", textVal));
+
+      if (log.audio_id) {
+        const audioBox = el("div", "provenance-audio");
+        const player = document.createElement("audio");
+        player.controls = true;
+        player.preload = "metadata";
+        player.src = getAudioStreamUrl(log.audio_id);
+        audioBox.appendChild(player);
+        row.appendChild(audioBox);
+      }
+      rawLogsListEl.appendChild(row);
+    }
+  }
+
+  async function loadRawLogsForActiveSession(force = false) {
+    if (!activeSessionId || !state.profileId) {
+      return;
+    }
+    const reqSessionId = activeSessionId;
+    const reqProfileId = state.profileId;
+    const includeInterim = rawLogsInterimCheckbox.checked;
+    if (
+      !force &&
+      rawLogsLoadedSessionId === reqSessionId &&
+      rawLogsLoadedInterim === includeInterim
+    ) {
+      return;
+    }
+    rawLogsEpoch += 1;
+    const opEpoch = rawLogsEpoch;
+    updateRawLogsExportLinks();
+    rawLogsListEl.replaceChildren(el("p", "muted-text", "Loading..."));
+    try {
+      const res = await listSessionTranscriptLogs(reqSessionId, {
+        profileId: reqProfileId,
+        includeInterim,
+      });
+      if (
+        opEpoch !== rawLogsEpoch ||
+        activeSessionId !== reqSessionId ||
+        state.profileId !== reqProfileId
+      ) {
+        return;
+      }
+      rawLogsLoadedSessionId = reqSessionId;
+      rawLogsLoadedInterim = includeInterim;
+      renderRawLogsList(res?.logs || []);
+    } catch (err) {
+      if (
+        opEpoch !== rawLogsEpoch ||
+        activeSessionId !== reqSessionId ||
+        state.profileId !== reqProfileId
+      ) {
+        return;
+      }
+      rawLogsListEl.replaceChildren(
+        el("p", "muted-text", formatFriendlyError(err?.code, err?.message))
+      );
+    }
+  }
+
+  function refreshOpenRawLogsIfNeeded() {
+    rawLogsLoadedSessionId = null;
+    if (rawLogsDetails.open && activeSessionId && state.profileId) {
+      void loadRawLogsForActiveSession(true);
+    }
+  }
+
+  rawLogsDetails.addEventListener("toggle", () => {
+    if (rawLogsDetails.open && activeSessionId && state.profileId) {
+      void loadRawLogsForActiveSession(false);
+    }
+  });
+
+  rawLogsInterimCheckbox.addEventListener("change", () => {
+    updateRawLogsExportLinks();
+    if (rawLogsDetails.open && activeSessionId && state.profileId) {
+      void loadRawLogsForActiveSession(true);
+    } else {
+      rawLogsLoadedSessionId = null;
+    }
+  });
 
   function releasePendingComposerLock() {
     if (pendingTextTurnCount > 0) {
@@ -463,6 +669,7 @@ export function mountInterviewView(container, state) {
         activeDetail = await getSessionDetail(activeSessionId);
         renderActiveSession();
         renderSessionList();
+        refreshOpenRawLogsIfNeeded();
         if (typeof state.onDataChanged === "function") {
           state.onDataChanged("interview");
         }
@@ -492,6 +699,7 @@ export function mountInterviewView(container, state) {
           sessions = listRes.sessions || sessions;
           renderSessionList();
           renderActiveSession();
+          refreshOpenRawLogsIfNeeded();
         } catch {
           syncLiveUi();
         }
@@ -511,6 +719,7 @@ export function mountInterviewView(container, state) {
           sessions = listRes.sessions || sessions;
           renderSessionList();
           renderActiveSession();
+          refreshOpenRawLogsIfNeeded();
         } catch {
           syncLiveUi();
         }
@@ -794,6 +1003,7 @@ export function mountInterviewView(container, state) {
     suggestionsBox.replaceChildren();
 
     if (!activeDetail) {
+      resetRawLogsDrawer({ close: !activeSessionId });
       renderPauseRecapCard();
       syncLiveUi();
       if (nextPreview) {
@@ -830,6 +1040,12 @@ export function mountInterviewView(container, state) {
     goalText.textContent = session.session_goal;
     hookText.textContent = `Opening Hook: ${session.opening_hook}`;
 
+    if (activeSessionId && state.profileId) {
+      rawLogsDetails.classList.remove("hidden");
+      updateRawLogsExportLinks();
+    } else {
+      resetRawLogsDrawer({ close: true });
+    }
     renderPauseRecapCard();
     syncLiveUi();
 
@@ -915,14 +1131,20 @@ export function mountInterviewView(container, state) {
   }
 
   async function loadSession(sessionId) {
+    const prevSessionId = activeSessionId;
     teardownLive();
     if (!sessionId) {
       activeSessionId = null;
       activeDetail = null;
+      resetRawLogsDrawer({ close: true });
       syncDocumentLang(langSelect.value);
       renderSessionList();
       renderActiveSession();
       return;
+    }
+    if (sessionId !== prevSessionId) {
+      activeSessionId = sessionId;
+      resetRawLogsDrawer({ close: true });
     }
     try {
       activeSessionId = sessionId;
@@ -1115,6 +1337,7 @@ export function mountInterviewView(container, state) {
       liveUiState = "paused";
       renderSessionList();
       renderActiveSession();
+      refreshOpenRawLogsIfNeeded();
       state.notifyStatus("बातचीत सुरक्षित रोकी गई · Session paused — your thread and draft are saved.");
     } catch (err) {
       state.notifyStatus(
@@ -1293,6 +1516,7 @@ export function mountInterviewView(container, state) {
       renderPendingAudio();
       activeDetail = await getSessionDetail(activeSessionId);
       renderActiveSession();
+      refreshOpenRawLogsIfNeeded();
       if (typeof state.onDataChanged === "function") {
         state.onDataChanged("interview");
       }
@@ -1319,6 +1543,7 @@ export function mountInterviewView(container, state) {
       activeSessionId = null;
       activeDetail = null;
       nextPreview = null;
+      resetRawLogsDrawer({ close: true });
       langSelect.value = "auto";
       syncDocumentLang(langSelect.value);
       renderSessionList();
@@ -1340,12 +1565,14 @@ export function mountInterviewView(container, state) {
         syncDocumentLang(langSelect.value);
         renderSessionList();
         renderActiveSession();
+        refreshOpenRawLogsIfNeeded();
       } else if (sessions.length > 0) {
         await loadSession(sessions[sessions.length - 1].id);
       } else {
         teardownLive();
         activeSessionId = null;
         activeDetail = null;
+        resetRawLogsDrawer({ close: true });
         langSelect.value = settingsRes?.preferred_language || "auto";
         syncDocumentLang(langSelect.value);
         renderSessionList();
@@ -1399,6 +1626,7 @@ export function mountInterviewView(container, state) {
     nextPreview = null;
     sessions = [];
     isPauseResumeBusy = false;
+    resetRawLogsDrawer({ close: true });
     resetRecordBtnUi();
     renderPauseRecapCard();
     syncLiveUi();
