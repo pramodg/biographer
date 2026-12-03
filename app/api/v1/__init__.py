@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 
 from app import __version__
-from app.api.v1 import audio, book, memory, profiles, sessions, settings
+from app.api.v1 import audio, book, memory, profiles, provenance, sessions, settings
 from app.db.schema import check_db_health
 from app.schemas.api import HealthResponse
 
@@ -30,4 +30,5 @@ def build_v1_router() -> APIRouter:
     router.include_router(memory.router)
     router.include_router(sessions.router)
     router.include_router(book.router)
+    router.include_router(provenance.router)
     return router

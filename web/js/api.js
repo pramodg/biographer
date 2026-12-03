@@ -268,3 +268,102 @@ export async function exportBook(profileId, format = "markdown") {
   const params = new URLSearchParams({ format: String(format) });
   return apiRequest(`/api/v1/profiles/${enc(profileId)}/book/export?${params.toString()}`);
 }
+
+/* Transcript Logs & Provenance */
+function buildTranscriptLogQuery(filters = {}) {
+  const opts = filters || {};
+  const params = new URLSearchParams();
+  const sessionId = opts.session_id ?? opts.sessionId;
+  if (sessionId !== undefined && sessionId !== null && String(sessionId).trim() !== "") {
+    params.set("session_id", String(sessionId));
+  }
+  const chapterId = opts.chapter_id ?? opts.chapterId;
+  if (chapterId !== undefined && chapterId !== null && String(chapterId).trim() !== "") {
+    params.set("chapter_id", String(chapterId));
+  }
+  if (opts.speaker !== undefined && opts.speaker !== null && String(opts.speaker).trim() !== "") {
+    params.set("speaker", String(opts.speaker));
+  }
+  if (opts.source !== undefined && opts.source !== null && String(opts.source).trim() !== "") {
+    params.set("source", String(opts.source));
+  }
+  const eventType = opts.event_type ?? opts.eventType;
+  if (eventType !== undefined && eventType !== null && String(eventType).trim() !== "") {
+    params.set("event_type", String(eventType));
+  }
+  const includeInterim = opts.include_interim ?? opts.includeInterim;
+  if (typeof includeInterim === "boolean") {
+    params.set("include_interim", includeInterim ? "true" : "false");
+  }
+  if (opts.q !== undefined && opts.q !== null && String(opts.q) !== "") {
+    params.set("q", String(opts.q));
+  }
+  if (typeof opts.limit === "number" && Number.isFinite(opts.limit)) {
+    params.set("limit", String(Math.trunc(opts.limit)));
+  }
+  if (typeof opts.offset === "number" && Number.isFinite(opts.offset)) {
+    params.set("offset", String(Math.trunc(opts.offset)));
+  }
+  return params;
+}
+
+export async function listProfileTranscriptLogs(profileId, filters = {}) {
+  const params = buildTranscriptLogQuery(filters);
+  const qs = params.toString();
+  const suffix = qs ? `?${qs}` : "";
+  return apiRequest(`/api/v1/profiles/${enc(profileId)}/transcript-logs${suffix}`);
+}
+
+export async function listSessionTranscriptLogs(sessionId, filters = {}) {
+  const opts = filters || {};
+  const params = buildTranscriptLogQuery(opts);
+  const profileId = opts.profile_id ?? opts.profileId;
+  if (profileId !== undefined && profileId !== null && String(profileId).trim() !== "") {
+    params.set("profile_id", String(profileId));
+  }
+  const qs = params.toString();
+  const suffix = qs ? `?${qs}` : "";
+  return apiRequest(`/api/v1/sessions/${enc(sessionId)}/transcript-logs${suffix}`);
+}
+
+export function getTranscriptLogsExportUrl(profileId, options = {}) {
+  const opts = options || {};
+  const params = new URLSearchParams();
+  params.set("format", opts.format ? String(opts.format) : "jsonl");
+  const includeInterim = opts.include_interim ?? opts.includeInterim;
+  params.set(
+    "include_interim",
+    includeInterim === undefined ? "true" : includeInterim ? "true" : "false"
+  );
+  const sessionId = opts.session_id ?? opts.sessionId;
+  if (sessionId !== undefined && sessionId !== null && String(sessionId).trim() !== "") {
+    params.set("session_id", String(sessionId));
+  }
+  return `/api/v1/profiles/${enc(profileId)}/transcript-logs/export?${params.toString()}`;
+}
+
+export async function getMemoryProvenance(profileId, itemId) {
+  return apiRequest(
+    `/api/v1/profiles/${enc(profileId)}/memory/${enc(itemId)}/provenance`
+  );
+}
+
+export async function getChapterProvenance(chapterId, options = {}) {
+  const opts = options || {};
+  const params = new URLSearchParams();
+  if (typeof opts.version === "number" && Number.isFinite(opts.version)) {
+    params.set("version", String(Math.trunc(opts.version)));
+  }
+  const profileId = opts.profile_id ?? opts.profileId;
+  if (profileId !== undefined && profileId !== null && String(profileId).trim() !== "") {
+    params.set("profile_id", String(profileId));
+  }
+  const qs = params.toString();
+  const suffix = qs ? `?${qs}` : "";
+  return apiRequest(`/api/v1/chapters/${enc(chapterId)}/provenance${suffix}`);
+}
+
+export async function getProfileProvenance(profileId) {
+  return apiRequest(`/api/v1/profiles/${enc(profileId)}/provenance`);
+}
+

@@ -25,6 +25,7 @@ from app.services.language import LanguageService
 from app.services.live_session import LiveSessionService
 from app.services.llm_providers import LLMProviderClient
 from app.services.memory import MemoryService
+from app.services.transcript_logs import TranscriptLogService
 
 
 def _install_secret_redaction_filter() -> None:
@@ -38,10 +39,13 @@ def _install_secret_redaction_filter() -> None:
 def _build_container(config: AppConfig) -> ServiceContainer:
     init_db(config.db_path)
     config.media_dir.mkdir(parents=True, exist_ok=True)
+    if config.transcript_dir is not None:
+        config.transcript_dir.mkdir(parents=True, exist_ok=True)
     store = SqliteStore(config)
     audio_svc = AudioService(config)
     language_svc = LanguageService()
     llm_client = LLMProviderClient(config=config)
+    transcript_logs_svc = TranscriptLogService(config=config, language=language_svc)
     memory_svc = MemoryService(config=config, language=language_svc)
     biographer_svc = BiographerEngine(
         config=config,
@@ -76,6 +80,7 @@ def _build_container(config: AppConfig) -> ServiceContainer:
         biographer=biographer_svc,
         book=book_svc,
         live_session=live_session_svc,
+        transcript_logs=transcript_logs_svc,
     )
 
 

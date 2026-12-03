@@ -1331,3 +1331,302 @@ mark.story-highlight.mark--applied {
     padding: 10px 12px;
   }
 }
+
+/* Provenance Drawers & Raw Transcript Logs (REQ-6, INV-8) */
+.provenance-details,
+#session-raw-logs-details {
+  background: #f7efe4;
+  color: #1a1512;
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  transition: none;
+}
+
+.provenance-details {
+  margin-top: 10px;
+}
+
+.para-actions > .provenance-details {
+  margin-top: 0;
+  flex: 0 1 auto;
+  width: auto;
+}
+
+.para-actions > .provenance-details[open] {
+  flex: 1 1 100%;
+  width: 100%;
+}
+
+#session-raw-logs-details {
+  margin-top: 16px;
+}
+
+.provenance-details > summary,
+#session-raw-logs-details > summary {
+  min-height: 48px;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-weight: 700;
+  font-size: calc(16px * var(--font-scale));
+  line-height: 1.4;
+  color: #1a1512;
+  list-style: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  transition: none;
+}
+
+.provenance-details > summary::-webkit-details-marker,
+#session-raw-logs-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.provenance-details > summary::before,
+#session-raw-logs-details > summary::before {
+  content: "▸";
+  flex: 0 0 auto;
+  font-size: 16px;
+  color: var(--accent-hover);
+}
+
+.provenance-details[open] > summary::before,
+#session-raw-logs-details[open] > summary::before {
+  content: "▾";
+}
+
+.provenance-drawer {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: #1a1512;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  transition: none;
+}
+
+.provenance-source-item {
+  background: #fffdf9;
+  color: #1a1512;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.provenance-quote {
+  margin: 0;
+  padding: 8px 12px;
+  background: #f7efe4;
+  color: #1a1512;
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-size: calc(16px * var(--font-scale));
+  line-height: 1.65;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.provenance-meta,
+.raw-log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-family: var(--font-sans);
+  font-size: calc(14px * var(--font-scale));
+  line-height: 1.5;
+  color: #4a3e36;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.provenance-details .muted-text,
+#session-raw-logs-details .muted-text,
+.provenance-details .badge-muted,
+#session-raw-logs-details .badge-muted {
+  color: #4a3e36;
+}
+
+.provenance-audio {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.provenance-audio audio {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 48px;
+  min-height: 48px;
+  display: block;
+}
+
+.raw-logs-toolbar {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.raw-logs-toolbar .checkbox-row {
+  color: #1a1512;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.raw-logs-toolbar a,
+.raw-logs-toolbar button,
+.provenance-drawer a,
+.provenance-drawer button {
+  min-height: 48px;
+  min-width: 48px;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-decoration: none;
+  transition: none;
+}
+
+.raw-logs-toolbar a:not(.btn-primary):not(.btn-danger),
+.provenance-drawer a:not(.btn-primary):not(.btn-danger) {
+  padding: 10px 14px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: #1a1512;
+  font-weight: 700;
+  font-size: calc(16px * var(--font-scale));
+  line-height: 1.35;
+}
+
+.raw-logs-toolbar a:not(.btn-primary):not(.btn-danger):hover,
+.provenance-drawer a:not(.btn-primary):not(.btn-danger):hover {
+  border-color: var(--accent);
+}
+
+.raw-logs-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 420px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.raw-log-row {
+  background: #fffdf9;
+  color: #1a1512;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.raw-log-text {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: calc(16px * var(--font-scale));
+  line-height: 1.65;
+  color: #1a1512;
+  white-space: pre-wrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 720px) {
+  .provenance-details,
+  .para-actions > .provenance-details,
+  #session-raw-logs-details {
+    flex: 1 1 100%;
+    width: 100%;
+    padding: 8px 10px;
+  }
+
+  .provenance-source-item,
+  .raw-log-row {
+    padding: 8px 10px;
+  }
+
+  .raw-logs-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .raw-logs-toolbar .checkbox-row,
+  .raw-logs-toolbar a,
+  .raw-logs-toolbar button {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .provenance-details,
+  .provenance-details > summary,
+  .provenance-drawer,
+  #session-raw-logs-details,
+  #session-raw-logs-details > summary,
+  .raw-logs-toolbar a,
+  .raw-logs-toolbar button,
+  .provenance-drawer a,
+  .provenance-drawer button {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
