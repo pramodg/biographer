@@ -379,6 +379,7 @@ class ChapterDetailOut(BaseModel):
     revision: ChapterRevisionOut
     annotations: list[AnnotationOut] = Field(default_factory=list)
     story_entries: list[StoryEntryOut] = Field(default_factory=list)
+    provenance_count: int = 0
 
 
 class ChapterExpandRequest(BaseModel):
@@ -433,3 +434,104 @@ class BookExportOut(BaseModel):
     format: Literal["markdown", "json"]
     filename: str
     content: str
+
+
+class TranscriptLogOut(BaseModel):
+    id: str
+    profile_id: str
+    session_id: str | None = None
+    chapter_id: str | None = None
+    seq: int
+    session_seq: int | None = None
+    created_at: str
+    timestamp_ms: int
+    session_offset_ms: int | None = None
+    speaker: Literal["user", "assistant", "system"]
+    source: str
+    event_type: str
+    is_final: bool = True
+    language: str = "auto"
+    raw_text: str = ""
+    audio_id: str | None = None
+    turn_id: str | None = None
+    annotation_id: str | None = None
+    response_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TranscriptLogListOut(BaseModel):
+    profile_id: str
+    session_id: str | None = None
+    total_count: int = 0
+    logs: list[TranscriptLogOut] = Field(default_factory=list)
+
+
+class ProvenanceRecordOut(BaseModel):
+    id: str
+    profile_id: str
+    target_type: str
+    target_id: str
+    target_sub_index: int | None = None
+    target_excerpt: str = ""
+    session_id: str | None = None
+    session_number: int | None = None
+    session_title: str | None = None
+    turn_id: str | None = None
+    turn_index: int | None = None
+    annotation_id: str | None = None
+    transcript_log_id: str | None = None
+    log_seq: int | None = None
+    session_offset_ms: int | None = None
+    speaker: str | None = None
+    source: str | None = None
+    audio_id: str | None = None
+    audio_playback_url: str | None = None
+    source_kind: str
+    source_quote: str = ""
+    source_timestamp: str | None = None
+    source_timestamp_ms: int | None = None
+    confidence: float = 1.0
+    created_at: str
+
+
+class MemoryProvenanceOut(BaseModel):
+    profile_id: str
+    memory_item_id: str
+    label: str
+    item_type: MemoryItemType
+    mention_count: int
+    sources: list[ProvenanceRecordOut] = Field(default_factory=list)
+
+
+class ParagraphProvenanceOut(BaseModel):
+    paragraph_index: int
+    paragraph_excerpt: str = ""
+    sources: list[ProvenanceRecordOut] = Field(default_factory=list)
+
+
+class ChapterProvenanceOut(BaseModel):
+    profile_id: str
+    chapter_id: str
+    chapter_title: str
+    revision_id: str
+    version: int
+    total_links: int = 0
+    revision_sources: list[ProvenanceRecordOut] = Field(default_factory=list)
+    story_entry_sources: list[ProvenanceRecordOut] = Field(default_factory=list)
+    paragraphs: list[ParagraphProvenanceOut] = Field(default_factory=list)
+
+
+class ProfileProvenanceSummaryOut(BaseModel):
+    profile_id: str
+    transcript_log_count: int = 0
+    final_log_count: int = 0
+    session_count: int = 0
+    memory_item_count: int = 0
+    memory_items_with_provenance: int = 0
+    story_entry_count: int = 0
+    story_entries_with_provenance: int = 0
+    chapter_count: int = 0
+    chapter_paragraphs_with_provenance: int = 0
+    provenance_link_count: int = 0
+    latest_log_timestamp: str | None = None
+    latest_log_timestamp_ms: int | None = None

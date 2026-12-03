@@ -221,8 +221,16 @@ class AppConfig:
     live_connect_timeout_seconds: float = 10.0
     live_setup_timeout_seconds: float = 10.0
     live_idle_timeout_seconds: float = 60.0
+    transcript_dir: Path | None = None
 
     def __post_init__(self) -> None:
         self.db_path = Path(self.db_path)
         self.media_dir = Path(self.media_dir)
         self.web_dir = Path(self.web_dir)
+        if self.transcript_dir is not None:
+            self.transcript_dir = Path(self.transcript_dir)
+        else:
+            env_dir = os.getenv("BIOGRAPHER_TRANSCRIPT_DIR", "").strip()
+            self.transcript_dir = (
+                Path(env_dir) if env_dir else self.db_path.parent / "transcripts"
+            )

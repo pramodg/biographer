@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import urllib.request
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
@@ -22,6 +23,7 @@ from app.schemas.api import (
     BookExportOut,
     ChapterDetailOut,
     ChapterExpandRequest,
+    ChapterProvenanceOut,
     ChapterRestoreRequest,
     ChapterRevisionOut,
     ChapterSummaryOut,
@@ -30,9 +32,12 @@ from app.schemas.api import (
     MemoryItemCreate,
     MemoryItemOut,
     MemoryItemUpdate,
+    MemoryProvenanceOut,
     ProfileCreate,
     ProfileOut,
+    ProfileProvenanceSummaryOut,
     ProfileUpdate,
+    ProvenanceRecordOut,
     ProviderName,
     RevisionDiffOut,
     SearchOut,
@@ -47,6 +52,8 @@ from app.schemas.api import (
     SettingsOut,
     SettingsUpdate,
     TimelineOut,
+    TranscriptLogListOut,
+    TranscriptLogOut,
     TranscriptStatus,
     TurnCreate,
     TurnPairOut,
@@ -194,6 +201,11 @@ class MemoryServiceProtocol(Protocol):
         session_id: str,
         text: str,
         affect_tag: AffectTag,
+        turn_id: str | None = None,
+        transcript_log_id: str | None = None,
+        source_quote: str | None = None,
+        source_timestamp: str | None = None,
+        source_timestamp_ms: int | None = None,
     ) -> list[MemoryItemOut]: ...
     def preview_turn_memories(
         self,
@@ -313,6 +325,167 @@ class LiveSessionServiceProtocol(Protocol):
     ) -> None: ...
 
 
+class TranscriptWriteBatchProtocol(Protocol):
+    """Per-profile locked write batch coordinating SQLite commit and JSONL flush."""
+
+    def stage_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        speaker: str,
+        source: str,
+        event_type: str,
+        raw_text: str = "",
+        session_id: str | None = None,
+        chapter_id: str | None = None,
+        is_final: bool = True,
+        language: str = "auto",
+        audio_id: str | None = None,
+        turn_id: str | None = None,
+        annotation_id: str | None = None,
+        response_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        created_at: str | None = None,
+        timestamp_ms: int | None = None,
+    ) -> TranscriptLogOut: ...
+
+    def stage_provenance_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        target_type: str,
+        target_id: str,
+        source_kind: str,
+        target_sub_index: int | None = None,
+        target_excerpt: str = "",
+        session_id: str | None = None,
+        turn_id: str | None = None,
+        annotation_id: str | None = None,
+        transcript_log_id: str | None = None,
+        audio_id: str | None = None,
+        source_quote: str = "",
+        source_timestamp: str | None = None,
+        source_timestamp_ms: int | None = None,
+        confidence: float = 1.0,
+        created_at: str | None = None,
+    ) -> ProvenanceRecordOut: ...
+
+    def flush_after_commit(self) -> None: ...
+
+
+class TranscriptLogServiceProtocol(Protocol):
+    """Append-only raw transcript log dual-writer and provenance query engine (M1-transcript-logs)."""
+
+    def profile_write_guard(
+        self, profile_id: str
+    ) -> AbstractContextManager[TranscriptWriteBatchProtocol]: ...
+
+    def stage_log_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        speaker: str,
+        source: str,
+        event_type: str,
+        raw_text: str = "",
+        session_id: str | None = None,
+        chapter_id: str | None = None,
+        is_final: bool = True,
+        language: str = "auto",
+        audio_id: str | None = None,
+        turn_id: str | None = None,
+        annotation_id: str | None = None,
+        response_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        created_at: str | None = None,
+        timestamp_ms: int | None = None,
+    ) -> TranscriptLogOut: ...
+
+    def stage_provenance_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        profile_id: str,
+        target_type: str,
+        target_id: str,
+        source_kind: str,
+        target_sub_index: int | None = None,
+        target_excerpt: str = "",
+        session_id: str | None = None,
+        turn_id: str | None = None,
+        annotation_id: str | None = None,
+        transcript_log_id: str | None = None,
+        audio_id: str | None = None,
+        source_quote: str = "",
+        source_timestamp: str | None = None,
+        source_timestamp_ms: int | None = None,
+        confidence: float = 1.0,
+        created_at: str | None = None,
+    ) -> ProvenanceRecordOut: ...
+
+    def append_log(
+        self,
+        *,
+        profile_id: str,
+        speaker: str,
+        source: str,
+        event_type: str,
+        raw_text: str = "",
+        session_id: str | None = None,
+        chapter_id: str | None = None,
+        is_final: bool = True,
+        language: str = "auto",
+        audio_id: str | None = None,
+        turn_id: str | None = None,
+        annotation_id: str | None = None,
+        response_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        created_at: str | None = None,
+        timestamp_ms: int | None = None,
+    ) -> TranscriptLogOut: ...
+
+    def list_logs(
+        self,
+        profile_id: str,
+        *,
+        session_id: str | None = None,
+        chapter_id: str | None = None,
+        speaker: str | None = None,
+        source: str | None = None,
+        event_type: str | None = None,
+        include_interim: bool = True,
+        query: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> TranscriptLogListOut: ...
+
+    def export_logs(
+        self,
+        profile_id: str,
+        *,
+        session_id: str | None = None,
+        fmt: str = "jsonl",
+        include_interim: bool = True,
+    ) -> tuple[str, str, str]:
+        """Return (filename, media_type, content) with secrets redacted."""
+        ...
+
+    def get_memory_provenance(
+        self, profile_id: str, memory_item_id: str
+    ) -> MemoryProvenanceOut: ...
+
+    def get_chapter_provenance(
+        self, chapter_id: str, *, version: int | None = None
+    ) -> ChapterProvenanceOut: ...
+
+    def get_profile_provenance(
+        self, profile_id: str
+    ) -> ProfileProvenanceSummaryOut: ...
+
+
 @dataclass(slots=True)
 class ServiceContainer:
     config: AppConfig
@@ -324,3 +497,4 @@ class ServiceContainer:
     biographer: BiographerEngineProtocol
     book: BookServiceProtocol
     live_session: LiveSessionServiceProtocol
+    transcript_logs: TranscriptLogServiceProtocol | None = None

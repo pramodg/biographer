@@ -196,6 +196,60 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         tokenize="unicode61 tokenchars '{DEVANAGARI_TOKENCHARS}'"
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS transcript_logs (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+        chapter_id TEXT REFERENCES chapters(id) ON DELETE SET NULL,
+        seq INTEGER NOT NULL,
+        session_seq INTEGER,
+        created_at TEXT NOT NULL,
+        timestamp_ms INTEGER NOT NULL,
+        session_offset_ms INTEGER,
+        speaker TEXT NOT NULL,
+        source TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        is_final INTEGER NOT NULL DEFAULT 1,
+        language TEXT NOT NULL DEFAULT 'auto',
+        raw_text TEXT NOT NULL DEFAULT '',
+        audio_id TEXT REFERENCES audio_assets(id) ON DELETE SET NULL,
+        turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+        annotation_id TEXT REFERENCES annotations(id) ON DELETE SET NULL,
+        response_id TEXT,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(profile_id, seq)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_transcript_logs_profile_seq ON transcript_logs(profile_id, seq)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_transcript_logs_session_seq ON transcript_logs(session_id, session_seq) WHERE session_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_transcript_logs_profile_ts ON transcript_logs(profile_id, timestamp_ms)",
+    "CREATE INDEX IF NOT EXISTS idx_transcript_logs_chapter ON transcript_logs(chapter_id, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_transcript_logs_turn ON transcript_logs(turn_id)",
+    """
+    CREATE TABLE IF NOT EXISTS provenance_links (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        target_sub_index INTEGER,
+        target_excerpt TEXT NOT NULL DEFAULT '',
+        session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+        annotation_id TEXT REFERENCES annotations(id) ON DELETE SET NULL,
+        transcript_log_id TEXT REFERENCES transcript_logs(id) ON DELETE SET NULL,
+        audio_id TEXT REFERENCES audio_assets(id) ON DELETE SET NULL,
+        source_kind TEXT NOT NULL,
+        source_quote TEXT NOT NULL DEFAULT '',
+        source_timestamp TEXT,
+        source_timestamp_ms INTEGER,
+        confidence REAL NOT NULL DEFAULT 1.0,
+        created_at TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_prov_target ON provenance_links(profile_id, target_type, target_id, target_sub_index)",
+    "CREATE INDEX IF NOT EXISTS idx_prov_session ON provenance_links(profile_id, session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_prov_log ON provenance_links(transcript_log_id)",
 )
 
 

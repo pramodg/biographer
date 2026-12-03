@@ -235,3 +235,68 @@ export function formatLanguageName(lang) {
   const key = String(lang || "").trim();
   return LANGUAGE_NAME_LABELS[key] || key || LANGUAGE_NAME_LABELS.auto;
 }
+
+export const PROVENANCE_LABELS = Object.freeze({
+  turn: "बातचीत · Interview Turn",
+  transcript_log: "मूल रिकॉर्ड · Raw Transcript",
+  annotation: "किताब की टिप्पणी · Book Highlight Note",
+  audio: "आवाज़ क्लिप · Voice Clip",
+  story_entry: "जीवन प्रसंग · Story Entry",
+  memory_item: "याद कड़ी · Memory Graph",
+  chapter_revision: "अध्याय ड्राफ़्ट · Chapter Draft",
+  chapter_paragraph: "अनुच्छेद स्रोत · Paragraph Source",
+  summary_toggle: "स्रोत और समय देखें · View Sources & Timestamps",
+  no_sources: "अभी इस हिस्से के लिए कोई अलग स्रोत दर्ज नहीं है। No source records linked yet.",
+  logs_summary: "सत्र के मूल टाइमस्टैम्प लॉग · Raw Timestamped Transcript Logs",
+  logs_include_interim: "अधूरे लाइव बोल भी दिखाएं · Include interim captions",
+  logs_download_jsonl: "JSONL डाउनलोड करें · Download JSONL",
+  logs_empty: "इस सत्र में अभी कोई लॉग दर्ज नहीं हुआ है। No transcript logs recorded yet.",
+});
+
+export function formatProvenanceSourceLabel(sourceKind) {
+  const key = String(sourceKind || "").trim();
+  return PROVENANCE_LABELS[key] || key || PROVENANCE_LABELS.turn;
+}
+
+export const EVENT_TYPE_LABELS = Object.freeze({
+  "session.greeting": "शुरुआती अभिवादन · Opening Greeting",
+  "session.pause": "बातचीत रोकी · Session Paused",
+  "session.resume": "बातचीत फिर शुरू · Session Resumed",
+  "turn.user": "आपकी बात · Your Turn",
+  "turn.user_transcribed": "आवाज़ से लिखा गया · Voice Transcribed",
+  "turn.assistant": "जीवनीकार का उत्तर · Biographer Reply",
+  "ws.user_caption_interim": "लाइव बोल (अस्थायी) · Live Caption (Interim)",
+  "ws.user_caption_final": "लाइव बोल (पक्का) · Live Caption (Final)",
+  "ws.input_commit": "बोलकर भेजा · Voice Input Committed",
+  "ws.text_input": "लिखकर भेजा · Text Input Sent",
+  "ws.assistant_speak": "जीवनीकार बोले · Biographer Spoke",
+  "ws.assistant_interrupted": "बीच में रोका गया · Interrupted (Barge-In)",
+  "memory.created": "याद जोड़ी · Memory Added",
+  "memory.updated": "याद बदली · Memory Updated",
+  "memory.deleted": "याद हटाई · Memory Removed",
+  "book.annotation_created": "टिप्पणी जोड़ी · Highlight Added",
+  "book.annotation_updated": "टिप्पणी बदली · Highlight Updated",
+  "book.audio_transcribed": "किताब ऑडियो लिखा गया · Book Audio Transcribed",
+  "book.expand": "अध्याय बढ़ाया · Chapter Expanded",
+  "book.restore": "पुराना ड्राफ़्ट बहाल · Revision Restored",
+});
+
+export function formatTranscriptEventLabel(eventType) {
+  const key = String(eventType || "").trim();
+  return EVENT_TYPE_LABELS[key] || key || "सत्र गतिविधि · Transcript Event";
+}
+
+export function formatTimestampUtc(isoTimestamp, timestampMs = null) {
+  const rawIso = typeof isoTimestamp === "string" ? isoTimestamp.trim() : "";
+  let dateObj = null;
+  if (typeof timestampMs === "number" && Number.isFinite(timestampMs) && timestampMs > 0) {
+    dateObj = new Date(timestampMs);
+  } else if (rawIso) {
+    dateObj = new Date(rawIso);
+  }
+  if (dateObj && !Number.isNaN(dateObj.getTime())) {
+    const iso = dateObj.toISOString();
+    return `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
+  }
+  return rawIso || "—";
+}
