@@ -10,7 +10,7 @@ import unicodedata
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from app.config import AppConfig, is_masked_hint, redact_secrets, resolve_env_key
 from app.db.schema import begin_immediate, get_connection
@@ -63,43 +63,55 @@ _CHAPTER_TEMPLATES: dict[LifeEra, dict[str, str]] = {
         "slug": "bachpan-roots",
         "title_hinglish": "Bachpan & Early Roots",
         "title_hindi": "बचपन और शुरुआती यादें",
+        "title_english": "Childhood & Early Roots",
         "intro_hinglish": "Shuruati dinon ki woh yaadein, jahan ghar, aangan aur apno ke sneh ne zindagi ki pehli neenv rakhi.",
         "intro_hindi": "शुरुआती दिनों की वे यादें, जहाँ घर, आँगन और अपनों के स्नेह ने जीवन की पहली नींव रखी।",
+        "intro_english": "Memories of those earliest days, when home, courtyard, and the affection of loved ones laid the first foundation of life.",
     },
     "youth": {
         "slug": "youth-formative-years",
         "title_hinglish": "Youth & Formative Years",
         "title_hindi": "जवानी और पढ़ाई के दिन",
+        "title_english": "Youth & Formative Years",
         "intro_hinglish": "Seekhne, dosti aur naye sapnon ke woh saal, jab duniya ko apne nazariye se dekhna shuru hua.",
         "intro_hindi": "सीखने, दोस्ती और नए सपनों के वे साल, जब दुनिया को अपने नज़रिए से देखना शुरू हुआ।",
+        "intro_english": "Years of learning, friendship, and quiet dreams, when the wider world first began to unfold through your own eyes.",
     },
     "career": {
         "slug": "career-craft-struggle",
         "title_hinglish": "Career, Craft & Struggle",
         "title_hindi": "करियर, मेहनत और संघर्ष",
+        "title_english": "Career, Craft & Struggle",
         "intro_hinglish": "Kaam, zimmedari aur sangharsh ke woh daur, jinhone himmat aur pehchan dono ko ghadha.",
         "intro_hindi": "काम, ज़िम्मेदारी और संघर्ष के वे दौर, जिन्होंने हिम्मत और पहचान दोनों को गढ़ा।",
+        "intro_english": "Chapters of work, responsibility, and perseverance that tested your resolve and shaped your life's calling.",
     },
     "family": {
         "slug": "family-home-bonds",
         "title_hinglish": "Family, Home & Bonds",
         "title_hindi": "परिवार और अपने लोग",
+        "title_english": "Family, Home & Bonds",
         "intro_hinglish": "Rishton, parivar aur saath nibhane ke woh kisse, jo har mod par sahara bane rahe.",
         "intro_hindi": "रिश्तों, परिवार और साथ निभाने के वे किस्से, जो हर मोड़ पर सहारा बने रहे।",
+        "intro_english": "Stories of kinship, family, and steadfast companionship that offered warmth and shelter at every turn.",
     },
     "milestones": {
         "slug": "milestones-turning-points",
         "title_hinglish": "Milestones & Turning Points",
         "title_hindi": "जीवन के ख़ास पड़ाव",
+        "title_english": "Milestones & Turning Points",
         "intro_hinglish": "Zindagi ke woh ahem padaav aur kamyabiyan, jahan mehnat ne ek nayi disha dikhayi.",
         "intro_hindi": "ज़िंदगी के वे अहम पड़ाव और कामयाबियाँ, जहाँ मेहनत ने एक नई दिशा दिखाई।",
+        "intro_english": "Defining turning points and hard-won accomplishments where steady effort opened a bright new path.",
     },
     "reflections": {
         "slug": "reflections-wisdom",
         "title_hinglish": "Reflections & Life Wisdom",
         "title_hindi": "ज़िंदगी के अनुभव और सीख",
+        "title_english": "Reflections & Life Wisdom",
         "intro_hinglish": "Waqt ke saath samjhi gayi baatein, gehre ehsaas aur dil ke kareeb rahi seekh.",
         "intro_hindi": "वक़्त के साथ समझी गई बातें, गहरे एहसास और दिल के करीब रही सीख।",
+        "intro_english": "Reflections gathered gently over time — quiet truths, deep feelings, and wisdom kept close to the heart.",
     },
 }
 
@@ -475,7 +487,7 @@ def _redact_json_strings(obj: Any) -> Any:
 
 
 _TEMPLATE_INTRO_NFC_SET: frozenset[str] = frozenset(
-    unicodedata.normalize("NFC", val)
+    unicodedata.normalize("NFC", val).strip()
     for tmpl in _CHAPTER_TEMPLATES.values()
     for key, val in tmpl.items()
     if key.startswith("intro_")
@@ -682,9 +694,19 @@ class BookService:
         if not entry_rows:
             return {}
         entries = [self._row_to_story_entry(r) for r in entry_rows]
-        use_hi = any(_DEVANAGARI_RE.search(p) for p in paras)
+        if any(_DEVANAGARI_RE.search(p) for p in paras):
+            lang_style: Literal["hindi", "hinglish", "english"] = "hindi"
+        elif any(
+            self.language.resolve_adaptive_language(p, requested="hinglish") == "english"
+            for p in paras
+        ):
+            lang_style = "english"
+        else:
+            lang_style = "hinglish"
         entry_paras = [
-            _strip_markdown_syntax(self._format_entry_paragraph(e, use_hindi=use_hi))
+            _strip_markdown_syntax(
+                self._format_entry_paragraph(e, use_hindi=(lang_style == "hindi"), lang_style=lang_style)
+            )
             for e in entries
         ]
         # Alignment returns new_idx(paras) -> base_idx(entry_paras)
@@ -721,7 +743,8 @@ class BookService:
         content: str,
         entries: list[StoryEntryOut],
         entry_sources: dict[str, dict[str, Any]],
-        use_hindi: bool,
+        use_hindi: bool = False,
+        lang_style: Literal["hindi", "hinglish", "english"] | None = None,
         now: str,
         skip_intro: bool = True,
         base_para_offset: int = 0,
@@ -733,11 +756,16 @@ class BookService:
         if skip_intro and base_para_offset == 0 and self._is_template_intro(paras[0]):
             start_idx = 1
 
+        style: Literal["hindi", "hinglish", "english"] = lang_style or (
+            "hindi" if use_hindi else "hinglish"
+        )
         # Build exact paragraph sequence for each entry
         entry_para_pairs: list[tuple[str, StoryEntryOut]] = []
         for entry in entries:
             formatted = _strip_markdown_syntax(
-                self._format_entry_paragraph(entry, use_hindi=use_hindi)
+                self._format_entry_paragraph(
+                    entry, use_hindi=(style == "hindi"), lang_style=style
+                )
             )
             sub_paras = self._split_paragraphs_nfc(formatted)
             if not sub_paras:
@@ -1231,13 +1259,68 @@ class BookService:
             "place_tags": places,
         }
 
-    def _format_entry_paragraph(self, entry: StoryEntryOut, use_hindi: bool) -> str:
+    def _resolve_book_lang_style(
+        self,
+        language_mode: str | None,
+        *,
+        entries: list[StoryEntryOut] | None = None,
+        content: str = "",
+    ) -> Literal["hindi", "hinglish", "english"]:
+        mode = (language_mode or "hinglish").strip().lower()
+        if mode == "hindi":
+            return "hindi"
+        if mode == "hinglish":
+            return "hinglish"
+        if mode == "english":
+            return "english"
+        if entries:
+            deva_count = sum(
+                1 for e in entries if _DEVANAGARI_RE.search(e.narrative_text)
+            )
+            if deva_count > (len(entries) / 2):
+                return "hindi"
+            en_count = sum(
+                1
+                for e in entries
+                if self.language.resolve_adaptive_language(
+                    e.narrative_text, requested="hinglish"
+                )
+                == "english"
+            )
+            if en_count > (len(entries) / 2):
+                return "english"
+            return "hinglish"
+        if content:
+            if _DEVANAGARI_RE.search(content):
+                return "hindi"
+            if (
+                self.language.resolve_adaptive_language(
+                    content, requested="hinglish"
+                )
+                == "english"
+            ):
+                return "english"
+        return "hinglish"
+
+    def _format_entry_paragraph(
+        self,
+        entry: StoryEntryOut,
+        use_hindi: bool = False,
+        *,
+        lang_style: Literal["hindi", "hinglish", "english"] | None = None,
+    ) -> str:
+        style: Literal["hindi", "hinglish", "english"] = lang_style or (
+            "hindi" if use_hindi else "hinglish"
+        )
         body = _ensure_sentence_end(
-            self.language.normalize_nfc(entry.narrative_text), use_hindi=use_hindi
+            self.language.normalize_nfc(entry.narrative_text),
+            use_hindi=(style == "hindi"),
         )
         if entry.year_start is not None and str(entry.year_start) not in body:
-            if use_hindi:
+            if style == "hindi":
                 para = f"{entry.year_start} के दौर में, {body}"
+            elif style == "english":
+                para = f"Around {entry.year_start}, {body}"
             else:
                 para = f"{entry.year_start} ke daur mein, {body}"
         else:
@@ -1252,22 +1335,24 @@ class BookService:
     ) -> tuple[str, str]:
         """Return (chapter_title, NFC_plain_paragraph_prose) without Markdown syntax."""
         tmpl = _CHAPTER_TEMPLATES[era]
-        if language_mode == "hindi":
-            use_hindi = True
-        elif language_mode == "hinglish":
-            use_hindi = False
+        style = self._resolve_book_lang_style(language_mode, entries=entries)
+        if style == "hindi":
+            chapter_title = tmpl["title_hindi"]
+            intro_para = tmpl["intro_hindi"]
+        elif style == "english":
+            chapter_title = tmpl["title_english"]
+            intro_para = tmpl["intro_english"]
         else:
-            deva_count = sum(
-                1 for e in entries if _DEVANAGARI_RE.search(e.narrative_text)
-            )
-            use_hindi = deva_count > (len(entries) / 2)
+            chapter_title = tmpl["title_hinglish"]
+            intro_para = tmpl["intro_hinglish"]
 
-        chapter_title = tmpl["title_hindi"] if use_hindi else tmpl["title_hinglish"]
-        intro_para = tmpl["intro_hindi"] if use_hindi else tmpl["intro_hinglish"]
-
-        paragraphs: list[str] = [self.language.normalize_nfc(intro_para)]
+        paragraphs: list[str] = [self.language.normalize_nfc(intro_para).strip()]
         for entry in entries:
-            paragraphs.append(self._format_entry_paragraph(entry, use_hindi=use_hindi))
+            paragraphs.append(
+                self._format_entry_paragraph(
+                    entry, use_hindi=(style == "hindi"), lang_style=style
+                )
+            )
 
         full_text = _strip_markdown_syntax("\n\n".join(paragraphs))
         return self.language.normalize_nfc(chapter_title), self.language.normalize_nfc(full_text)
@@ -1462,7 +1547,7 @@ class BookService:
             with closing(get_connection(self.config.db_path)) as conn:
                 with begin_immediate(conn):
                     profile_row = self._ensure_profile_row(conn, profile_id)
-                    target_lang = payload.language_mode or profile_row["preferred_language"] or "auto"
+                    target_lang = payload.language_mode or profile_row["preferred_language"] or "hinglish"
 
                     selected_session_ids: list[str] | None = None
                     if payload.session_ids is not None:
@@ -1710,21 +1795,8 @@ class BookService:
                                 entries=entries,
                                 language_mode=target_lang,
                             )
-                            use_hi_new = (
-                                True
-                                if target_lang == "hindi"
-                                else (
-                                    False
-                                    if target_lang == "hinglish"
-                                    else (
-                                        sum(
-                                            1
-                                            for e in entries
-                                            if _DEVANAGARI_RE.search(e.narrative_text)
-                                        )
-                                        > (len(entries) / 2)
-                                    )
-                                )
+                            style_new = self._resolve_book_lang_style(
+                                target_lang, entries=entries
                             )
                             chapter_id = str(uuid.uuid4())
                             rev_id = str(uuid.uuid4())
@@ -1771,7 +1843,8 @@ class BookService:
                                 content=compiled_content,
                                 entries=entries,
                                 entry_sources=entry_sources,
-                                use_hindi=use_hi_new,
+                                use_hindi=(style_new == "hindi"),
+                                lang_style=style_new,
                                 now=now,
                                 skip_intro=True,
                                 base_para_offset=0,
@@ -1815,9 +1888,24 @@ class BookService:
                             )
 
                             added_for_era = new_entries_by_era.get(era, [])
+                            style_target = self._resolve_book_lang_style(
+                                target_lang, entries=all_entries
+                            )
+                            target_intro_nfc = self.language.normalize_nfc(
+                                _CHAPTER_TEMPLATES[era][f"intro_{style_target}"]
+                            ).strip()
+                            cur_paras = self._split_paragraphs_nfc(cur_content)
+                            cur_intro_differs = bool(
+                                cur_paras
+                                and self._is_template_intro(cur_paras[0])
+                                and cur_paras[0] != target_intro_nfc
+                            )
                             lang_explicitly_changed = (
                                 payload.language_mode is not None
-                                and chapter_title != existing_ch["title"]
+                                and (
+                                    chapter_title != existing_ch["title"]
+                                    or cur_intro_differs
+                                )
                             )
                             should_update_chapter = (
                                 era in updated_existing_eras
@@ -1833,21 +1921,19 @@ class BookService:
                                 )
                                 if appended_mode:
                                     # Preserve prior manual/LLM expansions while appending new entries
-                                    use_hi = (
-                                        True
-                                        if target_lang == "hindi"
-                                        else (
-                                            False
-                                            if target_lang == "hinglish"
-                                            else bool(_DEVANAGARI_RE.search(cur_content))
-                                        )
+                                    style_upd = self._resolve_book_lang_style(
+                                        target_lang, content=cur_content
                                     )
                                     sorted_added = sorted(
                                         added_for_era,
                                         key=lambda e: (e.year_start or 9999, e.created_at, e.id),
                                     )
                                     extra_paras = [
-                                        self._format_entry_paragraph(e, use_hindi=use_hi)
+                                        self._format_entry_paragraph(
+                                            e,
+                                            use_hindi=(style_upd == "hindi"),
+                                            lang_style=style_upd,
+                                        )
                                         for e in sorted_added
                                     ]
                                     next_content = self.language.normalize_nfc(
@@ -1857,21 +1943,8 @@ class BookService:
                                     )
                                 else:
                                     sorted_added = []
-                                    use_hi = (
-                                        True
-                                        if target_lang == "hindi"
-                                        else (
-                                            False
-                                            if target_lang == "hinglish"
-                                            else (
-                                                sum(
-                                                    1
-                                                    for e in all_entries
-                                                    if _DEVANAGARI_RE.search(e.narrative_text)
-                                                )
-                                                > (len(all_entries) / 2)
-                                            )
-                                        )
+                                    style_upd = self._resolve_book_lang_style(
+                                        target_lang, entries=all_entries
                                     )
                                     next_content = compiled_content
 
@@ -1946,7 +2019,8 @@ class BookService:
                                             content=next_content,
                                             entries=sorted_added,
                                             entry_sources=entry_sources,
-                                            use_hindi=use_hi,
+                                            use_hindi=(style_upd == "hindi"),
+                                            lang_style=style_upd,
                                             now=now,
                                             skip_intro=False,
                                             base_para_offset=base_cnt,
@@ -1973,7 +2047,8 @@ class BookService:
                                             content=next_content,
                                             entries=all_entries,
                                             entry_sources=entry_sources,
-                                            use_hindi=use_hi,
+                                            use_hindi=(style_upd == "hindi"),
+                                            lang_style=style_upd,
                                             now=now,
                                             skip_intro=True,
                                             base_para_offset=0,
@@ -2702,9 +2777,14 @@ class BookService:
         annotations: list[sqlite3.Row],
         custom_instruction: str | None,
         audio_id: str | None,
-        use_hindi: bool,
+        use_hindi: bool = False,
+        lang_style: Literal["hindi", "hinglish", "english"] | None = None,
     ) -> tuple[str, str]:
         """Compositional zero-mock local book revision preserving unaffected passages."""
+        style: Literal["hindi", "hinglish", "english"] = lang_style or (
+            "hindi" if use_hindi else "hinglish"
+        )
+        is_hindi = style == "hindi"
         paragraphs = [p for p in current_content.split("\n\n") if p.strip()]
         if not paragraphs:
             paragraphs = [current_content] if current_content.strip() else []
@@ -2758,9 +2838,13 @@ class BookService:
                         summary_parts.append(f"Corrected fact near '{quote[:32]}'")
                     else:
                         # INV-8: Audio-only feedback under local NEVER fabricates transcript words
-                        if use_hindi:
+                        if style == "hindi":
                             follow_paragraphs.append(
                                 f"अंश '{quote}' के लिए आवाज़ सुधार टिप्पणी (Audio #{short_aid}) संलग्न है; लिखित विवरण या ट्रांसक्रिप्शन की प्रतीक्षा है।"
+                            )
+                        elif style == "english":
+                            follow_paragraphs.append(
+                                f"Voice correction note (Audio #{short_aid}) is attached for passage '{quote}'; awaiting written detail or transcription."
                             )
                         else:
                             follow_paragraphs.append(
@@ -2771,10 +2855,14 @@ class BookService:
                         )
                 elif intent in ("expand", "add_detail"):
                     if note:
-                        expanded_sentence = _ensure_sentence_end(note, use_hindi=use_hindi)
-                        if use_hindi:
+                        expanded_sentence = _ensure_sentence_end(note, use_hindi=is_hindi)
+                        if style == "hindi":
                             follow_paragraphs.append(
                                 f"'{quote}' की याद को आगे बढ़ाते हुए, {expanded_sentence}"
+                            )
+                        elif style == "english":
+                            follow_paragraphs.append(
+                                f"Expanding on the memory of '{quote}', {expanded_sentence}"
                             )
                         else:
                             follow_paragraphs.append(
@@ -2787,9 +2875,13 @@ class BookService:
                         else:
                             summary_parts.append(f"Expanded '{quote[:28]}'")
                     else:
-                        if use_hindi:
+                        if style == "hindi":
                             follow_paragraphs.append(
                                 f"'{quote}' के विस्तार के लिए आपकी आवाज़ टिप्पणी (Audio #{short_aid}) सुरक्षित है; कैप्शन या लाइव ट्रांसक्रिप्शन जुड़ने पर इसके शब्द अध्याय में शामिल किए जाएंगे।"
+                            )
+                        elif style == "english":
+                            follow_paragraphs.append(
+                                f"Your voice expansion note (Audio #{short_aid}) for '{quote}' is safely stored; its words will be woven into the chapter once a caption or live transcription is added."
                             )
                         else:
                             follow_paragraphs.append(
@@ -2800,10 +2892,14 @@ class BookService:
                         )
                 elif intent == "change_tone":
                     if note:
-                        tone_line = _ensure_sentence_end(note, use_hindi=use_hindi)
-                        if use_hindi:
+                        tone_line = _ensure_sentence_end(note, use_hindi=is_hindi)
+                        if style == "hindi":
                             follow_paragraphs.append(
                                 f"इस प्रसंग के भाव को सहेजते हुए: {tone_line}"
+                            )
+                        elif style == "english":
+                            follow_paragraphs.append(
+                                f"Refining the tone of this passage: {tone_line}"
                             )
                         else:
                             follow_paragraphs.append(
@@ -2811,9 +2907,13 @@ class BookService:
                             )
                         summary_parts.append(f"Refined tone around '{quote[:28]}'")
                     else:
-                        if use_hindi:
+                        if style == "hindi":
                             follow_paragraphs.append(
                                 f"'{quote}' के भाव-परिवर्तन हेतु आवाज़ टिप्पणी (Audio #{short_aid}) संलग्न है।"
+                            )
+                        elif style == "english":
+                            follow_paragraphs.append(
+                                f"Voice note for tone refinement (Audio #{short_aid}) is attached for '{quote}'."
                             )
                         else:
                             follow_paragraphs.append(
@@ -2822,12 +2922,16 @@ class BookService:
                         summary_parts.append(f"Attached audio tone note (#{short_aid})")
                 elif intent == "praise":
                     if note:
-                        praise_line = _ensure_sentence_end(note, use_hindi=use_hindi)
+                        praise_line = _ensure_sentence_end(note, use_hindi=is_hindi)
                         follow_paragraphs.append(praise_line)
                     elif ann_audio_id:
-                        if use_hindi:
+                        if style == "hindi":
                             follow_paragraphs.append(
                                 f"'{quote}' पर आपकी सराहना की आवाज़ टिप्पणी (Audio #{short_aid}) सहेजी गई है।"
+                            )
+                        elif style == "english":
+                            follow_paragraphs.append(
+                                f"Your appreciative voice note (Audio #{short_aid}) on '{quote}' has been preserved."
                             )
                         else:
                             follow_paragraphs.append(
@@ -2841,19 +2945,25 @@ class BookService:
         if custom_instruction and custom_instruction.strip():
             clean_inst = _ensure_sentence_end(
                 self.language.normalize_nfc(custom_instruction.strip()),
-                use_hindi=use_hindi,
+                use_hindi=is_hindi,
             )
-            if use_hindi:
+            if style == "hindi":
                 new_paragraphs.append(f"अध्याय में जुड़ा नया विवरण: {clean_inst}")
+            elif style == "english":
+                new_paragraphs.append(f"New detail added to the chapter: {clean_inst}")
             else:
                 new_paragraphs.append(f"Adhyay mein juda naya vivaran: {clean_inst}")
             summary_parts.append("Applied custom expansion instruction")
 
         if audio_id:
             short_req_aid = audio_id[:8]
-            if use_hindi:
+            if style == "hindi":
                 new_paragraphs.append(
                     f"अतिरिक्त आवाज़ प्रतिक्रिया (Audio #{short_req_aid}) अध्याय के साथ सुरक्षित की गई है।"
+                )
+            elif style == "english":
+                new_paragraphs.append(
+                    f"Additional voice feedback (Audio #{short_req_aid}) has been saved with this chapter."
                 )
             else:
                 new_paragraphs.append(
@@ -2864,11 +2974,12 @@ class BookService:
         combined = _strip_markdown_syntax("\n\n".join(new_paragraphs))
         # Guarantee revision actually differs if praise-only without note was applied
         if combined == current_content and annotations:
-            note_suffix = (
-                "इस अध्याय की यादें विशेष रूप से सहेजी गई हैं।"
-                if use_hindi
-                else "Is adhyay ki yaadein vishesh roop se saheji gayi hain."
-            )
+            if style == "hindi":
+                note_suffix = "इस अध्याय की यादें विशेष रूप से सहेजी गई हैं।"
+            elif style == "english":
+                note_suffix = "The memories in this chapter have been specially preserved."
+            else:
+                note_suffix = "Is adhyay ki yaadein vishesh roop se saheji gayi hain."
             combined = _strip_markdown_syntax(f"{combined}\n\n{note_suffix}")
 
         change_summary = "; ".join(summary_parts) if summary_parts else "Expanded chapter"
@@ -3363,6 +3474,7 @@ class BookService:
                     and (
                         payload_audio_id[:8] in n_para
                         or "Atirikt aawaz pratikriya" in n_para
+                        or "Additional voice feedback" in n_para
                         or "अतिरिक्त आवाज़ प्रतिक्रिया" in n_para
                         or (
                             req_audio_tx_log is not None
@@ -3376,6 +3488,7 @@ class BookService:
                     and (
                         custom_instruction in n_para
                         or "Adhyay mein juda naya vivaran" in n_para
+                        or "New detail added to the chapter" in n_para
                         or "अध्याय में जुड़ा नया विवरण" in n_para
                         or self._paragraph_similarity(custom_instruction, n_para) >= 0.35
                     )
@@ -3557,14 +3670,12 @@ class BookService:
         target_lang = (
             payload.language_mode
             or profile_row["preferred_language"]
-            or "auto"
+            or "hinglish"
         )
-        if target_lang == "hindi":
-            use_hindi = True
-        elif target_lang == "hinglish":
-            use_hindi = False
-        else:
-            use_hindi = bool(_DEVANAGARI_RE.search(current_content))
+        lang_style = self._resolve_book_lang_style(
+            target_lang, content=current_content
+        )
+        use_hindi = lang_style == "hindi"
 
         # Resolve provider precedence (INV-3 & INV-8): ephemeral -> request -> stored -> env -> local
         stored_settings = self.store.get_settings_with_secret(profile_id)
@@ -3725,9 +3836,13 @@ class BookService:
             if payload.audio_id:
                 feedback_lines.append(f"- Attached audio feedback: #{payload.audio_id[:8]}")
 
-            script_desc = "Devanagari Hindi" if use_hindi else "warm Hinglish (Romanized Hindi+English)"
+            script_desc = {
+                "hindi": "Devanagari Hindi",
+                "english": "warm, literary English",
+                "hinglish": "warm Hinglish (Romanized Hindi+English)",
+            }[lang_style]
             system_prompt = (
-                f"You are an empathetic Hindi/Hinglish biographer editing chapter '{chapter_row['title']}'. "
+                f"You are an empathetic Hindi/Hinglish/English biographer editing chapter '{chapter_row['title']}'. "
                 f"Return the complete updated chapter strictly as plain paragraphs separated by blank lines (no Markdown headings or bullets) in {script_desc}. "
                 "Preserve unaffected passages verbatim whenever possible so surviving highlights remain intact, and apply all requested expansions or factual corrections faithfully."
             )
@@ -3830,6 +3945,7 @@ class BookService:
                 custom_instruction=custom_instruction,
                 audio_id=payload.audio_id,
                 use_hindi=use_hindi,
+                lang_style=lang_style,
             )
 
         # Phase 2: Atomic BEGIN IMMEDIATE persistence with 409 concurrency protection
@@ -3953,7 +4069,7 @@ class BookService:
                             session_id=None,
                             chapter_id=chapter_id,
                             is_final=True,
-                            language="hindi" if use_hindi else "hinglish",
+                            language=lang_style,
                             audio_id=payload.audio_id,
                             annotation_id=selected_anns[0]["id"] if len(selected_anns) == 1 else None,
                             metadata={

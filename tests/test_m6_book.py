@@ -1018,6 +1018,138 @@ class BookModuleTest(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual([r["version"] for r in revs_after], [1, 2, 3])
 
+    def test_english_book_compilation_intro_provenance_and_expansion(self) -> None:
+        from app.services.book import _CHAPTER_TEMPLATES
+
+        prof = self.store.create_profile(
+            ProfileCreate(display_name="Arthur", preferred_language="english")
+        )
+        audio_id = self._upload_webm(prof.id, b"english-audio")
+
+        _seed_session_and_turns(
+            self.cfg.db_path,
+            prof.id,
+            1,
+            [
+                {
+                    "role": "user",
+                    "text": "My childhood home in Shimla had a quiet apple orchard",
+                    "script_mode": "english",
+                    "affect_tag": "nostalgia_warm",
+                },
+                {
+                    "role": "user",
+                    "text": "In 1988 I won a scholarship at school",
+                    "script_mode": "english",
+                    "affect_tag": "pride_milestone",
+                },
+            ],
+            language_mode="english",
+        )
+
+        # Compile in English -> uses title_english & exact NFC intro_english
+        compiled = self.book.compile_book(
+            prof.id, BookCompileRequest(language_mode="english")
+        )
+        self.assertGreaterEqual(len(compiled.chapters), 1)
+        bachpan_ch = next(c for c in compiled.chapters if c.era == "bachpan")
+        self.assertEqual(bachpan_ch.title, _CHAPTER_TEMPLATES["bachpan"]["title_english"])
+
+        detail = self.book.get_chapter_detail(bachpan_ch.id)
+        paras = [p for p in detail.revision.content.split("\n\n") if p.strip()]
+        expected_intro = unicodedata.normalize(
+            "NFC", _CHAPTER_TEMPLATES["bachpan"]["intro_english"]
+        ).strip()
+        self.assertEqual(paras[0], expected_intro)
+
+        # Provenance matches intro + story paragraphs cleanly
+        prov = self.book.transcript_logs.get_chapter_provenance(bachpan_ch.id)
+        self.assertEqual(len(prov.paragraphs), len(paras))
+        self.assertEqual(prov.paragraphs[0].sources, [])
+        self.assertTrue(prov.paragraphs[1].sources)
+
+        # Expand locally in English -> produces English prose + full provenance
+        quote = "quiet apple orchard"
+        q_start = detail.revision.content.index(quote)
+        ann = self.book.create_annotation(
+            bachpan_ch.id,
+            AnnotationCreate(
+                chapter_revision_id=detail.revision.id,
+                start_offset=q_start,
+                end_offset=q_start + len(quote),
+                selected_quote=quote,
+                prefix_context=detail.revision.content[max(0, q_start - 12) : q_start],
+                suffix_context=detail.revision.content[
+                    q_start + len(quote) : q_start + len(quote) + 12
+                ],
+                intent="expand",
+                note_text="My grandmother planted those trees in 1965",
+            ),
+        )
+        expanded = self.book.expand_chapter(
+            bachpan_ch.id,
+            ChapterExpandRequest(
+                expected_version=1,
+                annotation_ids=[ann.id],
+                custom_instruction="Include the autumn harvest evenings",
+                audio_id=audio_id,
+                language_mode="english",
+            ),
+        )
+        self.assertEqual(expanded.chapter.current_version, 2)
+        self.assertIn("Expanding on the memory of 'quiet apple orchard'", expanded.revision.content)
+        self.assertIn("New detail added to the chapter:", expanded.revision.content)
+        self.assertIn("Additional voice feedback", expanded.revision.content)
+
+        exp_prov = self.book.transcript_logs.get_chapter_provenance(
+            bachpan_ch.id, version=2
+        )
+        exp_paras = [p for p in expanded.revision.content.split("\n\n") if p.strip()]
+        self.assertEqual(len(exp_prov.paragraphs), len(exp_paras))
+        for p_idx in range(1, len(exp_paras)):
+            self.assertTrue(
+                exp_prov.paragraphs[p_idx].sources,
+                msg=f"Paragraph {p_idx} missing provenance: {exp_paras[p_idx]!r}",
+            )
+
+        # Recompile in Hinglish switches title & intro cleanly without crashing
+        recompiled_hg = self.book.compile_book(
+            prof.id, BookCompileRequest(language_mode="hinglish")
+        )
+        hg_ch = next(c for c in recompiled_hg.chapters if c.era == "bachpan")
+        self.assertEqual(hg_ch.title, _CHAPTER_TEMPLATES["bachpan"]["title_hinglish"])
+
+        # Era whose title_hinglish == title_english ("youth") still updates intro on language switch
+        prof2 = self.store.create_profile(
+            ProfileCreate(display_name="Vikram", preferred_language="hinglish")
+        )
+        _seed_session_and_turns(
+            self.cfg.db_path,
+            prof2.id,
+            1,
+            [
+                {
+                    "role": "user",
+                    "text": "College hostel days in Pune were full of quiet friendships",
+                    "script_mode": "english",
+                    "affect_tag": "nostalgia_warm",
+                }
+            ],
+            language_mode="hinglish",
+        )
+        c_hg = self.book.compile_book(prof2.id, BookCompileRequest(language_mode="hinglish"))
+        youth_hg = next(c for c in c_hg.chapters if c.era == "youth")
+        self.assertEqual(
+            self.book.get_chapter_detail(youth_hg.id).revision.content.split("\n\n")[0],
+            unicodedata.normalize("NFC", _CHAPTER_TEMPLATES["youth"]["intro_hinglish"]).strip(),
+        )
+        c_en = self.book.compile_book(prof2.id, BookCompileRequest(language_mode="english"))
+        youth_en = next(c for c in c_en.chapters if c.era == "youth")
+        self.assertEqual(
+            self.book.get_chapter_detail(youth_en.id).revision.content.split("\n\n")[0],
+            unicodedata.normalize("NFC", _CHAPTER_TEMPLATES["youth"]["intro_english"]).strip(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

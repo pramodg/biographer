@@ -770,6 +770,59 @@ class TestLiveProviderAdapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dt_ctx.exception.status_code, 422)
         self.assertEqual(dt_ctx.exception.code, "INVALID_PROVIDER_URL")
 
+    async def test_openai_update_instructions_and_gemini_non_turn_complete_language_priming(self) -> None:
+        o_conn = _SpyConnection()
+        openai = OpenAIRealtimeAdapter(_SpyTransport(o_conn), self.config)
+        await openai.open_session(
+            api_key="sk-OpenAIUpdateTest123456",
+            instructions="Initial Hinglish instructions.",
+        )
+        self.assertEqual(len(o_conn.sent), 1)
+
+        # update_instructions emits session.update with updated instructions
+        await openai.update_instructions(o_conn, "Respond in warm, natural, empathetic English.")
+        self.assertEqual(len(o_conn.sent), 2)
+        self.assertEqual(
+            o_conn.sent[1],
+            {
+                "type": "session.update",
+                "session": {
+                    "instructions": "Respond in warm, natural, empathetic English.",
+                },
+            },
+        )
+
+        # Empty/whitespace or closed connection are safe no-ops
+        await openai.update_instructions(o_conn, "   ")
+        self.assertEqual(len(o_conn.sent), 2)
+        await o_conn.close()
+        await openai.update_instructions(o_conn, "Should not send when closed")
+        self.assertEqual(len(o_conn.sent), 2)
+
+        # Gemini non-turn-complete priming works for adaptive language updates and guards closed/whitespace
+        g_conn = _SpyConnection(incoming=[{"setupComplete": {}}])
+        gemini = GeminiLiveAdapter(_SpyTransport(g_conn), self.config)
+        await gemini.open_session(
+            api_key="AIzaGeminiPrimingTest123456",
+            system_instruction="Initial Hinglish instructions.",
+        )
+        await gemini.send_text(
+            g_conn,
+            "[Language preference updated to 'english'. Respond in English.]",
+            turn_complete=False,
+        )
+        self.assertEqual(len(g_conn.sent), 2)
+        self.assertEqual(g_conn.sent[1]["clientContent"]["turnComplete"], False)
+        self.assertIn(
+            "english",
+            g_conn.sent[1]["clientContent"]["turns"][0]["parts"][0]["text"],
+        )
+        await gemini.send_text(g_conn, "   ", turn_complete=False)
+        self.assertEqual(len(g_conn.sent), 2)
+        await g_conn.close()
+        await gemini.send_text(g_conn, "Closed priming", turn_complete=False)
+        self.assertEqual(len(g_conn.sent), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

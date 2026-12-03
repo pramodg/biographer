@@ -901,6 +901,323 @@ class TestM5Biographer(unittest.TestCase):
             indices = [t["turn_index"] for t in conc_det["turns"]]
             self.assertEqual(indices, list(range(1 + 2 * 6)))
 
+    def test_req2_req3_descending_sessions_english_overrides_and_adaptive_switching(self) -> None:
+        hinglish_fn_words_re = re.compile(
+            r"\b(?:aap|aapka|aapki|aapke|hai|hain|mein|aur|ke|ki|ka|ko|se|yaad|yaadein|kissa|baat|ghar|shukriya|dhanyawad|namaste)\b",
+            re.IGNORECASE,
+        )
+        warm_en_re = re.compile(
+            r"\b(?:memory|memories|story|share|sharing|gentle|thank|warm|warmth|precious|welcome)\b",
+            re.IGNORECASE,
+        )
+        pacing_en_re = re.compile(
+            r"(?:take your time|no rush|whenever you|at your own pace|another topic|different memory|move on|leave that|skip that|comfortable)",
+            re.IGNORECASE,
+        )
+
+        with _running_server(self.cfg) as base:
+            # 1. Default profile preferred_language is "hinglish" & list_sessions returns strictly DESC [4,3,2,1]
+            st, prof_hg, _ = _http_json(
+                f"{base}/profiles",
+                method="POST",
+                payload={"display_name": "Kamala"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(prof_hg["preferred_language"], "hinglish")
+            pid_hg = prof_hg["id"]
+
+            created_nums: list[int] = []
+            session_ids: list[str] = []
+            for _ in range(4):
+                st, s_obj, _ = _http_json(
+                    f"{base}/profiles/{pid_hg}/sessions",
+                    method="POST",
+                    payload={},
+                )
+                self.assertEqual(st, 201)
+                created_nums.append(s_obj["session_number"])
+                session_ids.append(s_obj["id"])
+            self.assertEqual(created_nums, [1, 2, 3, 4])
+
+            st, listed, _ = _http_json(f"{base}/profiles/{pid_hg}/sessions")
+            self.assertEqual(st, 200)
+            self.assertEqual([s["session_number"] for s in listed["sessions"]], [4, 3, 2, 1])
+
+            # 2. Default "hinglish" session adapts mid-session to English (with homographs), Hindi, Hinglish, and preserves "Yes, 1998 in Delhi"
+            sid_adapt = session_ids[-1]
+            # (a) English with Indian proper nouns & homographs ("main", "Lucknow")
+            st, r_en, _ = _http_json(
+                f"{base}/sessions/{sid_adapt}/turns",
+                method="POST",
+                payload={"user_text": "The main gate of our Lucknow home where my grandmother lived"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(r_en["user_turn"]["script_mode"], "english")
+            self.assertEqual(r_en["assistant_turn"]["script_mode"], "english")
+            self.assertEqual(r_en["assistant_turn"]["tts_hints"]["lang"], "en-US")
+            en_reply = r_en["assistant_turn"]["text"]
+            self.assertNotRegex(en_reply, r"[\u0900-\u097F]")
+            self.assertIsNone(hinglish_fn_words_re.search(en_reply), msg=f"Hinglish token leaked in English reply: {en_reply!r}")
+            latin_chars = sum(1 for c in en_reply if "a" <= c.lower() <= "z")
+            alpha_chars = sum(1 for c in en_reply if c.isalpha())
+            self.assertGreaterEqual(latin_chars / max(1, alpha_chars), 0.85)
+
+            # (b) Devanagari Hindi turn in same hinglish session
+            st, r_hi, _ = _http_json(
+                f"{base}/sessions/{sid_adapt}/turns",
+                method="POST",
+                payload={"user_text": "हाँ, मुझे अपनी नानी की बहुत याद आती है"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(r_hi["user_turn"]["script_mode"], "hindi")
+            self.assertEqual(r_hi["assistant_turn"]["script_mode"], "hindi")
+            self.assertEqual(r_hi["assistant_turn"]["tts_hints"]["lang"], "hi-IN")
+            self.assertRegex(r_hi["assistant_turn"]["text"], r"[\u0900-\u097F]")
+
+            # (c) Hinglish turn in same session
+            st, r_hg, _ = _http_json(
+                f"{base}/sessions/{sid_adapt}/turns",
+                method="POST",
+                payload={"user_text": "Bachpan mein Lucknow mein Nani ke ghar aam khate the"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(r_hg["user_turn"]["script_mode"], "hinglish")
+            self.assertEqual(r_hg["assistant_turn"]["script_mode"], "hinglish")
+            self.assertEqual(r_hg["assistant_turn"]["tts_hints"]["lang"], "en-IN")
+
+            # (d) Short ambiguous turn preserves hinglish fallback
+            st, r_amb, _ = _http_json(
+                f"{base}/sessions/{sid_adapt}/turns",
+                method="POST",
+                payload={"user_text": "Yes, 1998 in Delhi"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(r_amb["user_turn"]["script_mode"], "hinglish")
+            self.assertTrue("1998" in r_amb["assistant_turn"]["text"] and "Delhi" in r_amb["assistant_turn"]["text"])
+
+            # 3. English profile + explicit English session override on Hindi profile (cold start + Session 2+)
+            st, prof_en, _ = _http_json(
+                f"{base}/profiles",
+                method="POST",
+                payload={"display_name": "Eleanor", "preferred_language": "english"},
+            )
+            self.assertEqual(st, 201)
+            pid_en = prof_en["id"]
+            st, sess_en, _ = _http_json(
+                f"{base}/profiles/{pid_en}/sessions",
+                method="POST",
+                payload={"language_mode": "english"},
+            )
+            self.assertEqual(st, 201)
+            self.assertNotRegex(sess_en["opening_hook"], r"[\u0900-\u097F]")
+            self.assertIsNone(hinglish_fn_words_re.search(sess_en["opening_hook"]))
+
+            # English audio-only turn
+            asset_en = _upload_webm(base, pid_en)
+            st, r_aud_en, _ = _http_json(
+                f"{base}/sessions/{sess_en['id']}/turns",
+                method="POST",
+                payload={"user_text": "", "audio_id": asset_en["id"]},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(r_aud_en["user_turn"]["text"], "")
+            self.assertIsNone(hinglish_fn_words_re.search(r_aud_en["assistant_turn"]["text"]))
+
+            # Seed two memories so skip-pivot can rotate cleanly
+            _http_json(
+                f"{base}/sessions/{sess_en['id']}/turns",
+                method="POST",
+                payload={"user_text": "My childhood home in Shimla had a quiet garden"},
+            )
+            _http_json(
+                f"{base}/sessions/{sess_en['id']}/turns",
+                method="POST",
+                payload={"user_text": "In college in Mumbai my friends and I drank tea after lectures"},
+            )
+
+            # English hesitant_skip includes warm word + pacing phrase and pivots cleanly
+            st, r_skip_en, _ = _http_json(
+                f"{base}/sessions/{sess_en['id']}/turns",
+                method="POST",
+                payload={"user_text": "I prefer not to talk about Shimla right now, please move on"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(r_skip_en["user_turn"]["affect_tag"], "hesitant_skip")
+            skip_txt = r_skip_en["assistant_turn"]["text"]
+            self.assertIsNotNone(warm_en_re.search(skip_txt), msg=f"Missing warm token in English skip reply: {skip_txt!r}")
+            self.assertIsNotNone(pacing_en_re.search(skip_txt), msg=f"Missing pacing phrase in English skip reply: {skip_txt!r}")
+            self.assertNotIn("shimla", skip_txt.casefold())
+
+            # English grief_loss has ZERO '!' and ZERO celebratory words across all 3 rotations + pause/resume
+            for _ in range(3):
+                st, r_grief_en, _ = _http_json(
+                    f"{base}/sessions/{sess_en['id']}/turns",
+                    method="POST",
+                    payload={"user_text": "My grandfather passed away in 1990 and the loss was heartbreaking"},
+                )
+                self.assertEqual(st, 201)
+                self.assertEqual(r_grief_en["user_turn"]["affect_tag"], "grief_loss")
+                grief_txt = r_grief_en["assistant_turn"]["text"]
+                self.assertIsNone(_CELEBRATORY_WORDS_RE.search(grief_txt), msg=f"Celebratory/! leaked in English grief reply: {grief_txt!r}")
+                self.assertLess(r_grief_en["assistant_turn"]["tts_hints"]["rate"], 0.9)
+                self.assertLess(r_grief_en["assistant_turn"]["tts_hints"]["pitch"], 1.0)
+                self.assertIsNone(hinglish_fn_words_re.search(grief_txt))
+
+            st, paused_en, _ = _http_json(
+                f"{base}/sessions/{sess_en['id']}/pause",
+                method="POST",
+                payload={"profile_id": pid_en, "draft_user_text": "I want to add more later"},
+            )
+            self.assertEqual(st, 200)
+            self.assertIsNone(hinglish_fn_words_re.search(paused_en["pause_summary"]))
+            st, resumed_en, _ = _http_json(
+                f"{base}/sessions/{sess_en['id']}/resume",
+                method="POST",
+                payload={"profile_id": pid_en},
+            )
+            self.assertEqual(st, 200)
+            self.assertNotIn("!", resumed_en["resume_prompt"])
+            self.assertIsNone(hinglish_fn_words_re.search(resumed_en["resume_prompt"]))
+
+            # 4. Hindi profile with Devanagari memory overridden to language_mode="english" on Session 2
+            st, prof_hi, _ = _http_json(
+                f"{base}/profiles",
+                method="POST",
+                payload={"display_name": "Savitri", "preferred_language": "hindi"},
+            )
+            self.assertEqual(st, 201)
+            st, s1_hi, _ = _http_json(
+                f"{base}/profiles/{prof_hi['id']}/sessions",
+                method="POST",
+                payload={"language_mode": "hindi"},
+            )
+            self.assertEqual(st, 201)
+            _http_json(
+                f"{base}/sessions/{s1_hi['id']}/turns",
+                method="POST",
+                payload={"user_text": "मेरी नानी लखनऊ में रहती थीं और आम के पेड़ के नीचे कहानियाँ सुनाती थीं"},
+            )
+            st, s2_en_override, _ = _http_json(
+                f"{base}/profiles/{prof_hi['id']}/sessions",
+                method="POST",
+                payload={"language_mode": "english"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(s2_en_override["language_mode"], "english")
+            self.assertNotRegex(s2_en_override["opening_hook"], r"[\u0900-\u097F]")
+            self.assertNotRegex(s2_en_override["session_goal"], r"[\u0900-\u097F]")
+            self.assertIsNone(hinglish_fn_words_re.search(s2_en_override["opening_hook"]))
+
+            # 5. Focus chapter framing in English + zero KeyError across all 4 LanguageMode values
+            chap_en, ann_en = _seed_chapter_and_annotation(
+                self.cfg.db_path,
+                pid_en,
+                chapter_title="Childhood & Early Roots",
+                content="Memories of home in Shimla.",
+                selected_quote="home in Shimla",
+                note_text="Add details about the apple orchard",
+            )
+            st, focus_en, _ = _http_json(
+                f"{base}/profiles/{pid_en}/sessions",
+                method="POST",
+                payload={
+                    "language_mode": "english",
+                    "focus_chapter_id": chap_en,
+                    "focus_annotation_id": ann_en,
+                },
+            )
+            self.assertEqual(st, 201)
+            self.assertIn("Childhood & Early Roots", focus_en["opening_hook"])
+            self.assertIsNone(hinglish_fn_words_re.search(focus_en["opening_hook"]))
+
+            for mode in ("hinglish", "hindi", "english", "auto"):
+                st, s_mode, _ = _http_json(
+                    f"{base}/profiles/{pid_en}/sessions",
+                    method="POST",
+                    payload={"language_mode": mode},
+                )
+                self.assertEqual(st, 201)
+                st, t_mode, _ = _http_json(
+                    f"{base}/sessions/{s_mode['id']}/turns",
+                    method="POST",
+                    payload={"user_text": "In 1995 we visited Jaipur together"},
+                )
+                self.assertEqual(st, 201)
+                self.assertTrue(t_mode["assistant_turn"]["text"])
+
+    def test_cross_language_session_overrides_with_embedded_memories(self) -> None:
+        from app.services.quality_eval import _eval_script_adaptation
+
+        with _running_server(self.cfg) as base:
+            # 1. Hinglish profile with Devanagari memory ('नानी') -> Hindi Session 2 override
+            st, prof_hg, _ = _http_json(
+                f"{base}/profiles",
+                method="POST",
+                payload={"display_name": "KavitaOverride", "preferred_language": "hinglish"},
+            )
+            self.assertEqual(st, 201)
+            st, s1_hg, _ = _http_json(
+                f"{base}/profiles/{prof_hg['id']}/sessions",
+                method="POST",
+                payload={"language_mode": "hinglish"},
+            )
+            self.assertEqual(st, 201)
+            st, _ = _http_json(
+                f"{base}/sessions/{s1_hg['id']}/turns",
+                method="POST",
+                payload={"user_text": "मेरी नानी बहुत प्यार से कहानियाँ सुनाती थीं"},
+            )[:2]
+            self.assertEqual(st, 201)
+
+            st, s2_hi_override, _ = _http_json(
+                f"{base}/profiles/{prof_hg['id']}/sessions",
+                method="POST",
+                payload={"language_mode": "hindi"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(s2_hi_override["language_mode"], "hindi")
+            self.assertRegex(s2_hi_override["opening_hook"], r"[\u0900-\u097F]")
+            self.assertRegex(s2_hi_override["session_goal"], r"[\u0900-\u097F]")
+            self.assertNotIn("Aapki kahani", s2_hi_override["opening_hook"])
+            self.assertNotIn("Session ", s2_hi_override["session_goal"])
+
+            # 2. English profile with Hinglish memory ('Nani — Lucknow' / 'aam') -> Hinglish Session 2 override
+            st, prof_en, _ = _http_json(
+                f"{base}/profiles",
+                method="POST",
+                payload={"display_name": "ArthurOverride", "preferred_language": "english"},
+            )
+            self.assertEqual(st, 201)
+            st, s1_en, _ = _http_json(
+                f"{base}/profiles/{prof_en['id']}/sessions",
+                method="POST",
+                payload={"language_mode": "english"},
+            )
+            self.assertEqual(st, 201)
+            st, _, _ = _http_json(
+                f"{base}/sessions/{s1_en['id']}/turns",
+                method="POST",
+                payload={"user_text": "Bachpan mein Lucknow mein Nani ke ghar aam khate the"},
+            )
+            self.assertEqual(st, 201)
+
+            st, s2_hg_override, _ = _http_json(
+                f"{base}/profiles/{prof_en['id']}/sessions",
+                method="POST",
+                payload={"language_mode": "hinglish"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(s2_hg_override["language_mode"], "hinglish")
+            self.assertNotRegex(s2_hg_override["opening_hook"], r"[\u0900-\u097F]")
+            self.assertNotIn("Let us begin Session", s2_hg_override["opening_hook"])
+            self.assertNotIn("Following new threads", s2_hg_override["session_goal"])
+            self._assert_respectful_aap(s2_hg_override["opening_hook"])
+
+        with closing(get_connection(self.cfg.db_path)) as conn:
+            score, details = _eval_script_adaptation(conn)
+        self.assertEqual(score, 1.0, msg=f"Script adaptation mismatch: {details}")
+
 
 if __name__ == "__main__":
     unittest.main()
+

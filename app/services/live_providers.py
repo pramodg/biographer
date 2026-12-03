@@ -1056,8 +1056,10 @@ class GeminiLiveAdapter:
         *,
         turn_complete: bool = True,
     ) -> None:
-        """Send clientContent text turn (supporting turnComplete=False resume priming)."""
-        if not text:
+        """Send clientContent text turn (supporting turnComplete=False resume and language-config priming)."""
+        if conn is None or getattr(conn, "_closed", False) or getattr(conn, "closed", False):
+            return
+        if not isinstance(text, str) or not text.strip():
             return
         await conn.send_json(
             {
@@ -1333,6 +1335,26 @@ class OpenAIRealtimeAdapter:
         )
         if create_response:
             await conn.send_json({"type": "response.create"})
+
+    async def update_instructions(
+        self,
+        conn: LiveUpstreamConnection,
+        instructions: str,
+    ) -> None:
+        """Send session.update with updated instructions when the upstream connection is open."""
+        if conn is None or getattr(conn, "_closed", False) or getattr(conn, "closed", False):
+            return
+        cleaned = instructions.strip() if isinstance(instructions, str) else ""
+        if not cleaned:
+            return
+        await conn.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "instructions": cleaned,
+                },
+            }
+        )
 
     async def cancel_response(self, conn: LiveUpstreamConnection) -> None:
         """Send response.cancel ONLY when response_active is True."""

@@ -10,7 +10,7 @@ import threading
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from app.config import (
     DEFAULT_LIVE_MODELS,
@@ -525,8 +525,7 @@ class LocalBiographerEngine:
         session_turn_count: int,
     ) -> str:
         """Respond warmly & honestly to audio-only local turns without fabricating transcripts (INV-8)."""
-        use_hindi = requested_lang == "hindi"
-        if use_hindi:
+        if requested_lang == "hindi":
             candidates = [
                 (
                     "आपका वॉइस नोट सुरक्षित सहेज लिया गया है। अभी ऑफ़लाइन लोकल मोड में ऑडियो का स्वतः "
@@ -541,6 +540,23 @@ class LocalBiographerEngine:
                 (
                     "आपका यह ऑडियो संदेश संजो लिया गया है। जब आप सहज हों, आप चाहें तो इसमें एक छोटा-सा "
                     "कैप्शन जोड़ दें या किसी नई याद के बारे में बताएं।"
+                ),
+            ]
+        elif requested_lang == "english":
+            candidates = [
+                (
+                    "Your voice note has been saved safely. In local offline mode, audio is not automatically "
+                    "transcribed into text — if you wish, you can add a brief caption below, or share the next "
+                    "memory in your story."
+                ),
+                (
+                    "Thank you, your voice recording is safely stored. Local mode never invents words from audio "
+                    "recordings — feel free to type a short note to accompany it, or continue with another memory "
+                    "whenever you feel ready."
+                ),
+                (
+                    "Your audio message has been preserved safely. Whenever you feel ready, you can add a brief "
+                    "caption or share another moment from your story."
                 ),
             ]
         else:
@@ -578,15 +594,21 @@ class LocalBiographerEngine:
         prior_turns: list[TurnOut],
         session: SessionOut,
     ) -> str:
+        del user_script_mode
         prior_assistant_texts = [t.text for t in prior_turns if t.role == "assistant"]
         turn_count = len(prior_turns)
 
-        if user_script_mode == "hindi" or (
-            user_script_mode == "mixed" and requested_lang == "hindi"
+        adaptive_lang = self.language.resolve_adaptive_language(
+            user_text, requested_lang
+        )
+        if adaptive_lang == "hindi" or (
+            adaptive_lang == "mixed" and requested_lang == "hindi"
         ):
             reply_style = "hindi"
-        elif user_script_mode == "mixed" and requested_lang == "auto":
+        elif adaptive_lang == "mixed" and requested_lang == "auto":
             reply_style = "mixed"
+        elif adaptive_lang == "english":
+            reply_style = "english"
         else:
             reply_style = "hinglish"
 
@@ -594,6 +616,7 @@ class LocalBiographerEngine:
             user_text=user_text,
             extracted_memories=extracted_memories,
             all_memories=all_memories,
+            reply_style=reply_style,
         )
 
         if affect_tag == "grief_loss":
@@ -646,12 +669,55 @@ class LocalBiographerEngine:
             turn_count=turn_count,
         )
 
+    def _localize_memory_label(
+        self, mem: MemoryItemOut, reply_style: str, user_text: str = ""
+    ) -> str:
+        label = self.language.normalize_nfc(mem.label).strip()
+        if reply_style in ("hinglish", "english"):
+            if not _has_devanagari(label):
+                return label
+            roman_aliases = [
+                self.language.normalize_nfc(a).strip()
+                for a in mem.aliases
+                if a.strip() and not _has_devanagari(a)
+            ]
+            if roman_aliases:
+                user_fold = user_text.casefold()
+                for alias in roman_aliases:
+                    if alias.casefold() in user_fold:
+                        return alias
+                return roman_aliases[0]
+            parts: list[str] = []
+            for token in label.split():
+                if not _has_devanagari(token):
+                    parts.append(token)
+                    continue
+                aliases = self.language.build_search_aliases(token).split()
+                ascii_forms = [a for a in aliases if a.isascii() and a.isalnum()]
+                parts.append(ascii_forms[0].capitalize() if ascii_forms else token)
+            return " ".join(parts)
+        if reply_style == "hindi":
+            if _has_devanagari(label):
+                return label
+            deva_alias = next(
+                (
+                    self.language.normalize_nfc(a).strip()
+                    for a in mem.aliases
+                    if a.strip() and _has_devanagari(a)
+                ),
+                None,
+            )
+            if deva_alias:
+                return deva_alias
+        return label
+
     def _collect_anchors(
         self,
         *,
         user_text: str,
         extracted_memories: list[MemoryItemOut],
         all_memories: list[MemoryItemOut],
+        reply_style: str = "hinglish",
     ) -> dict[str, Any]:
         blocked_keys, blocked_exact, blocked_tokens = _build_blocked_memory_filter(
             self.language, all_memories
@@ -673,16 +739,17 @@ class LocalBiographerEngine:
                 self.language, mem, blocked_keys, blocked_exact, blocked_tokens
             ):
                 continue
+            display_label = self._localize_memory_label(mem, reply_style, user_text)
             if mem.item_type == "person":
-                people.append(mem.label)
+                people.append(display_label)
             elif mem.item_type == "place":
-                places.append(mem.label)
+                places.append(display_label)
             elif mem.item_type == "sensory_cue":
-                cues.append(mem.label)
+                cues.append(display_label)
             elif mem.item_type == "theme":
-                themes.append(mem.label)
+                themes.append(display_label)
             elif mem.item_type == "era":
-                eras.append(mem.label)
+                eras.append(display_label)
 
         for yr_match in _YEAR_RE.finditer(user_text):
             yr_val = int(yr_match.group(1))
@@ -706,7 +773,7 @@ class LocalBiographerEngine:
 
         # Active unrelated thread available for gentle follow-up if needed
         active_threads = [
-            m.label
+            self._localize_memory_label(m, reply_style, user_text)
             for m in all_memories
             if m.item_type == "open_thread"
             and m.status in ("active", "explored")
@@ -753,12 +820,37 @@ class LocalBiographerEngine:
         return f"{bits[0]}, {bits[1]} aur {bits[2]}"
 
     @staticmethod
+    def _localize_era_anchor(era_label: str, style: str) -> str:
+        low = era_label.strip().casefold()
+        if style == "hindi":
+            return {
+                "bachpan": "बचपन",
+                "youth": "जवानी",
+                "career": "करियर",
+                "family": "परिवार",
+                "milestones": "पड़ाव",
+                "reflections": "अनुभव",
+            }.get(low, era_label)
+        if style == "english":
+            return {
+                "bachpan": "childhood",
+                "youth": "youth",
+                "career": "career",
+                "family": "family",
+                "milestones": "milestones",
+                "reflections": "reflections",
+            }.get(low, era_label)
+        return era_label
+
+    @staticmethod
     def _anchor_phrase_hindi(anchors: dict[str, Any], *, include_cue: bool = True) -> str:
         bits: list[str] = []
         if anchors["year"]:
             bits.append(anchors["year"])
         elif anchors["era"]:
-            bits.append(anchors["era"])
+            bits.append(
+                LocalBiographerEngine._localize_era_anchor(anchors["era"], "hindi")
+            )
         if anchors["place"]:
             bits.append(anchors["place"])
         if anchors["person"]:
@@ -775,6 +867,32 @@ class LocalBiographerEngine:
         if len(bits) == 2:
             return f"{bits[0]} और {bits[1]}"
         return f"{bits[0]}, {bits[1]} और {bits[2]}"
+
+    @staticmethod
+    def _anchor_phrase_english(anchors: dict[str, Any], *, include_cue: bool = True) -> str:
+        bits: list[str] = []
+        if anchors["year"]:
+            bits.append(anchors["year"])
+        elif anchors["era"]:
+            bits.append(
+                LocalBiographerEngine._localize_era_anchor(anchors["era"], "english")
+            )
+        if anchors["place"]:
+            bits.append(anchors["place"])
+        if anchors["person"]:
+            bits.append(anchors["person"])
+        if include_cue and anchors["cue"]:
+            bits.append(anchors["cue"])
+        elif anchors["keyword"] and len(bits) < 2:
+            bits.append(anchors["keyword"])
+
+        if not bits:
+            return "this memory"
+        if len(bits) == 1:
+            return bits[0]
+        if len(bits) == 2:
+            return f"{bits[0]} and {bits[1]}"
+        return f"{bits[0]}, {bits[1]}, and {bits[2]}"
 
     @staticmethod
     def _compose_grief_reply(
@@ -806,6 +924,27 @@ class LocalBiographerEngine:
                     f"{person_poss} कमी आज भी कितनी गहरी महसूस होती होगी, यह आपकी बात में साफ़ दिखता है। "
                     "कृपया खुद पर कोई दबाव न रखें — अगर आपका मन हो, तो उनकी किस बात को आप हमेशा दिल से लगाए रखना चाहते हैं, "
                     "या हम आज यहीं विश्राम भी ले सकते हैं?"
+                ),
+            ]
+        elif reply_style == "english":
+            subj = f"around {person} " if person else ""
+            person_poss = f"The loss of {person}" if person else "That loss"
+            place_note = f" during those days in {place}" if place else ""
+            candidates = [
+                (
+                    f"My heart feels heavy hearing this — {subj}it is not easy to put such grief into words{place_note}. "
+                    "There is no rush at all, so please move at your own pace. Whenever you feel comfortable, "
+                    "would you like to share a gentle memory of them, or rest here and turn to another topic?"
+                ),
+                (
+                    f"I am truly sorry for your loss — grief for {person or 'a loved one'} runs deeply. "
+                    "Please share only as much as feels comfortable to you. Does a quiet memory or lesson of theirs "
+                    "still bring you peace, or would you prefer to pause and speak about a different memory?"
+                ),
+                (
+                    f"{person_poss} must still feel so heavy today, and I honor your feelings gently. "
+                    "Please take your time with no pressure at all — if your heart is willing, what precious memory "
+                    "of theirs do you hold closest, or would you rather pause for now?"
                 ),
             ]
         else:
@@ -884,7 +1023,7 @@ class LocalBiographerEngine:
             }
             if skip_tokens & mem_tokens:
                 continue
-            pivot_label = mem.label
+            pivot_label = self._localize_memory_label(mem, reply_style, user_text)
             if mem.item_type == "open_thread":
                 break
 
@@ -909,6 +1048,29 @@ class LocalBiographerEngine:
                     (
                         "कोई बात नहीं, हम इस हिस्से को छोड़ देते हैं। "
                         "आपका मन हो तो अपने किसी अच्छे दोस्त, स्कूल के दिनों या पसंदीदा खाने से जुड़ी याद बताइए।"
+                    ),
+                ]
+        elif reply_style == "english":
+            if pivot_label:
+                candidates = [
+                    (
+                        "Of course, your comfort comes first — we will leave that topic right here and move on gently. "
+                        f"Whenever you are ready, would you like to share a different memory or story connected to '{pivot_label}'?"
+                    ),
+                    (
+                        "Thank you for letting me know; there is no need to speak about that at all. "
+                        f"At your own pace, what gentle memory around '{pivot_label}' would you feel comfortable sharing?"
+                    ),
+                ]
+            else:
+                candidates = [
+                    (
+                        "Of course, your comfort comes first — we will skip that gently and move on. "
+                        "Whenever you are ready, feel free to share a warm memory from your childhood, a favorite place, a festival, or an old friend."
+                    ),
+                    (
+                        "Thank you for telling me, and please take your time — we will leave that aside. "
+                        "If you feel comfortable, you can share a story from your school days, a beloved city, or a lighter family memory."
                     ),
                 ]
         else:
@@ -970,6 +1132,26 @@ class LocalBiographerEngine:
                     "अगर आप उस समय के अपने आप से आज कुछ कह पाते, तो क्या बात सबसे पहले याद दिलाते?"
                 ),
             ]
+        elif reply_style == "english":
+            focus = self._anchor_phrase_english(anchors, include_cue=False)
+            candidates = [
+                (
+                    f"Going through that difficult time around {focus} was not easy — your strength and hard work shine through in your story. "
+                    "Who or what gave you the greatest support during those challenging days?"
+                ),
+                (
+                    f"The struggle you carried through {focus} must have shaped your story deeply. "
+                    "What do you remember as the hardest part of daily life back then, and how did you find your way forward?"
+                ),
+                (
+                    f"Hearing these memories of hardship in {focus}, I can feel how much patience you held in your heart. "
+                    "Looking back, how did coming through that chapter change your outlook on life?"
+                ),
+                (
+                    f"Thank you for sharing those difficult memories of {focus} with me. "
+                    "If you could speak a kind word to your younger self from that time, what would you remind them of first?"
+                ),
+            ]
         else:
             focus = self._anchor_phrase_hinglish(anchors, include_cue=False)
             if reply_style == "mixed" and anchors["keyword"]:
@@ -1024,6 +1206,26 @@ class LocalBiographerEngine:
                 (
                     f"{focus} के इस खास मौके के बारे में जानकर बहुत अच्छा लगा। "
                     "उस पल के बाद आपके अंदर क्या नया विश्वास या सपना जागा?"
+                ),
+            ]
+        elif reply_style == "english":
+            focus = self._anchor_phrase_english(anchors)
+            candidates = [
+                (
+                    f"That milestone around {focus} sounds like such a proud moment in your life story. "
+                    "When it happened, who did you share the news with first, and how did everyone at home react?"
+                ),
+                (
+                    f"The success and pride you felt with {focus} came from steady dedication. "
+                    "What small detail or smile from that day do you still remember most warmly?"
+                ),
+                (
+                    f"Your memory of {focus} is a bright chapter in your journey. "
+                    "Whose encouragement or blessing helped carry you toward that achievement?"
+                ),
+                (
+                    f"Thank you for sharing this wonderful milestone around {focus}. "
+                    "After that day, what new confidence or dream opened up in your life?"
                 ),
             ]
         else:
@@ -1085,6 +1287,31 @@ class LocalBiographerEngine:
                     "उन दिनों की कौन-सी परंपरा या रोज़मर्रा की रीत आप आज भी अपने जीवन में संजोए हुए हैं?"
                 ),
             ]
+        elif reply_style == "english":
+            focus = self._anchor_phrase_english(anchors)
+            person_poss = f"{anchors['person']}'s" if anchors["person"] else "their"
+            candidates = [
+                (
+                    f"Your memory of {focus} carries so much warmth and affection. "
+                    "What sights, sounds, or familiar scents from that place do you still remember vividly today?"
+                ),
+                (
+                    f"Listening to you describe {focus} brings that whole scene to life. "
+                    f"Which gentle habit, saying, or lesson of {person_poss} still stays closest to your heart?"
+                ),
+                (
+                    f"There is a quiet peace in these memories of {focus}. "
+                    "Who else was usually around you in those days, and what did an ordinary afternoon feel like?"
+                ),
+                (
+                    f"Thank you for sharing this warm story of {focus}. "
+                    "Is there a small, cherished moment from that time that still brings a smile whenever you think of it?"
+                ),
+                (
+                    f"That chapter around {focus} clearly holds a precious place in your heart. "
+                    "What small tradition or everyday custom from those days have you carried into your life today?"
+                ),
+            ]
         else:
             focus = self._anchor_phrase_hinglish(anchors)
             person_poss = f"{anchors['person']} ki" if anchors["person"] else "Unki"
@@ -1143,6 +1370,25 @@ class LocalBiographerEngine:
                 ),
                 (
                     f"{focus} के बारे में सुनकर उत्सुकता होती है — उस पड़ाव के बाद आपकी कहानी किस नए मोड़ पर पहुँची?"
+                ),
+            ]
+        elif reply_style == "english":
+            focus = self._anchor_phrase_english(anchors)
+            candidates = [
+                (
+                    f"Thank you for sharing that detail about {focus}; it gives a clear window into your story. "
+                    "What did your daily routine look like around then, and what moment stands out most in your memory?"
+                ),
+                (
+                    f"That memory around {focus} feels like a meaningful part of your life journey. "
+                    "Who were the people you spent the most time with during those years?"
+                ),
+                (
+                    f"Thank you for adding this piece about {focus} to your story. "
+                    "What was the atmosphere like there, and what was most on your mind at that time?"
+                ),
+                (
+                    f"Thank you for sharing about {focus} — after that milestone, where did your story take you next?"
                 ),
             ]
         else:
@@ -1439,6 +1685,7 @@ class BiographerEngine:
         prior_goals: set[str],
     ) -> tuple[str, str]:
         use_hindi = language_mode == "hindi"
+        use_english = language_mode == "english"
         chapter_title = focus_chapter["title"] if focus_chapter is not None else None
         chapter_era = focus_chapter["era"] if focus_chapter is not None else None
 
@@ -1466,6 +1713,26 @@ class BiographerEngine:
                         f"आइए '{chapter_title or 'आपके अध्याय'}' के इस खास अंश \"{quote}\" पर थोड़ा और विस्तार से बात करते हैं — "
                         "उस समय से जुड़ी कौन-सी बात आपको सबसे ज़्यादा याद आती है?"
                     )
+            elif use_english:
+                goal_base = (
+                    f"Session {session_number}: Exploring the highlighted passage "
+                    f"\"{quote[:60]}\" in chapter '{chapter_title or 'your story'}' in greater depth."
+                )
+                if note:
+                    hook_base = (
+                        f"In '{chapter_title or 'your chapter'}', you highlighted \"{quote}\" and noted: "
+                        f"\"{note}\" — let us explore this moment more deeply. What else would you like to add to that memory?"
+                    )
+                elif has_audio:
+                    hook_base = (
+                        f"In '{chapter_title or 'your chapter'}', you added a voice note on \"{quote}\" — "
+                        "let us continue from here. What new detail would you like to share about this memory?"
+                    )
+                else:
+                    hook_base = (
+                        f"Let us explore this passage \"{quote}\" from '{chapter_title or 'your chapter'}' more closely — "
+                        "what memory from that time comes back most vividly?"
+                    )
             else:
                 goal_base = (
                     f"Session {session_number}: Chapter '{chapter_title or 'aapki kahani'}' ke hisse "
@@ -1487,13 +1754,19 @@ class BiographerEngine:
                         "us samay ki kaun-si baat aap aur vistar se baantna chahenge?"
                     )
         else:
-            title_label = chapter_title or "aapki kahani"
+            title_label = chapter_title or ("your story" if use_english else "aapki kahani")
             era_note = f" ({chapter_era})" if chapter_era else ""
             if use_hindi:
                 goal_base = f"सत्र {session_number}: अध्याय '{title_label}'{era_note} की यादों को और विस्तार देना।"
                 hook_base = (
                     f"आइए आपके अध्याय '{title_label}' को थोड़ा और गहराई से आगे बढ़ाते हैं — "
                     "इस अध्याय से जुड़ा कौन-सा अनकहा किस्सा या व्यक्ति आज आप जोड़ना चाहेंगे?"
+                )
+            elif use_english:
+                goal_base = f"Session {session_number}: Deepening the memories in chapter '{title_label}'{era_note}."
+                hook_base = (
+                    f"Let us step gently into your chapter '{title_label}' — "
+                    "which untold story or person from this time would you like to add today?"
                 )
             else:
                 goal_base = f"Session {session_number}: Chapter '{title_label}'{era_note} ki yaadon ko aur vistar dena."
@@ -1508,7 +1781,7 @@ class BiographerEngine:
 
     def create_session(self, profile_id: str, payload: SessionCreate) -> SessionOut:
         profile = self.store.get_profile(profile_id)
-        language_mode: LanguageMode = payload.language_mode or profile.preferred_language or "auto"
+        language_mode: LanguageMode = payload.language_mode or profile.preferred_language or "hinglish"
 
         focus_chapter: sqlite3.Row | None = None
         focus_annotation: sqlite3.Row | None = None
@@ -1591,7 +1864,12 @@ class BiographerEngine:
                 prior_hooks=prior_hooks,
                 prior_goals=prior_goals,
             )
-        elif payload.language_mode == "hindi" and not _has_devanagari(opening_hook):
+        elif payload.language_mode == "hindi" and (
+            profile.preferred_language != "hindi"
+            or not _has_devanagari(opening_hook)
+            or not _has_devanagari(session_goal)
+            or self.language.resolve_adaptive_language(opening_hook, requested="hinglish") != "hindi"
+        ):
             # Honor explicit Hindi session override even if profile preferred_language was 'auto'/'hinglish'
             if not target_thread_ids:
                 hindi_hooks = [
@@ -1624,7 +1902,10 @@ class BiographerEngine:
                 cand_goal = f"सत्र {plan.session_number}: '{display_lead}' से जुड़ी यादों को गहराई से जानना।"
                 session_goal = cand_goal if cand_goal not in prior_goals else f"{cand_goal} (#{plan.session_number})"
         elif payload.language_mode == "hinglish" and (
-            _has_devanagari(opening_hook) or _has_devanagari(session_goal)
+            profile.preferred_language != "hinglish"
+            or _has_devanagari(opening_hook)
+            or _has_devanagari(session_goal)
+            or self.language.resolve_adaptive_language(opening_hook, requested="hinglish") == "english"
         ):
             # Honor explicit Hinglish session override across cold-start AND Session 2+ threads
             if not target_thread_ids:
@@ -1657,6 +1938,44 @@ class BiographerEngine:
                     f"[Session {plan.session_number}] {hook_candidates[0]}",
                 )
                 cand_goal = f"Session {plan.session_number}: '{display_lead}' se judi yaadon ko gehrai se samajhna."
+                session_goal = cand_goal if cand_goal not in prior_goals else f"{cand_goal} (#{plan.session_number})"
+        elif payload.language_mode == "english" and (
+            profile.preferred_language != "english"
+            or _has_devanagari(opening_hook)
+            or _has_devanagari(session_goal)
+            or self.language.resolve_adaptive_language(opening_hook, requested="hinglish") != "english"
+        ):
+            # Honor explicit English session override across cold-start AND Session 2+ threads
+            if not target_thread_ids:
+                english_hooks = [
+                    "Welcome. To begin your life story, which childhood home or cherished memory would you like to revisit first?",
+                    "Hello and welcome. In today's conversation, which family story or moment from your early years feels closest to your heart?",
+                    "Welcome back. Let us step gently into another chapter of your journey — which memory would you like to share today?",
+                ]
+                opening_hook = next((h for h in english_hooks if h not in prior_hooks), f"[Session {plan.session_number}] {english_hooks[0]}")
+                english_goal = f"Session {plan.session_number}: Gently exploring your childhood, family, and earliest memories."
+                session_goal = english_goal if english_goal not in prior_goals else f"{english_goal} (#{plan.session_number})"
+            else:
+                lead_label, lead_valence = self._lookup_memory_display(
+                    profile_id, target_thread_ids[0], prefer_script="english"
+                )
+                display_lead = lead_label or "your earlier memory"
+                if lead_valence in ("tender_grief", "grief_loss"):
+                    hook_candidates = [
+                        f"In Session {plan.session_number}, we will move entirely at your own pace — if you feel comfortable, would you like to share a gentle memory connected to '{display_lead}'?",
+                        f"Feelings around '{display_lead}' run deeply. Whenever you feel ready, would you care to share a quiet, comforting memory from that time?",
+                    ]
+                else:
+                    hook_candidates = [
+                        f"Earlier, you mentioned '{display_lead}' — which moment from that time would you like to share first today?",
+                        f"Let us begin Session {plan.session_number} with '{display_lead}' — what detail or atmosphere from those days comes back to you most clearly?",
+                        f"'{display_lead}' holds a special place in your story — what small, meaningful memory from that chapter comes to mind today?",
+                    ]
+                opening_hook = next(
+                    (h for h in hook_candidates if h not in prior_hooks),
+                    f"[Session {plan.session_number}] {hook_candidates[0]}",
+                )
+                cand_goal = f"Session {plan.session_number}: Exploring memories around '{display_lead}' in greater depth."
                 session_goal = cand_goal if cand_goal not in prior_goals else f"{cand_goal} (#{plan.session_number})"
 
         clean_title = self.language.normalize_nfc(payload.title).strip() if payload.title else ""
@@ -1736,7 +2055,7 @@ class BiographerEngine:
                             ):
                                 greeting_affect = "grief_loss"
 
-                        greeting_script = self.language.detect_script_mode(
+                        greeting_script = self.language.resolve_adaptive_language(
                             opening_hook, language_mode
                         )
                         greeting_tts = self.language.build_tts_hints(
@@ -1837,7 +2156,7 @@ class BiographerEngine:
             label = str(row["label"])
             aliases = _safe_json_list(row["aliases_json"])
             valence = str(row["emotional_valence"] or "neutral")
-            if prefer_script == "hinglish":
+            if prefer_script in ("hinglish", "english"):
                 roman_alias = next((a for a in aliases if not _has_devanagari(a)), None)
                 if roman_alias:
                     return roman_alias, valence
@@ -1856,7 +2175,7 @@ class BiographerEngine:
                 SELECT *
                 FROM sessions
                 WHERE profile_id = ?
-                ORDER BY session_number ASC, created_at ASC, id ASC
+                ORDER BY session_number DESC, created_at DESC, id DESC
                 """,
                 (profile_id,),
             ).fetchall()
@@ -1907,6 +2226,7 @@ class BiographerEngine:
         latest_affect: AffectTag,
     ) -> list[str]:
         use_hindi = language_mode == "hindi"
+        use_english = language_mode == "english"
         blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
             memories
         )
@@ -1927,6 +2247,10 @@ class BiographerEngine:
                     suggestions.append(
                         f"'{item.label}' से जुड़ी कोई शांत या स्नेह भरी याद, जिसे आप सहजता से साझा कर सकें।"
                     )
+                elif use_english:
+                    suggestions.append(
+                        f"A gentle, comforting memory connected to '{item.label}' that feels easy to share."
+                    )
                 else:
                     suggestions.append(
                         f"'{item.label}' se judi koi shant ya sneh bhari yaad, jise aap sahajta se baant sakein."
@@ -1935,6 +2259,10 @@ class BiographerEngine:
                 if use_hindi:
                     suggestions.append(
                         f"'{item.label}' से जुड़ा कोई अनकहा किस्सा या उस दौर का अनुभव बताइए।"
+                    )
+                elif use_english:
+                    suggestions.append(
+                        f"Share an untold story or moment connected to '{item.label}'."
                     )
                 else:
                     suggestions.append(
@@ -1945,6 +2273,8 @@ class BiographerEngine:
             cue_label = cues[0].label
             if use_hindi:
                 suggestions.append(f"'{cue_label}' की खुशबू, स्वाद या उससे जुड़ा दृश्य याद कीजिए।")
+            elif use_english:
+                suggestions.append(f"Recall a familiar scent, taste, or quiet scene around '{cue_label}'.")
             else:
                 suggestions.append(f"'{cue_label}' ki khushbu, swaad ya usse juda mahaul yaad kijiye.")
 
@@ -1953,6 +2283,9 @@ class BiographerEngine:
                 if use_hindi:
                     suggestions.append("आप बिना किसी दबाव के किसी शांत और सुकून देने वाली याद पर बात कर सकते हैं।")
                     suggestions.append("अगर आप चाहें, तो हम अभी थोड़ा रुककर किसी हल्के विषय की ओर बढ़ सकते हैं।")
+                elif use_english:
+                    suggestions.append("Share a quiet, comforting memory at your own pace, with no pressure at all.")
+                    suggestions.append("If you would like, we can pause for a moment or turn gently to another topic.")
                 else:
                     suggestions.append("Aap bina kisi dabav ke kisi shant aur sukoon dene wali yaad par baat kar sakte hain.")
                     suggestions.append("Agar aap chahein, to hum abhi thoda ruk kar kisi halke vishay par ja sakte hain.")
@@ -1961,6 +2294,13 @@ class BiographerEngine:
                     [
                         "बचपन के घर या मोहल्ले की कोई खास याद साझा कीजिए।",
                         "परिवार या मित्रों में किस व्यक्ति का आपके जीवन पर गहरा असर रहा?",
+                    ]
+                )
+            elif use_english:
+                suggestions.extend(
+                    [
+                        "Share a favorite memory from your childhood home or neighborhood.",
+                        "Which family member or friend left the deepest impression on your life?",
                     ]
                 )
             else:
@@ -1999,10 +2339,14 @@ class BiographerEngine:
                     excluded_labels.append(label_clean)
 
         lang_guidance = {
-            "hindi": "Respond in warm, natural Devanagari Hindi.",
-            "hinglish": "Respond in warm, natural Romanized Hinglish.",
-            "auto": "Match the user's script smoothly (Hinglish, Devanagari Hindi, or code-mixed).",
-        }[requested_lang]
+            "hindi": "Respond in warm, natural Devanagari Hindi, adapting naturally if the user clearly switches to English or Hinglish.",
+            "hinglish": "Respond in warm, natural Romanized Hinglish by default, and seamlessly mirror pure English or Devanagari Hindi if the user writes or speaks in it.",
+            "english": "Respond in warm, clear, respectful English, adapting seamlessly if the user switches to Hinglish or Devanagari Hindi.",
+            "auto": "Match the user's language and script smoothly (English, Hinglish, Devanagari Hindi, or code-mixed).",
+        }.get(
+            requested_lang,
+            "Match the user's language and script smoothly (English, Hinglish, Devanagari Hindi, or code-mixed).",
+        )
 
         affect_guidance = {
             "grief_loss": (
@@ -2365,7 +2709,7 @@ class BiographerEngine:
 
         profile = self.store.get_profile(session.profile_id)
         requested_lang: LanguageMode = (
-            payload.language_mode or session.language_mode or profile.preferred_language or "auto"
+            payload.language_mode or session.language_mode or profile.preferred_language or "hinglish"
         )
 
         # TL INV-2 Watchpoint: strictly verify audio_id belongs to session.profile_id
@@ -2496,7 +2840,7 @@ class BiographerEngine:
                         if payload.transcript_status is not None
                         else ("user_edited" if audio_id is not None else "none")
                     )
-                    user_script_mode = self.language.detect_script_mode(
+                    user_script_mode = self.language.resolve_adaptive_language(
                         effective_user_text, requested_lang
                     )
                     user_affect = self.language.classify_affect(effective_user_text)
@@ -2517,7 +2861,7 @@ class BiographerEngine:
                         prior_turns=prior_turns,
                         session=session,
                     )
-                    assistant_script_mode = self.language.detect_script_mode(
+                    assistant_script_mode = self.language.resolve_adaptive_language(
                         assistant_text, requested_lang
                     )
                     assistant_affect = user_affect
@@ -2627,8 +2971,10 @@ class BiographerEngine:
                     else ("user_edited" if audio_id is not None else "none")
                 )
 
-            user_script_mode = self.language.detect_script_mode(
-                effective_user_text, requested_lang
+            user_script_mode = (
+                self.language.resolve_adaptive_language(effective_user_text, requested_lang)
+                if effective_user_text
+                else self.language.detect_script_mode("", requested_lang)
             )
             user_affect = self.language.classify_affect(effective_user_text)
             system_prompt = self._build_live_system_prompt(
@@ -2714,14 +3060,14 @@ class BiographerEngine:
                 )
                 if effective_user_text:
                     stt_transcript_text = effective_user_text
-                user_script_mode = self.language.detect_script_mode(
+                user_script_mode = self.language.resolve_adaptive_language(
                     effective_user_text, requested_lang
                 )
                 user_affect = self.language.classify_affect(effective_user_text)
 
             assistant_text = self.language.normalize_nfc(provider_res.text).strip()
             resolved_model = provider_res.model or resolved_model
-            assistant_script_mode = self.language.detect_script_mode(
+            assistant_script_mode = self.language.resolve_adaptive_language(
                 assistant_text, requested_lang
             )
             assistant_affect = user_affect
@@ -2828,24 +3174,46 @@ class BiographerEngine:
             chosen = chosen[:177].rstrip() + "..."
         return chosen
 
-    def _resolve_use_hindi(
+    def _resolve_reply_language(
         self, session: SessionOut, turns: list[TurnOut]
-    ) -> bool:
+    ) -> Literal["hindi", "hinglish", "english"]:
         if session.language_mode == "hindi":
-            return True
+            return "hindi"
+        if session.language_mode == "english":
+            return "english"
         if session.language_mode == "hinglish":
-            return False
+            for turn in reversed(turns):
+                if turn.role == "user" and turn.text.strip():
+                    detected = self.language.resolve_adaptive_language(
+                        turn.text, requested="hinglish"
+                    )
+                    if detected == "english":
+                        return "english"
+                    if detected == "hindi":
+                        return "hindi"
+                    return "hinglish"
+            return "hinglish"
         for turn in reversed(turns):
             if turn.role == "user" and turn.text.strip():
                 if turn.script_mode == "hindi":
-                    return True
+                    return "hindi"
                 if turn.script_mode == "mixed":
                     nfc = self.language.normalize_nfc(turn.text)
                     deva_tokens = _DEVANAGARI_WORD_RE.findall(nfc)
                     latin_tokens = _LATIN_LETTER_TOKEN_RE.findall(nfc)
-                    return len(deva_tokens) > len(latin_tokens)
-                return False
-        return False
+                    return "hindi" if len(deva_tokens) > len(latin_tokens) else "hinglish"
+                detected = self.language.resolve_adaptive_language(
+                    turn.text, requested="auto"
+                )
+                if detected == "english":
+                    return "english"
+                return "hinglish"
+        return "hinglish"
+
+    def _resolve_use_hindi(
+        self, session: SessionOut, turns: list[TurnOut]
+    ) -> bool:
+        return self._resolve_reply_language(session, turns) == "hindi"
 
     def _build_thread_snapshot(
         self,
@@ -2995,13 +3363,15 @@ class BiographerEngine:
     @staticmethod
     def _compose_pause_summary(
         *,
-        use_hindi: bool,
+        use_hindi: bool = False,
+        lang_style: Literal["hindi", "hinglish", "english"] | None = None,
         paused_affect: AffectTag,
         topic: str | None,
         has_draft: bool,
     ) -> str:
+        style = lang_style or ("hindi" if use_hindi else "hinglish")
         if paused_affect == "grief_loss":
-            if use_hindi:
+            if style == "hindi":
                 if topic:
                     return (
                         f"हमने '{topic}' से जुड़ी आपकी संवेदनशील बातचीत को यहीं सुरक्षित विराम दिया है। "
@@ -3010,6 +3380,16 @@ class BiographerEngine:
                 return (
                     "हमने आपकी इस संवेदनशील बातचीत को यहीं सुरक्षित विराम दिया है। "
                     "आप बिना किसी जल्दबाज़ी के विश्राम कीजिए — जब आप सहज हों, हम यहीं से शांति से आगे बढ़ेंगे।"
+                )
+            if style == "english":
+                if topic:
+                    return (
+                        f"We have safely paused your tender conversation around '{topic}' right here. "
+                        "Please take all the time you need — whenever you feel ready, we will continue gently from here."
+                    )
+                return (
+                    "We have safely paused your sensitive conversation right here. "
+                    "Please rest without any rush — whenever you feel comfortable, we will continue gently from here."
                 )
             if topic:
                 return (
@@ -3021,7 +3401,7 @@ class BiographerEngine:
                 "Aap bina kisi jaldi ke vishram kijiye — jab aap sahaj hon, hum yahin se shanti se aage badhenge."
             )
 
-        if use_hindi:
+        if style == "hindi":
             if topic and has_draft:
                 return (
                     f"आपकी बातचीत '{topic}' के पास सुरक्षित सहेज ली गई है और आपका अधूरा संदेश भी संजोया गया है। "
@@ -3035,6 +3415,21 @@ class BiographerEngine:
             return (
                 "आपकी बातचीत सुरक्षित सहेज ली गई है। "
                 "जब आप तैयार हों, हम यहीं से आपकी कहानी आगे बढ़ाएंगे।"
+            )
+        if style == "english":
+            if topic and has_draft:
+                return (
+                    f"Your conversation around '{topic}' has been saved safely along with your unfinished draft. "
+                    "Whenever you return, we will continue your story right from here."
+                )
+            if topic:
+                return (
+                    f"Your story around '{topic}' has been saved safely. "
+                    "Whenever you are ready, we will continue from here."
+                )
+            return (
+                "Your conversation has been saved safely. "
+                "Whenever you are ready, we will continue your story from here."
             )
 
         if topic and has_draft:
@@ -3055,15 +3450,17 @@ class BiographerEngine:
     @staticmethod
     def _compose_resume_recap(
         *,
-        use_hindi: bool,
+        use_hindi: bool = False,
+        lang_style: Literal["hindi", "hinglish", "english"] | None = None,
         paused_affect: AffectTag,
         topic: str | None,
         last_user_snippet: str | None,
         last_question: str | None,
         draft_user_text: str | None,
     ) -> str:
+        style = lang_style or ("hindi" if use_hindi else "hinglish")
         if paused_affect == "grief_loss":
-            if use_hindi:
+            if style == "hindi":
                 if topic:
                     return (
                         f"वापस जुड़ने के लिए धन्यवाद — हम बिल्कुल आपकी गति से चलेंगे। पिछली बार हम '{topic}' के बारे में बात कर रहे थे। "
@@ -3072,6 +3469,16 @@ class BiographerEngine:
                 return (
                     "वापस जुड़ने के लिए धन्यवाद — आप बिल्कुल अपनी गति से चलिए। "
                     "जब आप सहज महसूस करें, हम किसी शांत या सुकून देने वाली याद से आगे बढ़ सकते हैं।"
+                )
+            if style == "english":
+                if topic:
+                    return (
+                        f"Thank you for returning — we will move entirely at your own pace. Earlier, we were speaking about '{topic}'. "
+                        "Whenever you feel comfortable, would you like to share a gentle memory connected to this, or turn to another topic?"
+                    )
+                return (
+                    "Thank you for returning — please move at your own pace. "
+                    "Whenever you feel comfortable, we can continue gently with a quiet, comforting memory."
                 )
             if topic:
                 return (
@@ -3083,13 +3490,14 @@ class BiographerEngine:
                 "Jab aap sahaj mehsoos karein, hum kisi shant ya sukoon dene wali yaad se aage badh sakte hain."
             )
 
+        punct = "." if style == "english" else "।"
         safe_u = (
-            last_user_snippet.replace("!", "।").strip() if last_user_snippet else None
+            last_user_snippet.replace("!", punct).strip() if last_user_snippet else None
         )
-        safe_q = last_question.replace("!", "।").strip() if last_question else None
-        safe_d = draft_user_text.replace("!", "।").strip() if draft_user_text else None
+        safe_q = last_question.replace("!", punct).strip() if last_question else None
+        safe_d = draft_user_text.replace("!", punct).strip() if draft_user_text else None
 
-        if use_hindi:
+        if style == "hindi":
             if topic and safe_u:
                 base = (
                     f"वापसी पर आपका स्वागत है — पिछली बार आप '{topic}' के बारे में साझा कर रहे थे (\"{safe_u[:80]}\")। "
@@ -3114,6 +3522,33 @@ class BiographerEngine:
                 )
             if safe_d:
                 base = f"{base} आपका अधूरा संदेश (\"{safe_d[:60]}\") भी तैयार है।"
+            return base
+
+        if style == "english":
+            if topic and safe_u:
+                base = (
+                    f"Welcome back — last time you were sharing about '{topic}' (\"{safe_u[:80]}\"). "
+                    "Let us continue your story from here; what would you like to add next?"
+                )
+            elif topic and safe_q:
+                base = f"Welcome back — we were talking about '{topic}'. {safe_q}"
+            elif topic:
+                base = (
+                    f"Welcome back — let us continue your story around '{topic}' right from here. "
+                    "What memory from that time would you like to share next?"
+                )
+            elif safe_u:
+                base = (
+                    f"Welcome back — last time you shared: \"{safe_u[:80]}\". "
+                    "Let us pick up gently from here; what else comes to mind from that moment?"
+                )
+            else:
+                base = (
+                    "Welcome back — let us continue our conversation from here. "
+                    "Which memory is coming to mind right now?"
+                )
+            if safe_d:
+                base = f"{base} Your unfinished draft (\"{safe_d[:60]}\") is also ready."
             return base
 
         if topic and safe_u:
@@ -3146,26 +3581,39 @@ class BiographerEngine:
     def _build_resume_chips(
         *,
         active_threads: list[str],
-        use_hindi: bool,
+        use_hindi: bool = False,
+        lang_style: Literal["hindi", "hinglish", "english"] | None = None,
         paused_affect: AffectTag,
     ) -> list[str]:
         if active_threads:
             return active_threads[:3]
+        style = lang_style or ("hindi" if use_hindi else "hinglish")
         if paused_affect == "grief_loss":
-            if use_hindi:
+            if style == "hindi":
                 return [
                     "कोई शांत या सुकून देने वाली याद",
                     "उनकी कोई कोमल आदत या सीख",
+                ]
+            if style == "english":
+                return [
+                    "A quiet, comforting memory",
+                    "A gentle habit or lesson they shared",
                 ]
             return [
                 "Koi shant ya sukoon dene wali yaad",
                 "Unki koi komal aadat ya seekh",
             ]
-        if use_hindi:
+        if style == "hindi":
             return [
                 "बचपन के घर की कोई याद",
                 "परिवार या मित्रों का कोई किस्सा",
                 "स्कूल या कॉलेज के दिन",
+            ]
+        if style == "english":
+            return [
+                "A memory from your childhood home",
+                "A story about family or friends",
+                "School or college days",
             ]
         return [
             "Bachpan ke ghar ki koi yaad",
@@ -3230,10 +3678,10 @@ class BiographerEngine:
                 interrupted_assistant_text=interrupted_input,
                 reason=reason_input,
             )
-            use_hindi = self._resolve_use_hindi(session, turns)
+            reply_lang = self._resolve_reply_language(session, turns)
             paused_affect: AffectTag = snapshot["paused_affect"]
             pause_summary = self._compose_pause_summary(
-                use_hindi=use_hindi,
+                lang_style=reply_lang,
                 paused_affect=paused_affect,
                 topic=snapshot["last_topic_label"],
                 has_draft=bool(snapshot["draft_user_text"]),
@@ -3375,7 +3823,7 @@ class BiographerEngine:
                 ):
                     safe_selected_thread = cand_selected
 
-            use_hindi = self._resolve_use_hindi(session, turns)
+            reply_lang = self._resolve_reply_language(session, turns)
             paused_affect: AffectTag = snapshot["paused_affect"]
             active_threads: list[str] = list(snapshot["active_threads"])
             chosen_topic = (
@@ -3384,7 +3832,7 @@ class BiographerEngine:
                 or (active_threads[0] if active_threads else None)
             )
             resume_prompt = self._compose_resume_recap(
-                use_hindi=use_hindi,
+                lang_style=reply_lang,
                 paused_affect=paused_affect,
                 topic=chosen_topic,
                 last_user_snippet=snapshot["last_user_snippet"],
@@ -3393,12 +3841,12 @@ class BiographerEngine:
             )
             resume_chips = self._build_resume_chips(
                 active_threads=active_threads,
-                use_hindi=use_hindi,
+                lang_style=reply_lang,
                 paused_affect=paused_affect,
             )
 
-            requested_lang: LanguageMode = session.language_mode or "auto"
-            recap_script = self.language.detect_script_mode(
+            requested_lang: LanguageMode = session.language_mode or "hinglish"
+            recap_script = self.language.resolve_adaptive_language(
                 resume_prompt, requested_lang
             )
             recap_affect: AffectTag = paused_affect
@@ -3560,7 +4008,7 @@ class BiographerEngine:
                 language_mode
                 or session.language_mode
                 or profile.preferred_language
-                or "auto"
+                or "hinglish"
             )
 
             if not clean_user_text:
@@ -3569,12 +4017,12 @@ class BiographerEngine:
                 user_affect: AffectTag = "neutral_detail"
             else:
                 effective_transcript_status = transcript_status
-                user_script_mode = self.language.detect_script_mode(
+                user_script_mode = self.language.resolve_adaptive_language(
                     clean_user_text, requested_lang
                 )
                 user_affect = self.language.classify_affect(clean_user_text)
 
-            assistant_script_mode = self.language.detect_script_mode(
+            assistant_script_mode = self.language.resolve_adaptive_language(
                 clean_assistant_text, requested_lang
             )
             assistant_affect: AffectTag = (

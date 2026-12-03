@@ -3,6 +3,7 @@
  */
 
 import { buildLiveWsUrl } from "./api.js";
+import { getSpeechLangForMode, normalizeConversationLang } from "./ui_labels.js";
 
 const TARGET_INPUT_RATE = 16000;
 const OUTPUT_SAMPLE_RATE = 24000;
@@ -483,6 +484,10 @@ export function createLiveSessionClient(options = {}) {
   let isMuted = false;
   let micAvailable = false;
   let bargeInCount = 0;
+  let activeLanguageMode = options.languageMode
+    ? normalizeConversationLang(options.languageMode)
+    : null;
+  let explicitLanguageMode = activeLanguageMode;
 
   let noiseFloor = 0.008;
   let lastRms = 0;
@@ -543,6 +548,9 @@ export function createLiveSessionClient(options = {}) {
   }
 
   function resolveSpeechLang() {
+    if (explicitLanguageMode) {
+      return getSpeechLangForMode(explicitLanguageMode);
+    }
     try {
       if (typeof options.getSpeechLang === "function") {
         const dynamicLang = options.getSpeechLang();
@@ -553,7 +561,10 @@ export function createLiveSessionClient(options = {}) {
     } catch {
       // Fall back to static speechLang if dynamic getter fails
     }
-    return (options.speechLang && String(options.speechLang)) || "hi-IN";
+    if (options.speechLang) {
+      return String(options.speechLang);
+    }
+    return getSpeechLangForMode(activeLanguageMode || "hinglish");
   }
 
   function speakFallbackText(text, hints = {}) {
@@ -711,10 +722,16 @@ export function createLiveSessionClient(options = {}) {
     }
   }
 
-  function commitInput(transcriptHint = null) {
+  function commitInput(transcriptHint = null, languageModeOverride = null) {
     const payload = { type: "input.commit" };
     if (transcriptHint !== null && transcriptHint !== undefined) {
       payload.transcript_hint = String(transcriptHint);
+    }
+    const effectiveMode = languageModeOverride
+      ? normalizeConversationLang(languageModeOverride)
+      : explicitLanguageMode || activeLanguageMode;
+    if (effectiveMode) {
+      payload.language_mode = effectiveMode;
     }
     return sendJson(payload);
   }
@@ -1083,39 +1100,68 @@ export function createLiveSessionClient(options = {}) {
     micStream = stream;
     micAvailable = true;
 
-    if (options.enableSpeechCaption === true) {
-      const SpeechRec =
-        window.SpeechRecognition || window.webkitSpeechRecognition || null;
-      if (SpeechRec) {
-        try {
-          const speechLang = resolveSpeechLang();
-          recognition = new SpeechRec();
-          recognition.lang = speechLang;
-          recognition.interimResults = true;
-          recognition.continuous = true;
-          recognition.onresult = (evt) => {
-            if (myEpoch !== connectionEpoch) {
-              return;
-            }
-            const last = evt.results[evt.results.length - 1];
-            const transcript = last && last[0] ? String(last[0].transcript || "") : "";
-            if (transcript.trim()) {
-              sendJson({
-                type: "user.transcript",
-                text: transcript.trim(),
-                is_final: Boolean(last.isFinal),
-              });
-            }
-          };
-          recognition.onerror = () => {};
-          recognition.start();
-        } catch {
-          recognition = null;
-        }
-      }
-    }
+    startSpeechRecognition(myEpoch);
 
     return { ok: true, usedWorklet };
+  }
+
+  function stopSpeechRecognition() {
+    if (!recognition) {
+      return;
+    }
+    const prev = recognition;
+    recognition = null;
+    prev.onresult = null;
+    prev.onerror = null;
+    try {
+      prev.stop();
+    } catch {
+      try {
+        prev.abort();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+  }
+
+  function startSpeechRecognition(myEpoch) {
+    stopSpeechRecognition();
+    if (options.enableSpeechCaption !== true) {
+      return null;
+    }
+    const SpeechRec =
+      window.SpeechRecognition || window.webkitSpeechRecognition || null;
+    if (!SpeechRec) {
+      return null;
+    }
+    try {
+      const speechLang = resolveSpeechLang();
+      const rec = new SpeechRec();
+      rec.lang = speechLang;
+      rec.interimResults = true;
+      rec.continuous = true;
+      rec.onresult = (evt) => {
+        if (myEpoch !== connectionEpoch || recognition !== rec) {
+          return;
+        }
+        const last = evt.results[evt.results.length - 1];
+        const transcript = last && last[0] ? String(last[0].transcript || "") : "";
+        if (transcript.trim()) {
+          sendJson({
+            type: "user.transcript",
+            text: transcript.trim(),
+            is_final: Boolean(last.isFinal),
+          });
+        }
+      };
+      rec.onerror = () => {};
+      recognition = rec;
+      rec.start();
+      return rec;
+    } catch {
+      recognition = null;
+      return null;
+    }
   }
 
   function handleServerMessage(msg, myEpoch) {
@@ -1294,6 +1340,9 @@ export function createLiveSessionClient(options = {}) {
     serverSpeaking = false;
     openingExpectsPlayback = false;
     lastPlaybackActiveAt = 0;
+    explicitLanguageMode = options.languageMode
+      ? normalizeConversationLang(options.languageMode)
+      : null;
     resetVadCounters();
     if (cancelPendingConnect) {
       cancelPendingConnect({
@@ -1330,6 +1379,14 @@ export function createLiveSessionClient(options = {}) {
     const myEpoch = connectionEpoch;
     currentSessionId = sessionId;
     currentProfileId = profileId;
+    if (languageMode) {
+      activeLanguageMode = normalizeConversationLang(languageMode);
+      explicitLanguageMode = activeLanguageMode;
+    } else {
+      explicitLanguageMode = options.languageMode
+        ? normalizeConversationLang(options.languageMode)
+        : null;
+    }
     isMuted = false;
     openingExpectsPlayback =
       action === "greeting" || action === "resume" || Boolean(speakRecapTurnId);
@@ -1625,14 +1682,33 @@ export function createLiveSessionClient(options = {}) {
     return isMuted;
   }
 
+  function setLanguageMode(mode) {
+    const normalized = normalizeConversationLang(mode);
+    activeLanguageMode = normalized;
+    explicitLanguageMode = normalized;
+    if (
+      recognition ||
+      (micAvailable &&
+        options.enableSpeechCaption === true &&
+        ws &&
+        ws.readyState === WebSocket.OPEN &&
+        clientState !== "paused")
+    ) {
+      startSpeechRecognition(connectionEpoch);
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      sendJson({
+        type: "session.config",
+        language_mode: normalized,
+      });
+    }
+    return normalized;
+  }
+
   function refreshSpeechLang() {
     const speechLang = resolveSpeechLang();
     if (recognition) {
-      try {
-        recognition.lang = speechLang;
-      } catch {
-        // Ignore if browser disallows updating lang on active recognition
-      }
+      startSpeechRecognition(connectionEpoch);
     }
     return speechLang;
   }
@@ -1655,6 +1731,7 @@ export function createLiveSessionClient(options = {}) {
       micAvailable,
       sessionId: currentSessionId,
       activeResponseId: currentServerResponseId,
+      languageMode: explicitLanguageMode || activeLanguageMode || "hinglish",
       speechLang: resolveSpeechLang(),
     };
   }
@@ -1668,6 +1745,7 @@ export function createLiveSessionClient(options = {}) {
     pause,
     resume,
     setMuted,
+    setLanguageMode,
     refreshSpeechLang,
     getDiagnostics,
     teardown,

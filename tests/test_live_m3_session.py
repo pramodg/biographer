@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import struct
 import tempfile
 import threading
@@ -1745,6 +1746,455 @@ class TestLiveM3Session(unittest.IsolatedAsyncioTestCase):
                 )
             finally:
                 await ws_c.close()
+
+    async def test_live_system_instructions_all_language_modes_no_keyerror(self) -> None:
+        with _running_server(self.cfg) as (_port, base, app):
+            pid, sid = await asyncio.to_thread(self._create_profile_and_session, base)
+            memory_svc = app.state.container.memory
+            memory_svc.create_memory(
+                pid,
+                MemoryItemCreate(item_type="place", label="Lucknow", status="active"),
+            )
+            memory_svc.create_memory(
+                pid,
+                MemoryItemCreate(
+                    item_type="theme", label="Deferred Topic", status="deferred"
+                ),
+            )
+            detail = await asyncio.to_thread(
+                app.state.container.biographer.get_session_detail, sid
+            )
+            memories = await asyncio.to_thread(memory_svc.list_memories, pid)
+            live_svc = app.state.container.live_session
+
+            expected_markers = {
+                "english": "English",
+                "hinglish": "Romanized Hinglish",
+                "hindi": "Devanagari Hindi",
+                "auto": "Match the user's language and script smoothly",
+            }
+            for mode, marker in expected_markers.items():
+                instr = live_svc._build_live_system_instructions(
+                    session=detail.session,
+                    requested_lang=mode,  # type: ignore[arg-type]
+                    memories=memories,
+                    turns=detail.turns,
+                )
+                self.assertIn(marker, instr)
+                self.assertIn("Deferred Topic", instr)
+                known_line = next(
+                    ln
+                    for ln in instr.splitlines()
+                    if ln.startswith("Known profile memories:")
+                )
+                self.assertIn("Lucknow", known_line)
+                self.assertNotIn("Deferred Topic", known_line)
+
+    async def test_local_adaptive_english_hindi_hinglish_homograph_grief_and_audio_only(self) -> None:
+        with _running_server(self.cfg) as (port, base, _app):
+            # Default profile & session should start in hinglish
+            st_p, prof = await asyncio.to_thread(
+                _http_json,
+                f"{base}/profiles",
+                method="POST",
+                payload={"display_name": "Kamala"},
+            )
+            self.assertEqual(st_p, 201)
+            self.assertEqual(prof["preferred_language"], "hinglish")
+            pid = prof["id"]
+            st_s, sess = await asyncio.to_thread(
+                _http_json,
+                f"{base}/profiles/{pid}/sessions",
+                method="POST",
+                payload={},
+            )
+            self.assertEqual(st_s, 201)
+            self.assertEqual(sess["language_mode"], "hinglish")
+            sid = sess["id"]
+
+            ws = await _RealWsTestClient.connect(port, f"/api/v1/sessions/{sid}/live")
+            try:
+                await ws.send_json(
+                    {
+                        "type": "session.start",
+                        "profile_id": pid,
+                        "action": "listen",
+                        "client_capabilities": {"has_tts_voices": True},
+                    }
+                )
+                ready = await ws.recv_event()
+                self.assertEqual(ready["type"], "session.ready")
+                self.assertEqual(ready["language_mode"], "hinglish")
+                await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=3.0,
+                )
+
+                # 1. English turn with homographs ("main", "the", "of", "where", "Lucknow") in default hinglish session
+                await ws.send_json(
+                    {
+                        "type": "text.input",
+                        "text": "The main gate of our Lucknow home where my grandmother lived",
+                    }
+                )
+                en_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                en_speak = next(m for m in en_msgs if m.get("type") == "assistant.speak")
+                en_text = en_speak["text"]
+                alpha_chars = [ch for ch in en_text if ch.isalpha()]
+                latin_chars = [ch for ch in alpha_chars if "a" <= ch.lower() <= "z"]
+                self.assertGreaterEqual(len(latin_chars) / max(1, len(alpha_chars)), 0.85)
+                en_tokens = {tok.lower() for tok in re.findall(r"[A-Za-z]+", en_text)}
+                self.assertFalse(
+                    en_tokens & {"mein", "hai", "aap", "aapka", "baare", "yaad", "kya", "kaisa"}
+                )
+                self.assertEqual(en_speak["tts_hints"]["lang"], "en-US")
+
+                # 2. Switch mid-session by typing Devanagari Hindi (no language_mode field)
+                await ws.send_json(
+                    {
+                        "type": "text.input",
+                        "text": "बचपन में लखनऊ में नानी के घर आम खाते थे और आँगन में खेलते थे।",
+                    }
+                )
+                hi_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                hi_speak = next(m for m in hi_msgs if m.get("type") == "assistant.speak")
+                self.assertTrue(re.search(r"[\u0900-\u097F]", hi_speak["text"]))
+                self.assertEqual(hi_speak["tts_hints"]["lang"], "hi-IN")
+
+                # 3. Switch back to Hinglish in the same session
+                await ws.send_json(
+                    {
+                        "type": "text.input",
+                        "text": "1988 mein Lucknow ke purane ghar ki bahut yaad aati hai.",
+                    }
+                )
+                hg_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                hg_speak = next(m for m in hg_msgs if m.get("type") == "assistant.speak")
+                hg_tokens = {tok.lower() for tok in re.findall(r"[A-Za-z]+", hg_speak["text"])}
+                self.assertTrue(
+                    hg_tokens & {"aap", "aapki", "aapke", "mein", "yaad", "hai", "ki", "ke"}
+                )
+                self.assertEqual(hg_speak["tts_hints"]["lang"], "en-IN")
+
+                # 4. session.config -> "english" updates SQLite sessions.language_mode & carries across subsequent turns
+                await ws.send_json({"type": "session.config", "language_mode": "english"})
+                cfg_ev = await ws.recv_event(timeout=3.0)
+                self.assertEqual(
+                    cfg_ev,
+                    {
+                        "type": "session.configured",
+                        "session_id": sid,
+                        "language_mode": "english",
+                        "provider": "local",
+                    },
+                )
+                _, det_cfg = await asyncio.to_thread(_http_json, f"{base}/sessions/{sid}")
+                self.assertEqual(det_cfg["session"]["language_mode"], "english")
+
+                # Short ambiguous input WITHOUT language_mode inherits earlier session.config("english")
+                await ws.send_json({"type": "text.input", "text": "Yes, 1998 in Delhi"})
+                ambig_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                ambig_speak = next(m for m in ambig_msgs if m.get("type") == "assistant.speak")
+                self.assertEqual(ambig_speak["tts_hints"]["lang"], "en-US")
+                ambig_tokens = {tok.lower() for tok in re.findall(r"[A-Za-z]+", ambig_speak["text"])}
+                self.assertFalse(ambig_tokens & {"mein", "hai", "aap", "baare", "yaad"})
+
+                # Audio-only input.commit WITHOUT language_mode carries "english" and never fabricates transcript
+                await ws.send_bytes(_make_pcm16_samples(duration_ms=400))
+                await ws.send_json({"type": "input.commit"})
+                audio_en_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                audio_en_speak = next(
+                    m for m in audio_en_msgs if m.get("type") == "assistant.speak"
+                )
+                self.assertEqual(audio_en_speak["tts_hints"]["lang"], "en-US")
+                audio_en_commit = next(
+                    m for m in audio_en_msgs if m.get("type") == "turn.committed"
+                )
+                self.assertEqual(audio_en_commit["turn_pair"]["user_turn"]["text"], "")
+                self.assertEqual(
+                    audio_en_commit["turn_pair"]["user_turn"]["transcript_status"], "none"
+                )
+
+                # English grief input must emit zero '!' and zero celebratory phrasing
+                await ws.send_json(
+                    {
+                        "type": "text.input",
+                        "text": "My grandmother passed away last winter in deep sorrow",
+                    }
+                )
+                grief_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                grief_speak = next(
+                    m for m in grief_msgs if m.get("type") == "assistant.speak"
+                )
+                self.assertEqual(grief_speak["tts_hints"]["lang"], "en-US")
+                self.assertLess(grief_speak["tts_hints"]["rate"], 1.0)
+                self.assertNotIn("!", grief_speak["text"])
+                for bad_word in ("congratulations", "celebrate", "hurray", "wonderful"):
+                    self.assertNotIn(bad_word, grief_speak["text"].lower())
+
+                # 5. input.commit with language_mode="hindi" updates SQLite & persists to next turn
+                await ws.send_bytes(_make_pcm16_samples(duration_ms=360))
+                await ws.send_json(
+                    {
+                        "type": "input.commit",
+                        "transcript_hint": "माँ के हाथ की खीर बहुत याद आती है",
+                        "language_mode": "hindi",
+                    }
+                )
+                commit_hi_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                commit_hi_speak = next(
+                    m for m in commit_hi_msgs if m.get("type") == "assistant.speak"
+                )
+                self.assertEqual(commit_hi_speak["tts_hints"]["lang"], "hi-IN")
+                self.assertTrue(re.search(r"[\u0900-\u097F]", commit_hi_speak["text"]))
+                _, det_hi = await asyncio.to_thread(_http_json, f"{base}/sessions/{sid}")
+                self.assertEqual(det_hi["session"]["language_mode"], "hindi")
+
+                # Subsequent ambiguous turn without language_mode stays Hindi
+                await ws.send_json({"type": "text.input", "text": "Yes, 1998 in Delhi"})
+                stay_hi_msgs = await ws.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                stay_hi_speak = next(
+                    m for m in stay_hi_msgs if m.get("type") == "assistant.speak"
+                )
+                self.assertEqual(stay_hi_speak["tts_hints"]["lang"], "hi-IN")
+            finally:
+                await ws.close()
+
+    async def test_session_config_preserves_active_playback_and_syncs_openai_and_gemini(self) -> None:
+        with _running_server(self.cfg) as (port, base, app):
+            # 1. Local active playback must NOT be interrupted or dropped by session.config
+            pid_l, sid_l = await asyncio.to_thread(
+                self._create_profile_and_session, base, display_name="LocalConfig"
+            )
+            ws_l = await _RealWsTestClient.connect(port, f"/api/v1/sessions/{sid_l}/live")
+            try:
+                await ws_l.send_json(
+                    {
+                        "type": "session.start",
+                        "profile_id": pid_l,
+                        "action": "listen",
+                        "client_capabilities": {"has_tts_voices": False},
+                    }
+                )
+                await ws_l.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=3.0,
+                )
+                await ws_l.send_json(
+                    {
+                        "type": "text.input",
+                        "text": "1985 mein Lucknow ke ghar ki shaam yaad hai.",
+                    }
+                )
+                pre_cfg = await ws_l.recv_until(
+                    lambda _m, acc: sum(
+                        1 for x in acc if x.get("type") == "audio.output.delta"
+                    )
+                    >= 2,
+                    timeout=5.0,
+                )
+                active_rid = next(
+                    x["response_id"]
+                    for x in pre_cfg
+                    if x.get("type") == "audio.output.delta"
+                )
+
+                await ws_l.send_json({"type": "session.config", "language_mode": "english"})
+                post_cfg = await ws_l.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=5.0,
+                )
+                all_cfg = pre_cfg + post_cfg
+                self.assertFalse(
+                    any(m.get("type") == "assistant.interrupted" for m in all_cfg)
+                )
+                self.assertTrue(
+                    any(
+                        m.get("type") == "session.configured"
+                        and m.get("language_mode") == "english"
+                        for m in post_cfg
+                    )
+                )
+                self.assertTrue(
+                    any(
+                        m.get("type") == "audio.output.done"
+                        and m.get("response_id") == active_rid
+                        for m in post_cfg
+                    )
+                )
+                self.assertTrue(
+                    any(m.get("type") == "turn.committed" for m in post_cfg)
+                )
+            finally:
+                await ws_l.close()
+
+            # 2. OpenAIRealtimeAdapter spy: session.config & input.commit(language_mode) send session.update
+            pid_o, sid_o = await asyncio.to_thread(
+                self._create_profile_and_session, base, display_name="OpenAIConfig"
+            )
+            o_secret = "sk-openai-config-secret-777"
+            o_conn = _QueueUpstreamConnection(initial_frames=[{"type": "session.created"}])
+            app.state.container.live_session.transport = _SpyUpstreamTransport(o_conn)
+            ws_o = await _RealWsTestClient.connect(port, f"/api/v1/sessions/{sid_o}/live")
+            try:
+                await ws_o.send_json(
+                    {
+                        "type": "session.start",
+                        "profile_id": pid_o,
+                        "action": "listen",
+                        "provider": "openai",
+                        "ephemeral_api_key": o_secret,
+                    }
+                )
+                await ws_o.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=3.0,
+                )
+
+                await ws_o.send_json({"type": "session.config", "language_mode": "english"})
+                cfg_o = await ws_o.recv_event(timeout=3.0)
+                self.assertEqual(cfg_o["type"], "session.configured")
+                self.assertEqual(cfg_o["language_mode"], "english")
+                self.assertNotIn(o_secret, json.dumps(cfg_o))
+
+                updates_after_cfg = [
+                    f for f in o_conn.sent if f.get("type") == "session.update"
+                ]
+                self.assertEqual(len(updates_after_cfg), 2)
+                self.assertIn(
+                    "English",
+                    updates_after_cfg[1]["session"]["instructions"],
+                )
+                _, det_o = await asyncio.to_thread(_http_json, f"{base}/sessions/{sid_o}")
+                self.assertEqual(det_o["session"]["language_mode"], "english")
+
+                # input.commit with language_mode="hindi" also triggers OpenAI session.update
+                await ws_o.send_json(
+                    {
+                        "type": "input.commit",
+                        "transcript_hint": "नमस्ते",
+                        "language_mode": "hindi",
+                    }
+                )
+                await ws_o.send_json({"type": "ping", "ts": 42})
+                await ws_o.recv_until(lambda m, _all: m.get("type") == "pong", timeout=3.0)
+                updates_after_commit = [
+                    f for f in o_conn.sent if f.get("type") == "session.update"
+                ]
+                self.assertEqual(len(updates_after_commit), 3)
+                self.assertIn(
+                    "Devanagari Hindi",
+                    updates_after_commit[2]["session"]["instructions"],
+                )
+                _, det_o2 = await asyncio.to_thread(_http_json, f"{base}/sessions/{sid_o}")
+                self.assertEqual(det_o2["session"]["language_mode"], "hindi")
+            finally:
+                await ws_o.close()
+
+            # 3. GeminiLiveAdapter spy: session.config & input.commit(language_mode) send turnComplete=False priming
+            pid_g, sid_g = await asyncio.to_thread(
+                self._create_profile_and_session, base, display_name="GeminiConfig"
+            )
+            app.state.container.memory.create_memory(
+                pid_g,
+                MemoryItemCreate(
+                    item_type="theme",
+                    label="Old Litigation",
+                    status="deferred",
+                ),
+            )
+            g_secret = "AIzaGeminiConfigSecret888"
+            g_conn = _QueueUpstreamConnection(initial_frames=[{"setupComplete": {}}])
+            app.state.container.live_session.transport = _SpyUpstreamTransport(g_conn)
+            ws_g = await _RealWsTestClient.connect(port, f"/api/v1/sessions/{sid_g}/live")
+            try:
+                await ws_g.send_json(
+                    {
+                        "type": "session.start",
+                        "profile_id": pid_g,
+                        "action": "listen",
+                        "provider": "gemini",
+                        "ephemeral_api_key": g_secret,
+                    }
+                )
+                await ws_g.recv_until(
+                    lambda m, _all: m.get("type") == "live.state"
+                    and m.get("state") == "listening",
+                    timeout=3.0,
+                )
+
+                await ws_g.send_json({"type": "session.config", "language_mode": "english"})
+                cfg_g = await ws_g.recv_event(timeout=3.0)
+                self.assertEqual(cfg_g["type"], "session.configured")
+                self.assertEqual(cfg_g["language_mode"], "english")
+                self.assertNotIn(g_secret, json.dumps(cfg_g))
+
+                primes = [f for f in g_conn.sent if "clientContent" in f]
+                self.assertEqual(len(primes), 1)
+                self.assertFalse(primes[0]["clientContent"]["turnComplete"])
+                prime_text = primes[0]["clientContent"]["turns"][0]["parts"][0]["text"]
+                self.assertIn("english", prime_text)
+                self.assertIn("Respond in warm, natural, empathetic English", prime_text)
+                self.assertIn("Old Litigation", prime_text)
+                self.assertIn("DO NOT bring up", prime_text)
+                self.assertNotIn(g_secret, prime_text)
+
+                _, det_g = await asyncio.to_thread(_http_json, f"{base}/sessions/{sid_g}")
+                self.assertEqual(det_g["session"]["language_mode"], "english")
+
+                await ws_g.send_json(
+                    {
+                        "type": "input.commit",
+                        "transcript_hint": "Bachpan ke din",
+                        "language_mode": "hinglish",
+                    }
+                )
+                await ws_g.send_json({"type": "ping", "ts": 99})
+                await ws_g.recv_until(lambda m, _all: m.get("type") == "pong", timeout=3.0)
+                primes2 = [f for f in g_conn.sent if "clientContent" in f]
+                self.assertEqual(len(primes2), 2)
+                self.assertFalse(primes2[1]["clientContent"]["turnComplete"])
+                prime_text2 = primes2[1]["clientContent"]["turns"][0]["parts"][0]["text"]
+                self.assertIn("hinglish", prime_text2)
+                self.assertIn("Romanized Hinglish", prime_text2)
+            finally:
+                await ws_g.close()
 
 
 if __name__ == "__main__":

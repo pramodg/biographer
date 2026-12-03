@@ -1288,6 +1288,71 @@ class TestAuditGapsAC2(unittest.TestCase):
 
         asyncio.run(_run_send_failure())
 
+    def test_m2_resolve_reply_language_3way_and_use_hindi_delegate(self) -> None:
+        """Verify 3-way _resolve_reply_language ('hindi'|'hinglish'|'english') and _resolve_use_hindi delegation."""
+        now = _utc_now()
+
+        def _make_sess(mode: str) -> SessionOut:
+            return SessionOut(
+                id=f"s-{mode}",
+                profile_id="p-3way",
+                session_number=1,
+                title="S1",
+                language_mode=mode,  # type: ignore[arg-type]
+                session_goal="",
+                opening_hook="",
+                target_thread_ids=[],
+                status="active",
+                paused_at=None,
+                thread_snapshot={},
+                created_at=now,
+                updated_at=now,
+            )
+
+        def _make_turn(text: str, script_mode: str) -> TurnOut:
+            return TurnOut(
+                id=f"t-{uuid.uuid4().hex[:6]}",
+                session_id="s-3way",
+                profile_id="p-3way",
+                turn_index=1,
+                role="user",
+                text=text,
+                script_mode=script_mode,
+                affect_tag="nostalgia_warm",
+                audio_id=None,
+                transcript_status="none",
+                engine_used="local",
+                provider="local",
+                model=None,
+                tts_hints={},
+                created_at=now,
+            )
+
+        sess_en = _make_sess("english")
+        sess_hi = _make_sess("hindi")
+        sess_hg = _make_sess("hinglish")
+        sess_auto = _make_sess("auto")
+
+        en_turn = _make_turn(
+            "The main gate of our Lucknow home where my grandmother lived", "english"
+        )
+        hi_turn = _make_turn("मेरी नानी लखनऊ में रहती थीं", "hindi")
+        hg_turn = _make_turn("Bachpan mein Lucknow mein Nani ke ghar aam khate the", "hinglish")
+
+        self.assertEqual(self.biographer._resolve_reply_language(sess_en, [hg_turn]), "english")
+        self.assertFalse(self.biographer._resolve_use_hindi(sess_en, [hg_turn]))
+
+        self.assertEqual(self.biographer._resolve_reply_language(sess_hi, [en_turn]), "hindi")
+        self.assertTrue(self.biographer._resolve_use_hindi(sess_hi, [en_turn]))
+
+        self.assertEqual(self.biographer._resolve_reply_language(sess_hg, [en_turn]), "english")
+        self.assertEqual(self.biographer._resolve_reply_language(sess_hg, [hi_turn]), "hindi")
+        self.assertTrue(self.biographer._resolve_use_hindi(sess_hg, [hi_turn]))
+        self.assertEqual(self.biographer._resolve_reply_language(sess_hg, [hg_turn]), "hinglish")
+
+        self.assertEqual(self.biographer._resolve_reply_language(sess_auto, [en_turn]), "english")
+        self.assertEqual(self.biographer._resolve_reply_language(sess_auto, [hi_turn]), "hindi")
+
 
 if __name__ == "__main__":
     unittest.main()

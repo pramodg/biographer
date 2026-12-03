@@ -14,12 +14,15 @@ import uuid
 from array import array
 from collections import deque
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
+
+from app.db.schema import begin_immediate, get_connection
 
 from app.config import (
     DEFAULT_LIVE_MODELS,
@@ -50,6 +53,7 @@ from app.schemas.live import (
     LivePausePayload,
     LivePingPayload,
     LiveResumePayload,
+    LiveSessionConfigPayload,
     LiveSessionStartPayload,
     LiveTextInputPayload,
     LiveUserTranscriptPayload,
@@ -73,6 +77,7 @@ from app.services.biographer import (
     _KEYWORD_STOPWORDS,
     _TOKEN_RE,
     LocalBiographerEngine,
+    _pick_non_repeating,
 )
 from app.services.interfaces import (
     AudioServiceProtocol,
@@ -195,7 +200,7 @@ class _ActivePlaybackSpec:
     audio_id: str | None = None
     transcript_status: TranscriptStatus = "none"
     assistant_text: str = ""
-    language_mode: LanguageMode = "auto"
+    language_mode: LanguageMode = "hinglish"
     provider: ProviderName = "local"
     model: str | None = None
 
@@ -380,7 +385,7 @@ class LiveSessionService:
             "event_type": event_type,
             "raw_text": raw_text,
             "is_final": is_final,
-            "language": language or runtime.language_mode or "auto",
+            "language": language or runtime.language_mode or "hinglish",
             "audio_id": audio_id,
             "turn_id": turn_id,
             "response_id": response_id,
@@ -647,13 +652,31 @@ class LiveSessionService:
                     latest_affect = "grief_loss"
                     break
 
-        lang_guidance = {
-            "hindi": "Respond in warm, natural Devanagari Hindi.",
-            "hinglish": "Respond in warm, natural Romanized Hinglish.",
-            "auto": "Match the user's script smoothly (Hinglish, Devanagari Hindi, or code-mixed).",
-        }[requested_lang]
+        lang_guidance_map: dict[str, str] = {
+            "hindi": (
+                "Respond in warm, natural Devanagari Hindi. "
+                "If the user switches mid-conversation to pure English or Romanized Hinglish, "
+                "smoothly mirror their language while maintaining gentle warmth."
+            ),
+            "hinglish": (
+                "Respond in warm, natural Romanized Hinglish. "
+                "If the user switches mid-conversation to pure English or Devanagari Hindi, "
+                "smoothly mirror their language while maintaining gentle warmth."
+            ),
+            "english": (
+                "Respond in warm, natural, empathetic English. "
+                "If the user switches mid-conversation to Devanagari Hindi or Hinglish, "
+                "smoothly mirror their language while maintaining gentle warmth."
+            ),
+            "auto": (
+                "Match the user's language and script smoothly "
+                "(English, Hinglish, Devanagari Hindi, or code-mixed)."
+            ),
+        }
+        norm_lang = (requested_lang or "hinglish").strip().lower()
+        lang_guidance = lang_guidance_map.get(norm_lang, lang_guidance_map["hinglish"])
 
-        affect_guidance = {
+        affect_guidance_map: dict[str, str] = {
             "grief_loss": (
                 "The user is sharing grief or loss. Offer tender condolence, gentle pacing, and "
                 "ZERO celebratory or upbeat phrasing."
@@ -674,7 +697,10 @@ class LiveSessionService:
             "neutral_detail": (
                 "Acknowledge concrete details warmly and ask one focused, curious follow-up question."
             ),
-        }[latest_affect]
+        }
+        affect_guidance = affect_guidance_map.get(
+            latest_affect, affect_guidance_map["neutral_detail"]
+        )
 
         lines = [
             "You are an empathetic, culturally attuned Indian life biographer.",
@@ -761,6 +787,259 @@ class LiveSessionService:
             "memories": memories,
         }
 
+    @staticmethod
+    def _anchor_phrase_english(
+        anchors: dict[str, Any], *, include_cue: bool = True
+    ) -> str:
+        bits: list[str] = []
+        if anchors["year"]:
+            bits.append(anchors["year"])
+        elif anchors["era"]:
+            bits.append(anchors["era"])
+        if anchors["place"]:
+            bits.append(anchors["place"])
+        if anchors["person"]:
+            bits.append(anchors["person"])
+        if include_cue and anchors["cue"]:
+            bits.append(anchors["cue"])
+        elif anchors["keyword"] and len(bits) < 2:
+            bits.append(anchors["keyword"])
+
+        if not bits:
+            return "this memory"
+        if len(bits) == 1:
+            return bits[0]
+        if len(bits) == 2:
+            return f"{bits[0]} and {bits[1]}"
+        return f"{bits[0]}, {bits[1]}, and {bits[2]}"
+
+    @staticmethod
+    def _compose_english_audio_only_reply(
+        *,
+        prior_assistant_texts: list[str],
+        session_turn_count: int,
+    ) -> str:
+        candidates = [
+            (
+                "Your voice note has been saved safely. In offline local mode, "
+                "audio transcripts are never fabricated automatically — you can add a brief "
+                "caption below whenever you wish, or simply share the next memory in your story."
+            ),
+            (
+                "Thank you, your audio recording is stored safely. Local mode does not invent "
+                "words without transcription — please feel free to write a short note with it, "
+                "or continue telling us about this moment in your own words."
+            ),
+            (
+                "Your recording is saved securely. Whenever you feel ready, you can type a quick "
+                "caption or tell us about another memory from your family history."
+            ),
+        ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=session_turn_count,
+        )
+
+    def _compose_english_live_reply(
+        self,
+        *,
+        user_text: str,
+        affect_tag: AffectTag,
+        extracted_memories: list[MemoryItemOut],
+        all_memories: list[MemoryItemOut],
+        prior_turns: list[TurnOut],
+    ) -> str:
+        prior_assistant_texts = [t.text for t in prior_turns if t.role == "assistant"]
+        turn_count = len(prior_turns)
+        anchors = self._local_engine._collect_anchors(
+            user_text=user_text,
+            extracted_memories=extracted_memories,
+            all_memories=all_memories,
+        )
+
+        if affect_tag == "grief_loss":
+            person = anchors["person"]
+            place = anchors["place"]
+            subj = f"losing {person}" if person else "this loss"
+            place_note = f" from that time in {place}" if place else ""
+            candidates = [
+                (
+                    f"I am deeply sorry for your loss — carrying the grief of {subj}{place_note} is never easy. "
+                    "There is no rush at all, please move at your own pace. Whenever you feel comfortable, "
+                    "would you like to share one quiet, tender memory of them, or rest here for a moment?"
+                ),
+                (
+                    f"My heart goes out to you — the sorrow around {subj}{place_note} runs very deep. "
+                    "Take your time and share only what brings you peace. Is there a gentle habit or lesson "
+                    "from your loved one that you still hold close?"
+                ),
+                (
+                    f"Thank you for trusting me with something so tender about {subj}{place_note}. "
+                    "Please feel no pressure — whenever you are ready, we can stay with a quiet memory, "
+                    "or gently move to another topic."
+                ),
+            ]
+            return _pick_non_repeating(
+                candidates,
+                prior_assistant_texts,
+                session_turn_count=turn_count,
+            )
+
+        if affect_tag == "hesitant_skip":
+            blocked_keys, blocked_exact, blocked_tokens = (
+                self._build_blocked_memory_filter(all_memories)
+            )
+            deferred_ids = {d.id for d in extracted_memories}
+            skip_tokens: set[str] = set()
+            deferred_forms = [
+                form
+                for m in all_memories
+                if m.status in ("deferred", "resolved", "archived")
+                for form in (m.label, *m.aliases)
+            ]
+            deferred_preview_forms = [
+                form for d in extracted_memories for form in (d.label, *d.aliases)
+            ]
+            for item in [user_text, *deferred_preview_forms, *deferred_forms]:
+                for tok in self.language.build_search_aliases(item).split():
+                    if len(tok) >= 3:
+                        skip_tokens.add(tok.casefold())
+
+            pivot_label: str | None = None
+            for mem in all_memories:
+                if mem.id in deferred_ids:
+                    continue
+                if mem.status not in ("active", "explored"):
+                    continue
+                if mem.item_type not in (
+                    "open_thread",
+                    "place",
+                    "person",
+                    "era",
+                    "theme",
+                ):
+                    continue
+                if self._is_memory_blocked(
+                    mem, blocked_keys, blocked_exact, blocked_tokens
+                ):
+                    continue
+                mem_tokens = {
+                    tok.casefold()
+                    for form in (mem.label, *mem.aliases)
+                    for tok in self.language.build_search_aliases(form).split()
+                    if len(tok) >= 3
+                }
+                if skip_tokens & mem_tokens:
+                    continue
+                pivot_label = mem.label
+                if mem.item_type == "open_thread":
+                    break
+
+            if pivot_label:
+                candidates = [
+                    (
+                        "Of course, your comfort comes first — we will leave that topic right here. "
+                        f"Whenever you feel ready, would you like to move on to '{pivot_label}' instead?"
+                    ),
+                    (
+                        "I completely respect your boundary, and there is no need to talk about this. "
+                        f"At your own pace, what memory comes to mind when you think of '{pivot_label}'?"
+                    ),
+                ]
+            else:
+                candidates = [
+                    (
+                        "Of course, your comfort comes first — we can leave that aside completely. "
+                        "Whenever you are ready, feel free to share a different memory from your childhood, "
+                        "a favorite festival, or an old friend."
+                    ),
+                    (
+                        "No problem at all, we will skip that and move on gently. "
+                        "You are always welcome to choose another topic from your family or school days."
+                    ),
+                ]
+            return _pick_non_repeating(
+                candidates,
+                prior_assistant_texts,
+                session_turn_count=turn_count,
+            )
+
+        if affect_tag == "struggle_conflict":
+            focus = self._anchor_phrase_english(anchors, include_cue=False)
+            candidates = [
+                (
+                    f"Going through that difficult period around {focus} took real courage and resilience. "
+                    "During those hard days, who or what gave you the strength to keep going?"
+                ),
+                (
+                    f"The challenges you faced with {focus} clearly shaped your journey. "
+                    "What was the toughest part of daily life back then, and how did you find a way through?"
+                ),
+                (
+                    f"Thank you for sharing how hard things were around {focus}. "
+                    "Looking back now, how did overcoming that chapter change your outlook on life?"
+                ),
+            ]
+        elif affect_tag == "pride_milestone":
+            focus = self._anchor_phrase_english(anchors)
+            candidates = [
+                (
+                    f"What a proud milestone around {focus} in your life story. "
+                    "When that moment arrived, who did you share the news with first and how did your family respond?"
+                ),
+                (
+                    f"The success you earned with {focus} came from steady dedication. "
+                    "What small detail or smile from that day do you still remember most clearly?"
+                ),
+                (
+                    f"It is heartwarming to hear about {focus} and what it meant to you. "
+                    "Whose encouragement helped you most along the way to that achievement?"
+                ),
+            ]
+        elif affect_tag == "nostalgia_warm":
+            focus = self._anchor_phrase_english(anchors)
+            person_poss = f"{anchors['person']}'s" if anchors["person"] else "their"
+            candidates = [
+                (
+                    f"Your memory of {focus} carries such warmth and tenderness. "
+                    "What sights, sounds, or familiar scents from that home still come back to you today?"
+                ),
+                (
+                    f"Hearing about {focus} brings that whole scene to life. "
+                    f"What habit, story, or piece of {person_poss} wisdom do you still cherish in your family?"
+                ),
+                (
+                    f"Those days around {focus} clearly hold a precious place in your heart. "
+                    "Who else was usually around you then, and what made ordinary evenings feel special?"
+                ),
+                (
+                    f"There is so much quiet joy in remembering {focus}. "
+                    "Is there one small story from that time that always brings a smile when you think of it?"
+                ),
+            ]
+        else:
+            focus = self._anchor_phrase_english(anchors)
+            candidates = [
+                (
+                    f"Thank you for sharing those clear details about {focus} in your life story. "
+                    "What was your daily routine like during that chapter, and what moment stands out most?"
+                ),
+                (
+                    f"That memory of {focus} adds an important thread to your family story. "
+                    "Who were the people around you most during those years?"
+                ),
+                (
+                    f"Hearing about {focus} helps paint a vivid picture of that time. "
+                    "What was the atmosphere like around your home, and what mattered most to you then?"
+                ),
+            ]
+        return _pick_non_repeating(
+            candidates,
+            prior_assistant_texts,
+            session_turn_count=turn_count,
+        )
+
     def _prepare_local_turn_reply_sync(
         self,
         *,
@@ -797,14 +1076,29 @@ class LiveSessionService:
 
         if not clean_user and audio_id is not None:
             # INV-8: Never fabricate transcripts for local audio-only turns
+            prior_assistant_texts = [
+                t.text for t in prior_turns if t.role == "assistant"
+            ]
             assistant_text = self._local_engine.compose_audio_only_reply(
                 requested_lang=requested_lang,
-                prior_assistant_texts=[t.text for t in prior_turns if t.role == "assistant"],
+                prior_assistant_texts=prior_assistant_texts,
                 session_turn_count=len(prior_turns),
             )
+            if (
+                requested_lang == "english"
+                and self.language.resolve_adaptive_language(assistant_text, "english")
+                != "english"
+            ):
+                assistant_text = self._compose_english_audio_only_reply(
+                    prior_assistant_texts=prior_assistant_texts,
+                    session_turn_count=len(prior_turns),
+                )
             assistant_affect: AffectTag = "neutral_detail"
+            tts_lang_hint: LanguageMode = requested_lang
         else:
-            user_script_mode = self.language.detect_script_mode(clean_user, requested_lang)
+            adaptive_lang = self.language.resolve_adaptive_language(
+                clean_user, requested_lang
+            )
             user_affect = self.language.classify_affect(clean_user)
             all_memories = self.memory.list_memories(profile_id)
             preview_memories = self.memory.preview_turn_memories(
@@ -812,7 +1106,7 @@ class LiveSessionService:
             )
             assistant_text = self._local_engine.compose_reply(
                 user_text=clean_user,
-                user_script_mode=user_script_mode,
+                user_script_mode=adaptive_lang,
                 requested_lang=requested_lang,
                 affect_tag=user_affect,
                 extracted_memories=preview_memories,
@@ -820,9 +1114,28 @@ class LiveSessionService:
                 prior_turns=prior_turns,
                 session=session,
             )
+            if (
+                adaptive_lang == "english"
+                and self.language.resolve_adaptive_language(assistant_text, "english")
+                != "english"
+            ):
+                assistant_text = self._compose_english_live_reply(
+                    user_text=clean_user,
+                    affect_tag=user_affect,
+                    extracted_memories=preview_memories,
+                    all_memories=all_memories,
+                    prior_turns=prior_turns,
+                )
             assistant_affect = user_affect
+            tts_lang_hint = (
+                adaptive_lang
+                if adaptive_lang in ("hindi", "hinglish", "english")
+                else requested_lang
+            )
 
-        assistant_script = self.language.detect_script_mode(assistant_text, requested_lang)
+        assistant_script = self.language.resolve_adaptive_language(
+            assistant_text, tts_lang_hint
+        )
         tts_hints = self.language.build_tts_hints(
             assistant_text, assistant_script, assistant_affect
         )
@@ -849,6 +1162,54 @@ class LiveSessionService:
             turns=detail.turns,
         )
 
+    def _update_session_language_sync(
+        self,
+        *,
+        session_id: str,
+        profile_id: str,
+        language_mode: LanguageMode,
+    ) -> str:
+        """Persist sessions.language_mode in SQLite and rebuild system instructions."""
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        lock_registry = getattr(self.biographer, "lock_registry", None)
+        lock_ctx = (
+            lock_registry.acquire(session_id)
+            if lock_registry is not None
+            else suppress()
+        )
+        with lock_ctx:
+            with closing(get_connection(self.config.db_path)) as conn:
+                with begin_immediate(conn):
+                    row = conn.execute(
+                        "SELECT status FROM sessions WHERE id = ? AND profile_id = ?",
+                        (session_id, profile_id),
+                    ).fetchone()
+                    if row is None:
+                        raise BiographerAppError(
+                            404,
+                            "SESSION_NOT_FOUND",
+                            f"Session '{session_id}' was not found.",
+                        )
+                    if row["status"] == "completed":
+                        raise BiographerAppError(
+                            409,
+                            "SESSION_COMPLETED",
+                            f"Session '{session_id}' is already completed.",
+                        )
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET language_mode = ?, updated_at = ?
+                        WHERE id = ? AND profile_id = ?
+                        """,
+                        (language_mode, now, session_id, profile_id),
+                    )
+        return self._refresh_system_instructions_sync(
+            session_id=session_id,
+            profile_id=profile_id,
+            language_mode=language_mode,
+        )
+
     async def _commit_turn_safe(
         self,
         runtime: _LiveSessionRuntime,
@@ -858,11 +1219,13 @@ class LiveSessionService:
         transcript_status: TranscriptStatus,
         assistant_text: str,
         assistant_interrupted: bool,
+        language_mode: LanguageMode | None = None,
     ) -> bool:
         clean_assistant = self.language.normalize_nfc(assistant_text).strip()
         if not clean_assistant:
             return False
 
+        effective_lang = language_mode or runtime.language_mode or "hinglish"
         async with runtime.commit_lock:
             await runtime.flush_logs(timeout=2.0)
             try:
@@ -875,7 +1238,7 @@ class LiveSessionService:
                     transcript_status=transcript_status,
                     assistant_text=clean_assistant,
                     assistant_interrupted=assistant_interrupted,
-                    language_mode=runtime.language_mode,
+                    language_mode=effective_lang,
                     provider=runtime.provider,
                     model=runtime.model,
                 )
@@ -1025,6 +1388,7 @@ class LiveSessionService:
                     transcript_status=spec.transcript_status,
                     assistant_text=spec.assistant_text,
                     assistant_interrupted=False,
+                    language_mode=spec.language_mode,
                 )
 
             if not runtime.has_tts_voices:
@@ -1214,6 +1578,7 @@ class LiveSessionService:
                     transcript_status=spec.transcript_status,
                     assistant_text=spec.assistant_text,
                     assistant_interrupted=True,
+                    language_mode=spec.language_mode,
                 )
 
         # Also handle active or client-referenced cloud response cancellation
@@ -1964,6 +2329,120 @@ class LiveSessionService:
                 runtime=runtime,
             )
 
+    async def _sync_runtime_language_mode(
+        self,
+        runtime: _LiveSessionRuntime,
+        language_mode: LanguageMode,
+        *,
+        emit_configured: bool,
+        log_event: bool,
+    ) -> bool:
+        """Update runtime.language_mode, SQLite sessions.language_mode, system instructions, and cloud adapters."""
+        if runtime.disconnected:
+            return False
+        if runtime.session_status == "completed":
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code="SESSION_COMPLETED",
+                    message="This conversation is already completed — please start a new session to continue (SESSION_COMPLETED).",
+                ),
+                runtime=runtime,
+            )
+            return False
+
+        runtime.language_mode = language_mode
+        try:
+            refreshed_instructions = await asyncio.to_thread(
+                self._update_session_language_sync,
+                session_id=runtime.session_id,
+                profile_id=runtime.profile_id,
+                language_mode=language_mode,
+            )
+        except BiographerAppError as exc:
+            if exc.code == "SESSION_COMPLETED":
+                runtime.session_status = "completed"
+            await self._send_json(
+                runtime.websocket,
+                build_error_event(
+                    code=exc.code,
+                    message=redact_secrets(exc.message, runtime.extra_secrets),
+                ),
+                runtime=runtime,
+            )
+            return False
+
+        runtime.system_instructions = refreshed_instructions
+
+        if log_event:
+            self._enqueue_ws_log(
+                runtime,
+                speaker="system",
+                source="live_ws",
+                event_type="ws.session_config",
+                is_final=True,
+                language=language_mode,
+                raw_text=f"language_mode={language_mode}",
+                metadata={
+                    "channel": "live_ws",
+                    "provider": runtime.provider,
+                    "language_mode": language_mode,
+                },
+            )
+
+        if (
+            runtime.session_status != "completed"
+            and runtime.adapter is not None
+            and runtime.upstream_conn is not None
+        ):
+            try:
+                if isinstance(runtime.adapter, OpenAIRealtimeAdapter):
+                    await runtime.adapter.update_instructions(
+                        runtime.upstream_conn, refreshed_instructions
+                    )
+                elif isinstance(runtime.adapter, GeminiLiveAdapter):
+                    priming_note = redact_secrets(
+                        (
+                            f"[Language preference updated to '{language_mode}'. "
+                            f"Follow these updated instructions immediately:\n{refreshed_instructions}]"
+                        ),
+                        runtime.extra_secrets,
+                    )
+                    await runtime.adapter.send_text(
+                        runtime.upstream_conn,
+                        priming_note,
+                        turn_complete=False,
+                    )
+            except Exception as exc:
+                safe_msg = redact_secrets(
+                    f"Could not sync updated language to live provider ({exc}). Local session settings remain updated.",
+                    runtime.extra_secrets,
+                )
+                logger.warning("Upstream language sync warning: %s", safe_msg)
+
+        if emit_configured and not runtime.disconnected:
+            await self._send_json(
+                runtime.websocket,
+                {
+                    "type": "session.configured",
+                    "session_id": runtime.session_id,
+                    "language_mode": runtime.language_mode,
+                    "provider": runtime.provider,
+                },
+                runtime=runtime,
+            )
+        return True
+
+    async def _handle_client_session_config(
+        self, runtime: _LiveSessionRuntime, payload: LiveSessionConfigPayload
+    ) -> None:
+        await self._sync_runtime_language_mode(
+            runtime,
+            payload.language_mode,
+            emit_configured=True,
+            log_event=True,
+        )
+
     async def _handle_client_text_input(
         self, runtime: _LiveSessionRuntime, payload: LiveTextInputPayload
     ) -> None:
@@ -1985,8 +2464,18 @@ class LiveSessionService:
         if not clean_text:
             return
 
-        if payload.language_mode is not None:
-            runtime.language_mode = payload.language_mode
+        effective_mode: LanguageMode = payload.language_mode or runtime.language_mode or "hinglish"
+        if payload.language_mode is not None and payload.language_mode != runtime.language_mode:
+            synced = await self._sync_runtime_language_mode(
+                runtime,
+                effective_mode,
+                emit_configured=False,
+                log_event=True,
+            )
+            if not synced:
+                return
+        else:
+            runtime.language_mode = effective_mode
 
         self._enqueue_ws_log(
             runtime,
@@ -1994,7 +2483,7 @@ class LiveSessionService:
             source="live_ws",
             event_type="ws.text_input",
             is_final=True,
-            language=runtime.language_mode,
+            language=effective_mode,
             raw_text=clean_text,
             metadata={"channel": "live_ws", "provider": runtime.provider},
         )
@@ -2019,7 +2508,7 @@ class LiveSessionService:
                     profile_id=runtime.profile_id,
                     user_text=clean_text,
                     audio_id=None,
-                    requested_lang=runtime.language_mode,
+                    requested_lang=effective_mode,
                 )
             except BiographerAppError as exc:
                 if exc.code == "SESSION_PAUSED":
@@ -2106,6 +2595,19 @@ class LiveSessionService:
             )
             return
 
+        effective_mode: LanguageMode = payload.language_mode or runtime.language_mode or "hinglish"
+        if payload.language_mode is not None and payload.language_mode != runtime.language_mode:
+            synced = await self._sync_runtime_language_mode(
+                runtime,
+                effective_mode,
+                emit_configured=False,
+                log_event=True,
+            )
+            if not synced:
+                return
+        else:
+            runtime.language_mode = effective_mode
+
         pcm_bytes = bytes(runtime.pcm_buffer)
         runtime.pcm_buffer.clear()
 
@@ -2142,7 +2644,7 @@ class LiveSessionService:
                     source="live_ws",
                     event_type="ws.input_commit",
                     is_final=True,
-                    language=runtime.language_mode,
+                    language=effective_mode,
                     raw_text=user_text,
                     audio_id=None,
                     metadata={
@@ -2194,7 +2696,7 @@ class LiveSessionService:
                         source="live_ws",
                         event_type="ws.input_commit",
                         is_final=True,
-                        language=runtime.language_mode,
+                        language=effective_mode,
                         raw_text=user_text,
                         audio_id=audio_id,
                         metadata={
@@ -2217,7 +2719,7 @@ class LiveSessionService:
                         source="live_ws",
                         event_type="ws.input_commit",
                         is_final=True,
-                        language=runtime.language_mode,
+                        language=effective_mode,
                         raw_text="",
                         audio_id=audio_id,
                         metadata={
@@ -2245,7 +2747,7 @@ class LiveSessionService:
                     profile_id=runtime.profile_id,
                     user_text=user_text,
                     audio_id=audio_id,
-                    requested_lang=runtime.language_mode,
+                    requested_lang=effective_mode,
                 )
             except BiographerAppError as exc:
                 if exc.code == "SESSION_PAUSED":
@@ -2287,7 +2789,7 @@ class LiveSessionService:
             source=runtime.provider,
             event_type="ws.input_commit",
             is_final=True,
-            language=runtime.language_mode,
+            language=effective_mode,
             raw_text=user_text,
             audio_id=None,
             metadata={
@@ -2448,7 +2950,7 @@ class LiveSessionService:
             if recap_turn is not None
             else self.language.build_tts_hints(
                 recap_text,
-                self.language.detect_script_mode(recap_text, runtime.language_mode),
+                self.language.resolve_adaptive_language(recap_text, runtime.language_mode),
                 resume_out.thread_snapshot.get("paused_affect", "neutral_detail"),
             )
         )
@@ -2646,7 +3148,7 @@ class LiveSessionService:
             start.language_mode
             or session.language_mode
             or profile.preferred_language
-            or "auto"
+            or "hinglish"
         )
 
         clean_start_model = (
@@ -2878,7 +3380,7 @@ class LiveSessionService:
                     if recap_turn is not None
                     else self.language.build_tts_hints(
                         recap_text,
-                        self.language.detect_script_mode(recap_text, resolved_lang),
+                        self.language.resolve_adaptive_language(recap_text, resolved_lang),
                         resumed_on_start.thread_snapshot.get(
                             "paused_affect", "neutral_detail"
                         ),
@@ -2946,7 +3448,7 @@ class LiveSessionService:
                     text=resume_out.resume_prompt,
                     tts_hints=self.language.build_tts_hints(
                         resume_out.resume_prompt,
-                        self.language.detect_script_mode(
+                        self.language.resolve_adaptive_language(
                             resume_out.resume_prompt, resolved_lang
                         ),
                         recap_affect,
@@ -3081,6 +3583,8 @@ class LiveSessionService:
                                 raw_text=clean_cap,
                                 metadata={"channel": "live_ws"},
                             )
+                    elif isinstance(ev, LiveSessionConfigPayload):
+                        await self._handle_client_session_config(runtime, ev)
                     elif isinstance(ev, LiveTextInputPayload):
                         await self._handle_client_text_input(runtime, ev)
                     elif isinstance(ev, LiveInputCommitPayload):
