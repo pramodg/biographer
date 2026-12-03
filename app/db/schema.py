@@ -19,7 +19,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS profiles (
         id TEXT PRIMARY KEY,
         display_name TEXT NOT NULL,
-        preferred_language TEXT NOT NULL DEFAULT 'auto',
+        preferred_language TEXT NOT NULL DEFAULT 'hinglish',
         bio_note TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -58,7 +58,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
         session_number INTEGER NOT NULL,
         title TEXT NOT NULL,
-        language_mode TEXT NOT NULL DEFAULT 'auto',
+        language_mode TEXT NOT NULL DEFAULT 'hinglish',
         session_goal TEXT NOT NULL DEFAULT '',
         opening_hook TEXT NOT NULL DEFAULT '',
         target_thread_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -211,7 +211,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         source TEXT NOT NULL,
         event_type TEXT NOT NULL,
         is_final INTEGER NOT NULL DEFAULT 1,
-        language TEXT NOT NULL DEFAULT 'auto',
+        language TEXT NOT NULL DEFAULT 'hinglish',
         raw_text TEXT NOT NULL DEFAULT '',
         audio_id TEXT REFERENCES audio_assets(id) ON DELETE SET NULL,
         turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,

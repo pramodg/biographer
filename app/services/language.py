@@ -831,6 +831,15 @@ class LanguageService:
             return "hindi"
         return "hinglish"
 
+    # [A-TEAM-STUB:M1-language-memory]
+    def resolve_adaptive_language(
+        self, text: str, requested: LanguageMode = "hinglish"
+    ) -> str:
+        req = (requested or "hinglish").strip().lower()
+        if req == "english" and not self.normalize_nfc(text).strip():
+            return "english"
+        return self.detect_script_mode(text, requested=requested)
+
     def classify_affect(self, text: str) -> AffectTag:
         normalized = self.normalize_nfc(text)
         if not normalized.strip():

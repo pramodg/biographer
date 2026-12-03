@@ -49,6 +49,12 @@ class LiveUserTranscriptPayload(BaseModel):
 class LiveInputCommitPayload(BaseModel):
     type: Literal["input.commit"]
     transcript_hint: str | None = Field(default=None, max_length=10000)
+    language_mode: LanguageMode | None = None
+
+
+class LiveSessionConfigPayload(BaseModel):
+    type: Literal["session.config"]
+    language_mode: LanguageMode
 
 
 class LiveBargeInPayload(BaseModel):
@@ -78,6 +84,7 @@ class LivePingPayload(BaseModel):
 
 LiveClientEvent = Annotated[
     LiveSessionStartPayload
+    | LiveSessionConfigPayload
     | LiveTextInputPayload
     | LiveUserTranscriptPayload
     | LiveInputCommitPayload

@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-LanguageMode = Literal["auto", "hinglish", "hindi"]
+LanguageMode = Literal["hinglish", "hindi", "english", "auto"]
 ProviderName = Literal["local", "gemini", "openai", "anthropic"]
 AffectTag = Literal[
     "nostalgia_warm",
@@ -70,7 +70,7 @@ class HealthResponse(BaseModel):
 
 class ProfileCreate(BaseModel):
     display_name: str = Field(..., min_length=1, max_length=120)
-    preferred_language: LanguageMode = "auto"
+    preferred_language: LanguageMode = "hinglish"
     bio_note: str = Field(default="", max_length=1000)
 
 
@@ -111,7 +111,7 @@ class SettingsOut(BaseModel):
     model: str | None = None
     configured: bool
     key_hint: str | None = None
-    preferred_language: LanguageMode = "auto"
+    preferred_language: LanguageMode = "hinglish"
     interaction_mode: InteractionMode = "live_audio"
     live_model: str | None = None
     live_voice: str | None = None
@@ -450,7 +450,7 @@ class TranscriptLogOut(BaseModel):
     source: str
     event_type: str
     is_final: bool = True
-    language: str = "auto"
+    language: str = "hinglish"
     raw_text: str = ""
     audio_id: str | None = None
     turn_id: str | None = None
