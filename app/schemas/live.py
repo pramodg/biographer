@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, model_validator
 
 from app.schemas.api import InteractionMode, LanguageMode, ProviderName
 
@@ -54,7 +54,16 @@ class LiveInputCommitPayload(BaseModel):
 
 class LiveSessionConfigPayload(BaseModel):
     type: Literal["session.config"]
-    language_mode: LanguageMode
+    language_mode: LanguageMode | None = None
+    has_tts_voices: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_at_least_one_field(self) -> LiveSessionConfigPayload:
+        if self.language_mode is None and self.has_tts_voices is None:
+            raise ValueError(
+                "At least one of language_mode or has_tts_voices must be provided"
+            )
+        return self
 
 
 class LiveBargeInPayload(BaseModel):

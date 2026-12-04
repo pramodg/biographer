@@ -177,6 +177,7 @@ class SessionGoalPlanOut(BaseModel):
     target_thread_ids: list[str] = Field(default_factory=list)
     adaptive_suggestions: list[str] = Field(default_factory=list)
     skipped_deferred_count: int = 0
+    unexplored_eras: list[LifeEra] = Field(default_factory=list)
 
 
 class SessionCreate(BaseModel):
