@@ -140,23 +140,114 @@ function splitTtsChunks(text, maxChars = MAX_TTS_CHUNK_CHARS) {
   return chunks;
 }
 
+const NOVELTY_VOICE_NAMES = new Set([
+  "albert",
+  "bad news",
+  "bahh",
+  "bells",
+  "boing",
+  "bubbles",
+  "cellos",
+  "deranged",
+  "good news",
+  "hysterical",
+  "jester",
+  "organ",
+  "superstar",
+  "trinoids",
+  "whisper",
+  "zarvox",
+  "fred",
+  "junior",
+  "kathy",
+  "ralph",
+]);
+
+const NATURAL_VOICE_HINTS = [
+  "google",
+  "natural",
+  "microsoft",
+  "siri",
+  "lekha",
+  "veena",
+  "rishi",
+  "neerja",
+];
+
+const PREFERRED_REGIONAL_LANGS = new Set(["hi-in", "en-in", "en-us"]);
+
+function isNoveltyVoiceName(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  if (!lower) {
+    return false;
+  }
+  for (const novelty of NOVELTY_VOICE_NAMES) {
+    if (lower === novelty || lower.startsWith(`${novelty} (`) || lower.startsWith(`${novelty} `)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNaturalVoiceName(name) {
+  const lower = String(name || "").toLowerCase();
+  if (!lower) {
+    return false;
+  }
+  return NATURAL_VOICE_HINTS.some((hint) => lower.includes(hint));
+}
+
 function pickVoice(voices, targetLang) {
-  const exact = voices.find((v) => v.lang === targetLang);
-  if (exact) {
-    return exact;
+  if (!Array.isArray(voices) || voices.length === 0) {
+    return null;
   }
   const normTarget = String(targetLang || "hi-IN").replace("_", "-").toLowerCase();
   const baseTarget = normTarget.split("-")[0];
-  return (
-    voices.find((v) => v.lang && String(v.lang).replace("_", "-").toLowerCase() === normTarget) ||
-    voices.find(
-      (v) =>
-        v.lang &&
-        String(v.lang).replace("_", "-").toLowerCase().startsWith(`${baseTarget}-`)
-    ) ||
-    voices.find((v) => v.lang && String(v.lang).replace("_", "-").toLowerCase() === baseTarget) ||
-    null
-  );
+
+  let bestVoice = null;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < voices.length; i += 1) {
+    const v = voices[i];
+    if (!v || !v.lang) {
+      continue;
+    }
+    const vLang = String(v.lang).replace("_", "-").toLowerCase();
+    let score = 0;
+
+    if (v.lang === targetLang || vLang === normTarget) {
+      score += 1000;
+    } else if (vLang.startsWith(`${baseTarget}-`)) {
+      score += 600;
+      if (PREFERRED_REGIONAL_LANGS.has(vLang)) {
+        score += 100;
+      }
+    } else if (vLang === baseTarget) {
+      score += 300;
+    } else {
+      continue;
+    }
+
+    if (v.localService === true) {
+      score += 80;
+    }
+    if (isNaturalVoiceName(v.name)) {
+      score += 120;
+    }
+    if (isNoveltyVoiceName(v.name)) {
+      score -= 500;
+    }
+    if (v.default === true) {
+      score += 10;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestVoice = v;
+    }
+  }
+
+  return bestVoice;
 }
 
 export function createAudioController() {
@@ -453,6 +544,35 @@ export function createAudioController() {
     };
   }
 
+  function clearQueueTimers(queue) {
+    if (!queue) {
+      return;
+    }
+    if (queue.nudgeTimerId !== null && queue.nudgeTimerId !== undefined) {
+      clearTimeout(queue.nudgeTimerId);
+      queue.nudgeTimerId = null;
+    }
+    if (queue.stallTimerId !== null && queue.stallTimerId !== undefined) {
+      clearTimeout(queue.stallTimerId);
+      queue.stallTimerId = null;
+    }
+  }
+
+  function primeSpeechSynthesis() {
+    const voices = refreshVoices();
+    if (
+      typeof window.speechSynthesis !== "undefined" &&
+      typeof window.speechSynthesis.resume === "function"
+    ) {
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // Ignore speechSynthesis resume errors
+      }
+    }
+    return voices.length > 0;
+  }
+
   function cancelActiveSpeech({ notifyCancel = true } = {}) {
     speechEpoch += 1;
     const prev = activeQueue;
@@ -460,6 +580,7 @@ export function createAudioController() {
     if (prev) {
       prev.finished = true;
       prev.activeUtterance = null;
+      clearQueueTimers(prev);
     }
     if (
       typeof window.speechSynthesis !== "undefined" &&
@@ -585,6 +706,8 @@ export function createAudioController() {
       callbacks: safeCallbacks,
       finished: false,
       activeUtterance: null,
+      nudgeTimerId: null,
+      stallTimerId: null,
     };
     activeQueue = queue;
 
@@ -593,25 +716,30 @@ export function createAudioController() {
         return false;
       }
       if (queue.itemIdx >= queue.items.length) {
+        clearQueueTimers(queue);
         queue.finished = true;
         queue.activeUtterance = null;
         if (activeQueue === queue) {
           activeQueue = null;
         }
-        try {
-          queue.callbacks.onComplete?.();
-        } catch {
-          // Ignore callback errors
+        if (queue.epoch === speechEpoch) {
+          try {
+            queue.callbacks.onComplete?.();
+          } catch {
+            // Ignore callback errors
+          }
         }
         return true;
       }
 
       const item = queue.items[queue.itemIdx];
       if (queue.chunkIdx === 0) {
-        try {
-          queue.callbacks.onSegmentStart?.(item.index);
-        } catch {
-          // Ignore callback errors
+        if (queue.epoch === speechEpoch) {
+          try {
+            queue.callbacks.onSegmentStart?.(item.index);
+          } catch {
+            // Ignore callback errors
+          }
         }
         if (queue.finished || queue.epoch !== speechEpoch || activeQueue !== queue) {
           return false;
@@ -639,8 +767,62 @@ export function createAudioController() {
       }
 
       queue.activeUtterance = utterance;
+      clearQueueTimers(queue);
+
+      const chunkTimeoutMs = Math.max(8000, [...chunkText].length * 180);
+      const nudgeDelayMs = Math.floor(chunkTimeoutMs / 2);
+
+      queue.nudgeTimerId = setTimeout(() => {
+        queue.nudgeTimerId = null;
+        if (queue.finished || queue.epoch !== speechEpoch || activeQueue !== queue) {
+          return;
+        }
+        if (
+          typeof window.speechSynthesis !== "undefined" &&
+          typeof window.speechSynthesis.resume === "function"
+        ) {
+          try {
+            window.speechSynthesis.resume();
+          } catch {
+            // Ignore speechSynthesis resume errors
+          }
+        }
+      }, nudgeDelayMs);
+
+      queue.stallTimerId = setTimeout(() => {
+        clearQueueTimers(queue);
+        if (queue.finished || queue.epoch !== speechEpoch || activeQueue !== queue) {
+          return;
+        }
+        queue.finished = true;
+        queue.activeUtterance = null;
+        if (activeQueue === queue) {
+          activeQueue = null;
+        }
+        if (
+          typeof window.speechSynthesis !== "undefined" &&
+          typeof window.speechSynthesis.cancel === "function"
+        ) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch {
+            // Ignore speechSynthesis cancel errors
+          }
+        }
+        if (queue.epoch === speechEpoch) {
+          try {
+            queue.callbacks.onError?.({
+              reason: "tts_stall",
+              message: "Speech synthesis chunk stalled.",
+            });
+          } catch {
+            // Ignore callback errors
+          }
+        }
+      }, chunkTimeoutMs);
 
       utterance.onend = () => {
+        clearQueueTimers(queue);
         if (queue.finished || queue.epoch !== speechEpoch || activeQueue !== queue) {
           return;
         }
@@ -654,6 +836,7 @@ export function createAudioController() {
       };
 
       utterance.onerror = (evt) => {
+        clearQueueTimers(queue);
         if (queue.finished || queue.epoch !== speechEpoch || activeQueue !== queue) {
           return;
         }
@@ -664,12 +847,14 @@ export function createAudioController() {
         }
         const errCode = evt && evt.error ? String(evt.error) : "";
         if (errCode === "canceled" || errCode === "interrupted") {
-          try {
-            queue.callbacks.onCancel?.();
-          } catch {
-            // Ignore callback errors
+          if (queue.epoch === speechEpoch) {
+            try {
+              queue.callbacks.onCancel?.();
+            } catch {
+              // Ignore callback errors
+            }
           }
-        } else {
+        } else if (queue.epoch === speechEpoch) {
           try {
             queue.callbacks.onError?.(evt || { reason: "speech_synthesis_error" });
           } catch {
@@ -682,15 +867,18 @@ export function createAudioController() {
         window.speechSynthesis.speak(utterance);
         return true;
       } catch (err) {
+        clearQueueTimers(queue);
         queue.finished = true;
         queue.activeUtterance = null;
         if (activeQueue === queue) {
           activeQueue = null;
         }
-        try {
-          queue.callbacks.onError?.(err);
-        } catch {
-          // Ignore callback errors
+        if (queue.epoch === speechEpoch) {
+          try {
+            queue.callbacks.onError?.(err);
+          } catch {
+            // Ignore callback errors
+          }
         }
         return false;
       }
@@ -732,6 +920,8 @@ export function createAudioController() {
     stopRecording,
     abortRecording,
     stopAllAudio,
+    cancelActiveSpeech,
+    primeSpeechSynthesis,
     speakText,
     speakQueue,
     hasVoicesReady,

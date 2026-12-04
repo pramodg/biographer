@@ -481,6 +481,11 @@ export function createLiveSessionClient(options = {}) {
   let currentServerResponseId = null;
   let serverSpeaking = false;
   let openingExpectsPlayback = false;
+  let ttsPlaybackActive = false;
+  let ttsEpoch = 0;
+  let ttsStallTimerId = null;
+  let voicesUnsub = null;
+  let lastSentHasTtsVoices = false;
   let isMuted = false;
   let micAvailable = false;
   let bargeInCount = 0;
@@ -534,7 +539,38 @@ export function createLiveSessionClient(options = {}) {
     return false;
   }
 
+  function clearTtsStallTimer() {
+    if (ttsStallTimerId !== null) {
+      clearTimeout(ttsStallTimerId);
+      ttsStallTimerId = null;
+    }
+  }
+
+  function cleanupVoicesListener() {
+    if (typeof voicesUnsub === "function") {
+      const unsub = voicesUnsub;
+      voicesUnsub = null;
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe errors
+      }
+    }
+  }
+
   function cancelSpeechSynthesis() {
+    ttsEpoch += 1;
+    clearTtsStallTimer();
+    ttsPlaybackActive = false;
+    lastPlaybackActiveAt = performance.now();
+    if (audioController && typeof audioController.cancelActiveSpeech === "function") {
+      try {
+        audioController.cancelActiveSpeech({ notifyCancel: true });
+      } catch {
+        // Ignore TTS cancel errors
+      }
+      return;
+    }
     if (
       typeof window.speechSynthesis !== "undefined" &&
       typeof window.speechSynthesis.cancel === "function"
@@ -567,32 +603,191 @@ export function createLiveSessionClient(options = {}) {
     return getSpeechLangForMode(activeLanguageMode || "hinglish");
   }
 
+  function finishTtsPlayback(myTtsEpoch, myConnEpoch) {
+    if (myTtsEpoch !== ttsEpoch || myConnEpoch !== connectionEpoch) {
+      return;
+    }
+    clearTtsStallTimer();
+    ttsPlaybackActive = false;
+    lastPlaybackActiveAt = performance.now();
+    if (
+      !serverSpeaking &&
+      !(pcmPlayer && pcmPlayer.isActivelyPlaying) &&
+      clientState !== "paused" &&
+      clientState !== "idle" &&
+      clientState !== "user_speaking" &&
+      clientState !== "listening"
+    ) {
+      clientState = "listening";
+      options.onStateChange?.({ type: "live.state", state: "listening" });
+    }
+  }
+
+  function splitFallbackTtsChunks(text, maxChars = 160) {
+    const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+    if (!cleaned) {
+      return [];
+    }
+    if ([...cleaned].length <= maxChars) {
+      return [cleaned];
+    }
+    const sentences = cleaned.match(/[^।॥.!?;\n]+[।॥.!?;\n]*/g) || [cleaned];
+    const chunks = [];
+    let current = "";
+    for (const rawSentence of sentences) {
+      const sentence = rawSentence.trim();
+      if (!sentence) {
+        continue;
+      }
+      const candidate = current ? `${current} ${sentence}` : sentence;
+      if ([...candidate].length <= maxChars) {
+        current = candidate;
+      } else {
+        if (current) {
+          chunks.push(current);
+          current = "";
+        }
+        if ([...sentence].length <= maxChars) {
+          current = sentence;
+        } else {
+          const cps = [...sentence];
+          for (let i = 0; i < cps.length; i += maxChars) {
+            const part = cps.slice(i, i + maxChars).join("").trim();
+            if (part) {
+              chunks.push(part);
+            }
+          }
+        }
+      }
+    }
+    if (current) {
+      chunks.push(current);
+    }
+    return chunks;
+  }
+
   function speakFallbackText(text, hints = {}) {
     if (!text || !hasVoicesReady()) {
+      ttsEpoch += 1;
+      clearTtsStallTimer();
+      ttsPlaybackActive = false;
       return false;
     }
+    const strText = String(text);
     const targetLang = (hints && hints.lang ? String(hints.lang) : null) || resolveSpeechLang();
-    if (audioController && typeof audioController.speakText === "function") {
-      return audioController.speakText(text, { ...hints, lang: targetLang });
+
+    cancelSpeechSynthesis();
+    ttsEpoch += 1;
+    const myTtsEpoch = ttsEpoch;
+    const myConnEpoch = connectionEpoch;
+    ttsPlaybackActive = true;
+    lastPlaybackActiveAt = performance.now();
+
+    const outerTimeoutMs = Math.max(15000, [...strText].length * 220);
+    ttsStallTimerId = setTimeout(() => {
+      if (myTtsEpoch !== ttsEpoch || myConnEpoch !== connectionEpoch) {
+        return;
+      }
+      ttsStallTimerId = null;
+      if (audioController && typeof audioController.cancelActiveSpeech === "function") {
+        try {
+          audioController.cancelActiveSpeech({ notifyCancel: false });
+        } catch {
+          // Ignore cancel errors
+        }
+      } else if (
+        typeof window.speechSynthesis !== "undefined" &&
+        typeof window.speechSynthesis.cancel === "function"
+      ) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore cancel errors
+        }
+      }
+      finishTtsPlayback(myTtsEpoch, myConnEpoch);
+    }, outerTimeoutMs);
+
+    if (audioController && typeof audioController.speakQueue === "function") {
+      const started = audioController.speakQueue(
+        [{ text: strText, lang: targetLang }],
+        { ...hints, lang: targetLang },
+        {
+          onComplete: () => finishTtsPlayback(myTtsEpoch, myConnEpoch),
+          onError: () => finishTtsPlayback(myTtsEpoch, myConnEpoch),
+          onCancel: () => finishTtsPlayback(myTtsEpoch, myConnEpoch),
+        }
+      );
+      if (!started) {
+        if (myTtsEpoch === ttsEpoch) {
+          clearTtsStallTimer();
+          ttsPlaybackActive = false;
+        }
+        return false;
+      }
+      return true;
     }
-    if (typeof window.SpeechSynthesisUtterance === "undefined") {
+
+    if (
+      typeof window.speechSynthesis === "undefined" ||
+      typeof window.speechSynthesis.speak !== "function" ||
+      typeof window.SpeechSynthesisUtterance === "undefined"
+    ) {
+      clearTtsStallTimer();
+      ttsPlaybackActive = false;
       return false;
     }
-    try {
-      cancelSpeechSynthesis();
-      const utterance = new SpeechSynthesisUtterance(String(text));
+
+    const chunks = splitFallbackTtsChunks(strText);
+    if (chunks.length === 0) {
+      clearTtsStallTimer();
+      ttsPlaybackActive = false;
+      return false;
+    }
+
+    let chunkIdx = 0;
+    const speakNextFallbackChunk = () => {
+      if (myTtsEpoch !== ttsEpoch || myConnEpoch !== connectionEpoch) {
+        return false;
+      }
+      if (chunkIdx >= chunks.length) {
+        finishTtsPlayback(myTtsEpoch, myConnEpoch);
+        return true;
+      }
+      const utterance = new SpeechSynthesisUtterance(chunks[chunkIdx]);
       utterance.lang = targetLang;
-      if (hints && typeof hints.rate === "number") {
+      if (hints && typeof hints.rate === "number" && Number.isFinite(hints.rate)) {
         utterance.rate = hints.rate;
       }
-      if (hints && typeof hints.pitch === "number") {
+      if (hints && typeof hints.pitch === "number" && Number.isFinite(hints.pitch)) {
         utterance.pitch = hints.pitch;
       }
-      window.speechSynthesis.speak(utterance);
-      return true;
-    } catch {
-      return false;
+      utterance.onend = () => {
+        if (myTtsEpoch !== ttsEpoch || myConnEpoch !== connectionEpoch) {
+          return;
+        }
+        chunkIdx += 1;
+        speakNextFallbackChunk();
+      };
+      utterance.onerror = () => {
+        finishTtsPlayback(myTtsEpoch, myConnEpoch);
+      };
+      try {
+        window.speechSynthesis.speak(utterance);
+        return true;
+      } catch {
+        clearTtsStallTimer();
+        ttsPlaybackActive = false;
+        return false;
+      }
+    };
+
+    const started = speakNextFallbackChunk();
+    if (!started && myTtsEpoch === ttsEpoch) {
+      clearTtsStallTimer();
+      ttsPlaybackActive = false;
     }
+    return started;
   }
 
   function resetVadCounters() {
@@ -652,6 +847,7 @@ export function createLiveSessionClient(options = {}) {
   }
 
   function unlockAudio() {
+    audioController?.primeSpeechSynthesis?.();
     const ctx = ensureAudioContext();
     if (!ctx) {
       return { state: "unavailable", unlocked: false };
@@ -704,7 +900,6 @@ export function createLiveSessionClient(options = {}) {
     }
     cancelSpeechSynthesis();
     serverSpeaking = false;
-    lastPlaybackActiveAt = 0;
     currentServerResponseId = null;
     bargeInCount += 1;
 
@@ -716,7 +911,7 @@ export function createLiveSessionClient(options = {}) {
       payload.response_id = activeRid;
     }
     sendJson(payload);
-    if (clientState === "assistant_speaking") {
+    if (clientState === "assistant_speaking" || clientState === "greeting_and_chatting") {
       clientState = "listening";
       options.onStateChange?.({ type: "live.state", state: "listening" });
     }
@@ -742,8 +937,9 @@ export function createLiveSessionClient(options = {}) {
       return false;
     }
     const ttsSpeaking =
-      typeof window.speechSynthesis !== "undefined" &&
-      Boolean(window.speechSynthesis.speaking);
+      ttsPlaybackActive ||
+      (typeof window.speechSynthesis !== "undefined" &&
+        Boolean(window.speechSynthesis.speaking));
     if (
       serverSpeaking ||
       ttsSpeaking ||
@@ -784,8 +980,9 @@ export function createLiveSessionClient(options = {}) {
     const nowMs = performance.now();
 
     const ttsSpeaking =
-      typeof window.speechSynthesis !== "undefined" &&
-      Boolean(window.speechSynthesis.speaking);
+      ttsPlaybackActive ||
+      (typeof window.speechSynthesis !== "undefined" &&
+        Boolean(window.speechSynthesis.speaking));
     const playerPlaying = Boolean(pcmPlayer && pcmPlayer.isActivelyPlaying);
     const isPlaying = playerPlaying || ttsSpeaking || serverSpeaking;
 
@@ -1183,6 +1380,12 @@ export function createLiveSessionClient(options = {}) {
       if (msg.response_id) {
         currentServerResponseId = msg.response_id;
       }
+      if (msg.state === "listening" && ttsPlaybackActive) {
+        openingExpectsPlayback = false;
+        serverSpeaking = false;
+        lastPlaybackActiveAt = performance.now();
+        return;
+      }
       clientState = msg.state || clientState;
       if (msg.state === "assistant_speaking") {
         openingExpectsPlayback = false;
@@ -1196,6 +1399,9 @@ export function createLiveSessionClient(options = {}) {
         openingExpectsPlayback = false;
         serverSpeaking = false;
         lastPlaybackActiveAt = performance.now();
+        if (msg.state === "idle" || msg.state === "paused") {
+          cancelSpeechSynthesis();
+        }
       }
       options.onStateChange?.(msg);
       return;
@@ -1297,6 +1503,8 @@ export function createLiveSessionClient(options = {}) {
 
   function teardown() {
     connectionEpoch += 1;
+    cleanupVoicesListener();
+    lastSentHasTtsVoices = false;
     if (connectTimeoutId !== null) {
       clearTimeout(connectTimeoutId);
       connectTimeoutId = null;
@@ -1468,6 +1676,42 @@ export function createLiveSessionClient(options = {}) {
       ctx && ctx.audioWorklet && typeof AudioWorkletNode !== "undefined"
     );
     const hasVoices = hasVoicesReady();
+    lastSentHasTtsVoices = hasVoices;
+    cleanupVoicesListener();
+    const handleVoicesReady = () => {
+      if (myEpoch !== connectionEpoch) {
+        return;
+      }
+      const readyNow = hasVoicesReady();
+      if (!lastSentHasTtsVoices && readyNow && ws && ws.readyState === WebSocket.OPEN) {
+        lastSentHasTtsVoices = true;
+        options.onVoicesReadyChanged?.(true);
+        sendJson({
+          type: "session.config",
+          has_tts_voices: true,
+        });
+      }
+    };
+    if (audioController && typeof audioController.onVoicesChanged === "function") {
+      voicesUnsub = audioController.onVoicesChanged(handleVoicesReady);
+    } else if (
+      typeof window.speechSynthesis !== "undefined" &&
+      typeof window.speechSynthesis.addEventListener === "function"
+    ) {
+      try {
+        window.speechSynthesis.addEventListener("voiceschanged", handleVoicesReady);
+        voicesUnsub = () => {
+          try {
+            window.speechSynthesis.removeEventListener("voiceschanged", handleVoicesReady);
+          } catch {
+            // Ignore removeEventListener errors
+          }
+        };
+      } catch {
+        voicesUnsub = null;
+      }
+    }
+
     const wsUrl = wsUrlOverride || buildLiveWsUrl(sessionId);
 
     return new Promise((resolve) => {
@@ -1518,13 +1762,18 @@ export function createLiveSessionClient(options = {}) {
           finish({ connected: false, superseded: true, micAvailable });
           return;
         }
+        const currentHasVoices = hasVoicesReady();
+        lastSentHasTtsVoices = currentHasVoices;
+        if (!hasVoices && currentHasVoices) {
+          options.onVoicesReadyChanged?.(true);
+        }
         const startPayload = {
           type: "session.start",
           profile_id: profileId,
           action,
           interaction_mode: interactionMode,
           client_capabilities: {
-            has_tts_voices: hasVoices,
+            has_tts_voices: currentHasVoices,
             supports_audio_worklet: supportsWorklet,
             input_sample_rate: TARGET_INPUT_RATE,
             output_sample_rate: OUTPUT_SAMPLE_RATE,
@@ -1603,6 +1852,8 @@ export function createLiveSessionClient(options = {}) {
         if (ws === socket) {
           ws = null;
         }
+        cleanupVoicesListener();
+        cancelSpeechSynthesis();
         serverSpeaking = false;
         if (!settled) {
           finish({
@@ -1733,6 +1984,7 @@ export function createLiveSessionClient(options = {}) {
       activeResponseId: currentServerResponseId,
       languageMode: explicitLanguageMode || activeLanguageMode || "hinglish",
       speechLang: resolveSpeechLang(),
+      ttsPlaybackActive,
     };
   }
 

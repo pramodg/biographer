@@ -6,18 +6,15 @@ import asyncio
 import base64
 import json
 import logging
-import math
 import struct
-import sys
 import threading
 import uuid
-from array import array
 from collections import deque
 from collections.abc import Callable
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
@@ -38,6 +35,7 @@ from app.schemas.api import (
     BiographerAppError,
     InteractionMode,
     LanguageMode,
+    LifeEra,
     MemoryItemOut,
     ProviderName,
     SessionOut,
@@ -97,6 +95,9 @@ from app.services.live_providers import (
 )
 from app.services.transcript_logs import TranscriptLogService
 
+if TYPE_CHECKING:
+    from app.services.interfaces import StoredSettingsSecret
+
 logger = logging.getLogger("app.services.live_session")
 
 _LOG_FLUSH_SENTINEL = object()
@@ -111,6 +112,22 @@ _LOCAL_OUTPUT_SAMPLE_RATE = 24000
 _LOCAL_MIN_UTTERANCE_MS = 320
 _LOCAL_CHUNK_MS = 120
 _LOCAL_CHUNK_INTERVAL_SEC = 0.06
+_ALL_LIFE_ERAS: tuple[LifeEra, ...] = (
+    "bachpan",
+    "youth",
+    "career",
+    "family",
+    "milestones",
+    "reflections",
+)
+_ENGLISH_ERA_TOPICS: dict[LifeEra, str] = {
+    "bachpan": "your early childhood and family roots",
+    "youth": "your school, college, or early youth years",
+    "career": "your work, career, and daily responsibilities",
+    "family": "family life, marriage, or raising children",
+    "milestones": "major turning points and proud milestones",
+    "reflections": "the life lessons and reflections you hold dearest today",
+}
 
 
 def _build_wav_bytes(
@@ -147,46 +164,17 @@ def _synthesize_warm_pcm24k_chunks(
     affect_tag: AffectTag = "neutral_detail",
     chunk_ms: int = _LOCAL_CHUNK_MS,
 ) -> list[bytes]:
-    """Synthesize >= 800ms of smooth, multi-chunk 24kHz PCM16 audio for zero-key fallback."""
+    """Emit >= 800ms of silent all-zero 24kHz PCM16 timing frames for zero-TTS fallback."""
+    _ = affect_tag
     min_chunks = 8  # 8 * 120ms = 960ms (>= 800ms and >= 4 chunks)
     max_chunks = 12  # up to 1440ms
     estimated_chunks = 8 + min(4, len(text.strip()) // 60)
     num_chunks = max(min_chunks, min(max_chunks, estimated_chunks))
 
     samples_per_chunk = int(_LOCAL_OUTPUT_SAMPLE_RATE * chunk_ms / 1000)
-    total_samples = num_chunks * samples_per_chunk
-    base_freq = 196.0 if affect_tag == "grief_loss" else 220.0
-    fade_samples = min(480, total_samples // 10)  # 20ms smooth edge fade
-
-    pcm = array("h")
-    for idx in range(total_samples):
-        t = idx / _LOCAL_OUTPUT_SAMPLE_RATE
-        # Gentle syllable-like modulation with warm fundamental + soft 2nd harmonic
-        syllable_env = 0.55 + 0.45 * math.sin(2.0 * math.pi * 3.2 * t)
-        edge_env = 1.0
-        if idx < fade_samples:
-            edge_env = idx / fade_samples
-        elif idx >= total_samples - fade_samples:
-            edge_env = (total_samples - 1 - idx) / fade_samples
-        carrier = (
-            0.78 * math.sin(2.0 * math.pi * base_freq * t)
-            + 0.22 * math.sin(2.0 * math.pi * (base_freq * 1.5) * t)
-        )
-        val = int(round(3200.0 * edge_env * syllable_env * carrier))
-        if val < -32768:
-            val = -32768
-        elif val > 32767:
-            val = 32767
-        pcm.append(val)
-
-    if sys.byteorder != "little":
-        pcm.byteswap()
-    raw = pcm.tobytes()
     bytes_per_chunk = samples_per_chunk * 2
-    return [
-        raw[offset : offset + bytes_per_chunk]
-        for offset in range(0, len(raw), bytes_per_chunk)
-    ]
+    zero_chunk = b"\x00" * bytes_per_chunk
+    return [zero_chunk for _ in range(num_chunks)]
 
 
 @dataclass(slots=True)
@@ -599,6 +587,82 @@ class LiveSessionService:
             for alias in mem.aliases
         )
 
+    def _filter_unexplored_eras(
+        self,
+        candidate_eras: list[LifeEra] | None,
+        memories: list[MemoryItemOut],
+        *,
+        chapter_eras: set[LifeEra] | None = None,
+    ) -> list[LifeEra]:
+        """Compute blocked-safe unexplored eras excluding all covered and deferred/resolved/archived eras (INV-6)."""
+        blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+            memories
+        )
+        covered_or_blocked_eras: set[LifeEra] = {
+            m.era for m in memories if m.era in _ALL_LIFE_ERAS
+        }
+        if chapter_eras:
+            covered_or_blocked_eras.update(
+                e for e in chapter_eras if e in _ALL_LIFE_ERAS
+            )
+
+        source: list[LifeEra] = (
+            list(candidate_eras) if candidate_eras is not None else list(_ALL_LIFE_ERAS)
+        )
+        safe: list[LifeEra] = []
+        seen: set[LifeEra] = set()
+        for era in source:
+            if era not in _ALL_LIFE_ERAS or era in seen:
+                continue
+            if era in covered_or_blocked_eras:
+                continue
+            if self._text_mentions_blocked(
+                era, blocked_keys, blocked_exact, blocked_tokens
+            ):
+                continue
+            seen.add(era)
+            safe.append(era)
+        return safe
+
+    def _resolve_unexplored_eras_sync(
+        self,
+        profile_id: str,
+        memories: list[MemoryItemOut],
+    ) -> list[LifeEra]:
+        """Safely resolve unexplored eras via MemoryService.plan_next_session with chapters+memories fallback."""
+        chapter_eras: set[LifeEra] = set()
+        try:
+            with closing(get_connection(self.config.db_path)) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT era FROM chapters WHERE profile_id = ?",
+                    (profile_id,),
+                ).fetchall()
+                for row in rows:
+                    era_val = row["era"]
+                    if era_val in _ALL_LIFE_ERAS:
+                        chapter_eras.add(era_val)
+        except Exception:
+            pass
+
+        plan_unexplored: list[LifeEra] = []
+        plan_fn = getattr(self.memory, "plan_next_session", None)
+        if callable(plan_fn):
+            try:
+                plan = plan_fn(profile_id)
+                raw_eras = getattr(plan, "unexplored_eras", None)
+                if isinstance(raw_eras, list):
+                    plan_unexplored = [e for e in raw_eras if e in _ALL_LIFE_ERAS]
+            except Exception:
+                plan_unexplored = []
+
+        if plan_unexplored:
+            return self._filter_unexplored_eras(
+                plan_unexplored, memories, chapter_eras=chapter_eras
+            )
+        return self._filter_unexplored_eras(
+            None, memories, chapter_eras=chapter_eras
+        )
+
     def _build_live_system_instructions(
         self,
         *,
@@ -606,6 +670,7 @@ class LiveSessionService:
         requested_lang: LanguageMode,
         memories: list[MemoryItemOut],
         turns: list[TurnOut],
+        unexplored_eras: list[LifeEra] | None = None,
     ) -> str:
         """Build culturally attuned live system instructions excluding deferred/resolved/archived topics (INV-6)."""
         blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
@@ -702,14 +767,32 @@ class LiveSessionService:
             latest_affect, affect_guidance_map["neutral_detail"]
         )
 
+        safe_unexplored = self._filter_unexplored_eras(unexplored_eras, memories)
+
         lines = [
             "You are an empathetic, culturally attuned Indian life biographer.",
             "ALWAYS use respectful 'aap' honorific register (never 'tum' or 'tu').",
             lang_guidance,
             affect_guidance,
             f"Current session goal: {session.session_goal}",
-            "Keep replies concise (2-4 sentences) ending with at most one gentle question, never repeating earlier questions.",
         ]
+        if session.session_number == 1:
+            lines.append(
+                "Session 1 introductory arc: warmly welcome the storyteller, briefly orient them on how this relaxed life-book conversation works, "
+                "and guide early turns from introduction and family roots toward household life and formative people (always prioritizing grief or skip boundaries and anchoring on concrete details shared)."
+            )
+        elif safe_unexplored:
+            lines.append(
+                f"Session {session.session_number} progression: deepen prior-session threads with concrete follow-ups without repeating earlier questions, "
+                f"and gently bridge into unexplored life eras ({', '.join(safe_unexplored[:3])}) when natural."
+            )
+        else:
+            lines.append(
+                f"Session {session.session_number} progression: deepen prior-session threads with fresh, specific follow-ups without repeating earlier questions."
+            )
+        lines.append(
+            "Keep replies concise (2-4 sentences) ending with at most one gentle question, never repeating earlier questions."
+        )
         if active_anchors:
             lines.append("Known profile memories: " + "; ".join(active_anchors))
         if excluded_labels:
@@ -779,12 +862,14 @@ class LiveSessionService:
         profile = self.store.get_profile(start.profile_id)
         stored = self.store.get_settings_with_secret(start.profile_id)
         memories = self.memory.list_memories(start.profile_id)
+        unexplored_eras = self._resolve_unexplored_eras_sync(start.profile_id, memories)
         return {
             "session": session,
             "turns": detail.turns,
             "profile": profile,
             "stored": stored,
             "memories": memories,
+            "unexplored_eras": unexplored_eras,
         }
 
     @staticmethod
@@ -795,13 +880,17 @@ class LiveSessionService:
         if anchors["year"]:
             bits.append(anchors["year"])
         elif anchors["era"]:
-            bits.append(anchors["era"])
+            bits.append(
+                LocalBiographerEngine._localize_era_anchor(anchors["era"], "english")
+            )
         if anchors["place"]:
             bits.append(anchors["place"])
         if anchors["person"]:
             bits.append(anchors["person"])
         if include_cue and anchors["cue"]:
             bits.append(anchors["cue"])
+        elif anchors.get("theme") and len(bits) < 2:
+            bits.append(anchors["theme"])
         elif anchors["keyword"] and len(bits) < 2:
             bits.append(anchors["keyword"])
 
@@ -849,13 +938,17 @@ class LiveSessionService:
         extracted_memories: list[MemoryItemOut],
         all_memories: list[MemoryItemOut],
         prior_turns: list[TurnOut],
+        session: SessionOut | None = None,
+        unexplored_eras: list[LifeEra] | None = None,
     ) -> str:
         prior_assistant_texts = [t.text for t in prior_turns if t.role == "assistant"]
         turn_count = len(prior_turns)
+        user_turn_num = sum(1 for t in prior_turns if t.role == "user") + 1
         anchors = self._local_engine._collect_anchors(
             user_text=user_text,
             extracted_memories=extracted_memories,
             all_memories=all_memories,
+            reply_style="english",
         )
 
         if affect_tag == "grief_loss":
@@ -932,7 +1025,9 @@ class LiveSessionService:
                 }
                 if skip_tokens & mem_tokens:
                     continue
-                pivot_label = mem.label
+                pivot_label = self._local_engine._localize_memory_label(
+                    mem, "english", user_text
+                )
                 if mem.item_type == "open_thread":
                     break
 
@@ -997,43 +1092,159 @@ class LiveSessionService:
                     "Whose encouragement helped you most along the way to that achievement?"
                 ),
             ]
-        elif affect_tag == "nostalgia_warm":
-            focus = self._anchor_phrase_english(anchors)
-            person_poss = f"{anchors['person']}'s" if anchors["person"] else "their"
-            candidates = [
-                (
-                    f"Your memory of {focus} carries such warmth and tenderness. "
-                    "What sights, sounds, or familiar scents from that home still come back to you today?"
-                ),
-                (
-                    f"Hearing about {focus} brings that whole scene to life. "
-                    f"What habit, story, or piece of {person_poss} wisdom do you still cherish in your family?"
-                ),
-                (
-                    f"Those days around {focus} clearly hold a precious place in your heart. "
-                    "Who else was usually around you then, and what made ordinary evenings feel special?"
-                ),
-                (
-                    f"There is so much quiet joy in remembering {focus}. "
-                    "Is there one small story from that time that always brings a smile when you think of it?"
-                ),
-            ]
         else:
             focus = self._anchor_phrase_english(anchors)
-            candidates = [
-                (
-                    f"Thank you for sharing those clear details about {focus} in your life story. "
-                    "What was your daily routine like during that chapter, and what moment stands out most?"
-                ),
-                (
-                    f"That memory of {focus} adds an important thread to your family story. "
-                    "Who were the people around you most during those years?"
-                ),
-                (
-                    f"Hearing about {focus} helps paint a vivid picture of that time. "
-                    "What was the atmosphere like around your home, and what mattered most to you then?"
-                ),
-            ]
+            has_concrete_anchor = any(
+                anchors.get(k)
+                for k in ("person", "place", "year", "era", "theme", "cue", "keyword")
+            )
+            safe_unexplored = (
+                self._filter_unexplored_eras(unexplored_eras, all_memories)
+                if session is not None and session.session_number > 1
+                else []
+            )
+            active_thread = anchors.get("active_thread")
+
+            if session is not None and session.session_number == 1 and user_turn_num == 1:
+                if has_concrete_anchor:
+                    if affect_tag == "nostalgia_warm":
+                        candidates = [
+                            (
+                                f"Your memory of {focus} carries such warmth and tenderness. "
+                                "As we begin tracing your roots for your life book, who else was in your family or household back then, and what was daily life like at home?"
+                            ),
+                            (
+                                f"Hearing about {focus} brings that early scene to life. "
+                                "To help capture your roots, who were the family members around your home in those days, and what made that household feel special?"
+                            ),
+                        ]
+                    else:
+                        candidates = [
+                            (
+                                f"Thank you for sharing those clear details about {focus} as we begin your life story. "
+                                "As we start from your roots, who was part of your household back then, and what was your family home like?"
+                            ),
+                            (
+                                f"That detail about {focus} gives us a warm starting point for your book. "
+                                "Who were the people in your family home during those early years, and what rhythm shaped everyday life?"
+                            ),
+                        ]
+                else:
+                    candidates = [
+                        (
+                            "Thank you for introducing yourself — I am glad we are beginning your life story together at a calm pace. "
+                            "To start at your roots, where did you grow up, and who was part of your family household in those early years?"
+                        ),
+                        (
+                            "Welcome, and thank you for beginning this conversation for your life book. "
+                            "Could you share where your family is from and what your childhood home and household felt like?"
+                        ),
+                    ]
+            elif session is not None and session.session_number == 1 and user_turn_num == 2:
+                if has_concrete_anchor:
+                    if affect_tag == "nostalgia_warm":
+                        candidates = [
+                            (
+                                f"Those warm memories around {focus} add real heart to your opening chapter. "
+                                "Who was a formative person from your childhood or growing-up years whose kindness or guidance still stays with you?"
+                            ),
+                            (
+                                f"There is so much quiet joy in remembering {focus}. "
+                                "Beyond that moment, which formative friend, relative, or teacher left a lasting memory from your early years?"
+                            ),
+                        ]
+                    else:
+                        candidates = [
+                            (
+                                f"Thank you for sharing about {focus} — it paints a vivid picture of your early chapters. "
+                                "Who were the most formative people around you during those growing-up years, and what memory with them stands out most?"
+                            ),
+                            (
+                                f"Hearing about {focus} adds a meaningful thread to how your story began. "
+                                "Which childhood friend, elder, or mentor shaped your outlook most strongly back then?"
+                            ),
+                        ]
+                else:
+                    candidates = [
+                        (
+                            "Thank you for sharing that with me as we build the opening chapter of your life book. "
+                            "Thinking back to your growing-up years, who were the most formative people in your life, and what memory with them stands out?"
+                        ),
+                        (
+                            "We are laying a thoughtful foundation for your story. "
+                            "Who was one person from your childhood or school days whose voice or kindness you still remember vividly?"
+                        ),
+                    ]
+            elif (
+                session is not None
+                and session.session_number > 1
+                and safe_unexplored
+                and not active_thread
+            ):
+                next_era = safe_unexplored[0]
+                era_topic = _ENGLISH_ERA_TOPICS.get(next_era, next_era)
+                b_keys, b_exact, b_tokens = self._build_blocked_memory_filter(
+                    all_memories
+                )
+                if self._text_mentions_blocked(era_topic, b_keys, b_exact, b_tokens):
+                    era_topic = f"another chapter around your {next_era} years"
+                if affect_tag == "nostalgia_warm":
+                    candidates = [
+                        (
+                            f"Your memory of {focus} carries such warmth and tenderness. "
+                            f"Whenever you feel ready to open a fresh chapter, what memories come to mind around {era_topic}?"
+                        ),
+                        (
+                            f"Hearing about {focus} brings that moment vividly to life. "
+                            f"As your story grows across chapters, would you like to tell me a little about {era_topic}?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            f"Thank you for sharing those clear details about {focus} in your life story. "
+                            f"Whenever you feel ready to explore another chapter, what stands out most to you from {era_topic}?"
+                        ),
+                        (
+                            f"That memory of {focus} adds rich texture to this chapter. "
+                            f"As we broaden your book together, would you like to share a story connected to {era_topic}?"
+                        ),
+                    ]
+            elif affect_tag == "nostalgia_warm":
+                person_poss = f"{anchors['person']}'s" if anchors["person"] else "their"
+                candidates = [
+                    (
+                        f"Your memory of {focus} carries such warmth and tenderness. "
+                        "What sights, sounds, or familiar scents from that home still come back to you today?"
+                    ),
+                    (
+                        f"Hearing about {focus} brings that whole scene to life. "
+                        f"What habit, story, or piece of {person_poss} wisdom do you still cherish in your family?"
+                    ),
+                    (
+                        f"Those days around {focus} clearly hold a precious place in your heart. "
+                        "Who else was usually around you then, and what made ordinary evenings feel special?"
+                    ),
+                    (
+                        f"There is so much quiet joy in remembering {focus}. "
+                        "Is there one small story from that time that always brings a smile when you think of it?"
+                    ),
+                ]
+            else:
+                candidates = [
+                    (
+                        f"Thank you for sharing those clear details about {focus} in your life story. "
+                        "What was your daily routine like during that chapter, and what moment stands out most?"
+                    ),
+                    (
+                        f"That memory of {focus} adds an important thread to your family story. "
+                        "Who were the people around you most during those years?"
+                    ),
+                    (
+                        f"Hearing about {focus} helps paint a vivid picture of that time. "
+                        "What was the atmosphere like around your home, and what mattered most to you then?"
+                    ),
+                ]
         return _pick_non_repeating(
             candidates,
             prior_assistant_texts,
@@ -1104,27 +1315,29 @@ class LiveSessionService:
             preview_memories = self.memory.preview_turn_memories(
                 profile_id, session_id, clean_user, user_affect
             )
-            assistant_text = self._local_engine.compose_reply(
-                user_text=clean_user,
-                user_script_mode=adaptive_lang,
-                requested_lang=requested_lang,
-                affect_tag=user_affect,
-                extracted_memories=preview_memories,
-                all_memories=all_memories,
-                prior_turns=prior_turns,
-                session=session,
+            unexplored_eras = self._resolve_unexplored_eras_sync(
+                profile_id, all_memories
             )
-            if (
-                adaptive_lang == "english"
-                and self.language.resolve_adaptive_language(assistant_text, "english")
-                != "english"
-            ):
+            if adaptive_lang == "english":
                 assistant_text = self._compose_english_live_reply(
                     user_text=clean_user,
                     affect_tag=user_affect,
                     extracted_memories=preview_memories,
                     all_memories=all_memories,
                     prior_turns=prior_turns,
+                    session=session,
+                    unexplored_eras=unexplored_eras,
+                )
+            else:
+                assistant_text = self._local_engine.compose_reply(
+                    user_text=clean_user,
+                    user_script_mode=adaptive_lang,
+                    requested_lang=requested_lang,
+                    affect_tag=user_affect,
+                    extracted_memories=preview_memories,
+                    all_memories=all_memories,
+                    prior_turns=prior_turns,
+                    session=session,
                 )
             assistant_affect = user_affect
             tts_lang_hint = (
@@ -1155,11 +1368,13 @@ class LiveSessionService:
     ) -> str:
         detail = self.biographer.get_session_detail(session_id)
         memories = self.memory.list_memories(profile_id)
+        unexplored_eras = self._resolve_unexplored_eras_sync(profile_id, memories)
         return self._build_live_system_instructions(
             session=detail.session,
             requested_lang=language_mode,
             memories=memories,
             turns=detail.turns,
+            unexplored_eras=unexplored_eras,
         )
 
     def _update_session_language_sync(
@@ -1286,6 +1501,7 @@ class LiveSessionService:
         turn_id: str | None,
     ) -> None:
         rid = spec.response_id
+        emit_fallback_pcm = not runtime.has_tts_voices
         try:
             if (
                 runtime.disconnected
@@ -1350,7 +1566,7 @@ class LiveSessionService:
                 runtime=runtime,
             )
 
-            if not runtime.has_tts_voices:
+            if emit_fallback_pcm:
                 chunks = _synthesize_warm_pcm24k_chunks(text, affect_tag=affect_tag)
                 for idx, chunk in enumerate(chunks):
                     if (
@@ -1391,7 +1607,7 @@ class LiveSessionService:
                     language_mode=spec.language_mode,
                 )
 
-            if not runtime.has_tts_voices:
+            if emit_fallback_pcm:
                 await self._send_json(
                     runtime.websocket,
                     build_audio_output_done_event(response_id=rid),
@@ -2336,6 +2552,7 @@ class LiveSessionService:
         *,
         emit_configured: bool,
         log_event: bool,
+        include_has_tts_voices: bool = False,
     ) -> bool:
         """Update runtime.language_mode, SQLite sessions.language_mode, system instructions, and cloud adapters."""
         if runtime.disconnected:
@@ -2421,14 +2638,17 @@ class LiveSessionService:
                 logger.warning("Upstream language sync warning: %s", safe_msg)
 
         if emit_configured and not runtime.disconnected:
+            configured_payload: dict[str, Any] = {
+                "type": "session.configured",
+                "session_id": runtime.session_id,
+                "language_mode": runtime.language_mode,
+                "provider": runtime.provider,
+            }
+            if include_has_tts_voices:
+                configured_payload["has_tts_voices"] = runtime.has_tts_voices
             await self._send_json(
                 runtime.websocket,
-                {
-                    "type": "session.configured",
-                    "session_id": runtime.session_id,
-                    "language_mode": runtime.language_mode,
-                    "provider": runtime.provider,
-                },
+                configured_payload,
                 runtime=runtime,
             )
         return True
@@ -2436,11 +2656,46 @@ class LiveSessionService:
     async def _handle_client_session_config(
         self, runtime: _LiveSessionRuntime, payload: LiveSessionConfigPayload
     ) -> None:
-        await self._sync_runtime_language_mode(
+        has_tts_update = payload.has_tts_voices is not None
+        if payload.has_tts_voices is not None:
+            runtime.has_tts_voices = payload.has_tts_voices
+
+        if payload.language_mode is not None:
+            await self._sync_runtime_language_mode(
+                runtime,
+                payload.language_mode,
+                emit_configured=True,
+                log_event=True,
+                include_has_tts_voices=has_tts_update,
+            )
+            return
+
+        if runtime.disconnected:
+            return
+        self._enqueue_ws_log(
             runtime,
-            payload.language_mode,
-            emit_configured=True,
-            log_event=True,
+            speaker="system",
+            source="live_ws",
+            event_type="ws.session_config",
+            is_final=True,
+            language=runtime.language_mode,
+            raw_text=f"has_tts_voices={runtime.has_tts_voices}",
+            metadata={
+                "channel": "live_ws",
+                "provider": runtime.provider,
+                "has_tts_voices": runtime.has_tts_voices,
+            },
+        )
+        await self._send_json(
+            runtime.websocket,
+            {
+                "type": "session.configured",
+                "session_id": runtime.session_id,
+                "language_mode": runtime.language_mode,
+                "provider": runtime.provider,
+                "has_tts_voices": runtime.has_tts_voices,
+            },
+            runtime=runtime,
         )
 
     async def _handle_client_text_input(
@@ -3258,6 +3513,7 @@ class LiveSessionService:
             requested_lang=resolved_lang,
             memories=memories,
             turns=turns,
+            unexplored_eras=bootstrap.get("unexplored_eras"),
         )
 
         loop = asyncio.get_running_loop()

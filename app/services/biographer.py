@@ -25,6 +25,7 @@ from app.schemas.api import (
     AffectTag,
     BiographerAppError,
     LanguageMode,
+    LifeEra,
     MemoryItemOut,
     ProviderName,
     SessionCreate,
@@ -56,6 +57,42 @@ _LATIN_LETTER_TOKEN_RE = re.compile(r"[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*")
 _TOKEN_RE = re.compile(r"[\u0900-\u0963\u0966-\u096F\u0971-\u097F]+|[A-Za-z0-9]+")
 _YEAR_RE = re.compile(r"\b(19[3-9]\d|20[0-2]\d)\b")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[।?!.])\s+")
+
+_ALL_LIFE_ERAS: tuple[LifeEra, ...] = (
+    "bachpan",
+    "youth",
+    "career",
+    "family",
+    "milestones",
+    "reflections",
+)
+
+_ERA_PROGRESSION_LABELS: dict[str, dict[LifeEra, str]] = {
+    "hindi": {
+        "bachpan": "बचपन",
+        "youth": "जवानी और पढ़ाई",
+        "career": "करियर और काम",
+        "family": "परिवार और घर",
+        "milestones": "जीवन के अहम पड़ाव",
+        "reflections": "जीवन की सीख और अनुभव",
+    },
+    "english": {
+        "bachpan": "childhood",
+        "youth": "youth and college days",
+        "career": "work and career",
+        "family": "family and home",
+        "milestones": "life milestones",
+        "reflections": "life reflections",
+    },
+    "hinglish": {
+        "bachpan": "bachpan",
+        "youth": "jawani aur padhai",
+        "career": "career aur kaam",
+        "family": "parivar aur ghar",
+        "milestones": "jeevan ke ahem padav",
+        "reflections": "jeevan ki seekh aur anubhav",
+    },
+}
 
 _BLOCKED_WEAK_TOKENS: frozenset[str] = frozenset(
     {
@@ -593,6 +630,7 @@ class LocalBiographerEngine:
         all_memories: list[MemoryItemOut],
         prior_turns: list[TurnOut],
         session: SessionOut,
+        unexplored_eras: list[LifeEra] | None = None,
     ) -> str:
         del user_script_mode
         prior_assistant_texts = [t.text for t in prior_turns if t.role == "assistant"]
@@ -619,6 +657,10 @@ class LocalBiographerEngine:
             reply_style=reply_style,
         )
 
+        # Strict precedence:
+        # 1. grief_loss -> 2. hesitant_skip -> 3. struggle_conflict / pride_milestone
+        # -> 4. Session 1 Turn 1-2 arc (preserving {focus} when concrete anchors exist)
+        # -> 5. Session 2+ progression & unexplored-era bridging
         if affect_tag == "grief_loss":
             return self._compose_grief_reply(
                 reply_style=reply_style,
@@ -654,12 +696,47 @@ class LocalBiographerEngine:
                 turn_count=turn_count,
             )
 
+        blocked_keys, blocked_exact, blocked_tokens = _build_blocked_memory_filter(
+            self.language, all_memories
+        )
+        if unexplored_eras is None:
+            covered_or_blocked_eras = {
+                m.era for m in all_memories if m.era in _ALL_LIFE_ERAS
+            } | {
+                m.canonical_key
+                for m in all_memories
+                if m.item_type == "era" and m.canonical_key in _ALL_LIFE_ERAS
+            }
+            cand_eras: list[LifeEra] = [
+                era for era in _ALL_LIFE_ERAS if era not in covered_or_blocked_eras
+            ]
+        else:
+            cand_eras = list(unexplored_eras)
+
+        safe_unexplored_eras: list[LifeEra] = [
+            era
+            for era in cand_eras
+            if not _text_mentions_blocked(
+                self.language, era, blocked_keys, blocked_exact, blocked_tokens
+            )
+            and not _text_mentions_blocked(
+                self.language,
+                self._era_progression_label(era, reply_style),
+                blocked_keys,
+                blocked_exact,
+                blocked_tokens,
+            )
+        ]
+
         if affect_tag == "nostalgia_warm":
             return self._compose_nostalgia_reply(
                 reply_style=reply_style,
                 anchors=anchors,
                 prior_assistant_texts=prior_assistant_texts,
                 turn_count=turn_count,
+                session=session,
+                prior_turns=prior_turns,
+                unexplored_eras=safe_unexplored_eras,
             )
 
         return self._compose_neutral_reply(
@@ -667,6 +744,36 @@ class LocalBiographerEngine:
             anchors=anchors,
             prior_assistant_texts=prior_assistant_texts,
             turn_count=turn_count,
+            session=session,
+            prior_turns=prior_turns,
+            unexplored_eras=safe_unexplored_eras,
+        )
+
+    @staticmethod
+    def _era_progression_label(era: LifeEra, reply_style: str) -> str:
+        style_key = "hindi" if reply_style == "hindi" else ("english" if reply_style == "english" else "hinglish")
+        return _ERA_PROGRESSION_LABELS[style_key].get(era, str(era))
+
+    @classmethod
+    def _pick_unoffered_era_label(
+        cls,
+        unexplored_eras: list[LifeEra] | None,
+        reply_style: str,
+        prior_assistant_texts: list[str],
+    ) -> str | None:
+        if not unexplored_eras:
+            return None
+        for era in unexplored_eras:
+            label = cls._era_progression_label(era, reply_style)
+            if not any(label.casefold() in p.casefold() for p in prior_assistant_texts):
+                return label
+        return None
+
+    @staticmethod
+    def _has_concrete_anchor(anchors: dict[str, Any]) -> bool:
+        return any(
+            bool(anchors.get(k))
+            for k in ("person", "place", "year", "era", "theme", "cue")
         )
 
     def _localize_memory_label(
@@ -1261,7 +1368,19 @@ class LocalBiographerEngine:
         anchors: dict[str, Any],
         prior_assistant_texts: list[str],
         turn_count: int,
+        session: SessionOut | None = None,
+        prior_turns: list[TurnOut] | None = None,
+        unexplored_eras: list[LifeEra] | None = None,
     ) -> str:
+        user_turn_index = (
+            sum(1 for t in (prior_turns or []) if t.role == "user" and t.text.strip()) + 1
+        )
+        session_num = session.session_number if session is not None else 1
+        has_concrete = self._has_concrete_anchor(anchors)
+        era_label = self._pick_unoffered_era_label(
+            unexplored_eras, reply_style, prior_assistant_texts
+        )
+
         if reply_style == "hindi":
             focus = self._anchor_phrase_hindi(anchors)
             person_poss = f"{anchors['person']} की" if anchors["person"] else "उनकी"
@@ -1287,6 +1406,60 @@ class LocalBiographerEngine:
                     "उन दिनों की कौन-सी परंपरा या रोज़मर्रा की रीत आप आज भी अपने जीवन में संजोए हुए हैं?"
                 ),
             ]
+            if session_num == 1 and user_turn_index == 1:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} से जुड़ी आपकी यह याद बहुत अपनापन लिए हुए है। "
+                            "उस घर और परिवार में आपके साथ और कौन-कौन रहते थे, और शामें साथ कैसे बीतती थीं?"
+                        ),
+                        (
+                            f"{focus} के बारे में सुनकर वह पूरा दृश्य आँखों के सामने आ जाता है। "
+                            "आपके माता-पिता या परिवार के बड़ों का घर में कैसा स्नेह भरा माहौल रहता था?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "आपसे बात करके बहुत अच्छा लग रहा है — आपकी जीवन-पुस्तिका की यह शुरुआत बहुत खास है। "
+                            "आपका बचपन किस घर या शहर में बीता और आपके परिवार में कौन-कौन साथ रहते थे?"
+                        ),
+                        (
+                            "आपका परिचय जानकर बहुत खुशी हुई। आइए आपकी जड़ों से आगे बढ़ते हैं — "
+                            "बचपन के उस घर और परिवार के माहौल की सबसे प्यारी बात क्या थी?"
+                        ),
+                    ]
+            elif session_num == 1 and user_turn_index == 2:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} से जुड़ी यह बात आपके शुरुआती दिनों को बेहद सजीव बनाती है। "
+                            "उन शुरुआती वर्षों में किस व्यक्ति या किस्से ने आपके मन पर सबसे गहरी छाप छोड़ी?"
+                        ),
+                        (
+                            f"{focus} की इस याद में बहुत स्नेह झलकता है। "
+                            "बचपन के उन दिनों में ऐसा कौन व्यक्ति था जिनकी सीख या प्यार आज भी आपके साथ है?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "आपके शुरुआती दिनों के बारे में सुनकर बहुत अपनापन लगता है। "
+                            "बचपन या परिवार में ऐसा कौन व्यक्ति रहा जिन्होंने आपको सबसे ज़्यादा स्नेह या सीख दी?"
+                        ),
+                        (
+                            "आपकी बात आगे बढ़ाते हुए — उन शुरुआती सालों की ऐसी कौन-सी पहली याद या व्यक्ति है "
+                            "जो आज भी आपके दिल के सबसे करीब है?"
+                        ),
+                    ]
+            elif session_num > 1 and era_label and user_turn_index >= 2:
+                bridge_cand = (
+                    f"{focus} की इस प्यारी याद में बहुत गरमाहट है। "
+                    f"इस याद के साथ-साथ, क्या आप अपने '{era_label}' के दौर से जुड़ा कोई अनुभव भी साझा करना चाहेंगे?"
+                )
+                if not any(era_label.casefold() in p.casefold() for p in prior_assistant_texts):
+                    return bridge_cand
+                candidates.insert(0, bridge_cand)
         elif reply_style == "english":
             focus = self._anchor_phrase_english(anchors)
             person_poss = f"{anchors['person']}'s" if anchors["person"] else "their"
@@ -1312,6 +1485,60 @@ class LocalBiographerEngine:
                     "What small tradition or everyday custom from those days have you carried into your life today?"
                 ),
             ]
+            if session_num == 1 and user_turn_index == 1:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"Your memory of {focus} carries so much warmth and affection. "
+                            "Who else lived in that family home with you, and what did an ordinary evening together feel like?"
+                        ),
+                        (
+                            f"Listening to you describe {focus} brings your early roots to life. "
+                            "What was the atmosphere at home like among your parents and family members?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Thank you for sharing that warm beginning — it is wonderful to start your life story with you. "
+                            "Where were your family roots, and who lived together in your childhood home?"
+                        ),
+                        (
+                            "I am so glad to hear from you as we begin your story together. "
+                            "What was your family household like growing up, and who filled those early days with warmth?"
+                        ),
+                    ]
+            elif session_num == 1 and user_turn_index == 2:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"Thank you for sharing that warm story of {focus}. "
+                            "Who from those early years shaped you most, or which formative memory still stays closest to your heart?"
+                        ),
+                        (
+                            f"Your memory of {focus} paints such a vivid picture of your early days. "
+                            "Which person from your childhood or family left a lasting mark on who you became?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Thank you for painting such a gentle picture of your early family life. "
+                            "Who was a formative person from those early years whose kindness or wisdom still stays with you?"
+                        ),
+                        (
+                            "Those early roots carry so much meaning in a life story. "
+                            "Is there one cherished memory or person from your growing-up years that still makes you smile today?"
+                        ),
+                    ]
+            elif session_num > 1 and era_label and user_turn_index >= 2:
+                bridge_cand = (
+                    f"Your memory of {focus} carries such quiet warmth. "
+                    f"Whenever you feel ready, would you also like to step gently into a story from your {era_label}?"
+                )
+                if not any(era_label.casefold() in p.casefold() for p in prior_assistant_texts):
+                    return bridge_cand
+                candidates.insert(0, bridge_cand)
         else:
             focus = self._anchor_phrase_hinglish(anchors)
             person_poss = f"{anchors['person']} ki" if anchors["person"] else "Unki"
@@ -1339,6 +1566,60 @@ class LocalBiographerEngine:
                     "Un dinon ki kaun-si chhoti rasm ya aadat aapne aaj bhi apne saath rakhi hui hai?"
                 ),
             ]
+            if session_num == 1 and user_turn_index == 1:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} se judi aapki yeh yaad bahut apnapan aur garmahat liye hue hai. "
+                            "Us ghar aur parivar mein aapke saath aur kaun-kaun rehte the, aur shaam kaise guzarti thi?"
+                        ),
+                        (
+                            f"{focus} ke baare mein sunkar woh poora manzar aankhon ke saamne aa jata hai. "
+                            "Aapke parivar aur ghar ka mahaul kaisa tha, aur sab log ek saath kaise waqt bitate the?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Aapse baat karke bahut achha lag raha hai — aapki kahani ki yeh shuruat bahut pyaari hai. "
+                            "Aapka bachpan kis ghar ya shehar mein beeta aur parivar mein kaun-kaun saath rehte the?"
+                        ),
+                        (
+                            "Aapka parichay jaankar bahut khushi hui. Aaiye aapki jadon se aage badhte hain — "
+                            "bachpan ke us ghar aur parivar ke mahaul ki sabse pyaari baat kya thi?"
+                        ),
+                    ]
+            elif session_num == 1 and user_turn_index == 2:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} ki yeh pyaari yaad aapke shuruati dinon ko zinda kar deti hai. "
+                            "Un shuruati saalon mein kis vyakti ya kisse ne aapke mann par sabse gehri chhaap chhodi?"
+                        ),
+                        (
+                            f"{focus} ke baare mein sunkar bahut sukoon milta hai. "
+                            "Un bachpan ke dinon mein kaun-se aise log the jinki seekh ya sneh aaj bhi aapko yaad hai?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Aapke parivar aur shuruati dinon ke baare mein sunkar bahut apnapan mehsoos hota hai. "
+                            "Bachpan mein kis khaas vyakti ki seekh ya sneh ne aapke jeevan par sabse gehra asar dala?"
+                        ),
+                        (
+                            "Aapki kahani ke in shuruati pannon mein bahut garmahat hai. "
+                            "Un dinon ki kaun-si pehli yaad ya priya vyakti aaj bhi aapke dil ke sabse kareeb hai?"
+                        ),
+                    ]
+            elif session_num > 1 and era_label and user_turn_index >= 2:
+                bridge_cand = (
+                    f"{focus} ki is yaad mein bahut apnapan aur garmahat hai. "
+                    f"Agar aap sahaj hon, to kya aap iske baad apne '{era_label}' ke daur ka koi kissa bhi baantna chahenge?"
+                )
+                if not any(era_label.casefold() in p.casefold() for p in prior_assistant_texts):
+                    return bridge_cand
+                candidates.insert(0, bridge_cand)
         return _pick_non_repeating(
             candidates,
             prior_assistant_texts,
@@ -1352,7 +1633,19 @@ class LocalBiographerEngine:
         anchors: dict[str, Any],
         prior_assistant_texts: list[str],
         turn_count: int,
+        session: SessionOut | None = None,
+        prior_turns: list[TurnOut] | None = None,
+        unexplored_eras: list[LifeEra] | None = None,
     ) -> str:
+        user_turn_index = (
+            sum(1 for t in (prior_turns or []) if t.role == "user" and t.text.strip()) + 1
+        )
+        session_num = session.session_number if session is not None else 1
+        has_concrete = self._has_concrete_anchor(anchors)
+        era_label = self._pick_unoffered_era_label(
+            unexplored_eras, reply_style, prior_assistant_texts
+        )
+
         if reply_style == "hindi":
             focus = self._anchor_phrase_hindi(anchors)
             candidates = [
@@ -1372,6 +1665,60 @@ class LocalBiographerEngine:
                     f"{focus} के बारे में सुनकर उत्सुकता होती है — उस पड़ाव के बाद आपकी कहानी किस नए मोड़ पर पहुँची?"
                 ),
             ]
+            if session_num == 1 and user_turn_index == 1:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} के बारे में आपने जो बताया, उससे आपकी शुरुआती कहानी का सुंदर संदर्भ मिलता है। "
+                            "उस समय आपके घर और परिवार में कौन-कौन साथ रहते थे?"
+                        ),
+                        (
+                            f"{focus} का यह ज़िक्र आपकी जड़ों को समझने में मदद करता है। "
+                            "उस दौर में घर का माहौल कैसा था और परिवार के साथ दिन कैसे बीतते थे?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "आपका परिचय पाकर बहुत अच्छा लगा — हम बिल्कुल आराम से आपकी कहानी की शुरुआत करेंगे। "
+                            "आप अपने किस शहर, बचपन के घर और परिवार के बारे में पहले बताना चाहेंगे?"
+                        ),
+                        (
+                            "अपनी बात साझा करने के लिए धन्यवाद। आइए आपकी जड़ों से शुरुआत करते हैं — "
+                            "आपका बचपन कहाँ बीता और आपके परिवार में कौन-कौन थे?"
+                        ),
+                    ]
+            elif session_num == 1 and user_turn_index == 2:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} से जुड़ी यह जानकारी आपकी जीवन-कथा का एक महत्वपूर्ण आधार है। "
+                            "उन शुरुआती दिनों में किन लोगों या अनुभवों ने आपको सबसे अधिक प्रेरित किया?"
+                        ),
+                        (
+                            f"{focus} के बारे में जानकर अच्छा लगा — "
+                            "उन दिनों का कौन-सा व्यक्ति या पहली याद आज भी आपके मन में बसी है?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "आपके परिवार और शुरुआती पृष्ठभूमि के बारे में सुनकर बहुत अच्छा लगा। "
+                            "बचपन या युवावस्था के किस व्यक्ति या याद ने आपके जीवन पर सबसे गहरा प्रभाव डाला?"
+                        ),
+                        (
+                            "आपकी कहानी धीरे-धीरे सुंदर रूप ले रही है। "
+                            "अपने शुरुआती सालों के किस प्रिय व्यक्ति या छोटे-से अनुभव से आप आगे बढ़ना चाहेंगे?"
+                        ),
+                    ]
+            elif session_num > 1 and era_label and user_turn_index >= 2:
+                bridge_cand = (
+                    f"{focus} से जुड़ी यह बात आपकी कहानी को और स्पष्ट करती है। "
+                    f"इस पहलू के बाद, क्या आप अपने '{era_label}' के दौर से जुड़ी कोई बात साझा करना चाहेंगे?"
+                )
+                if not any(era_label.casefold() in p.casefold() for p in prior_assistant_texts):
+                    return bridge_cand
+                candidates.insert(0, bridge_cand)
         elif reply_style == "english":
             focus = self._anchor_phrase_english(anchors)
             candidates = [
@@ -1391,6 +1738,60 @@ class LocalBiographerEngine:
                     f"Thank you for sharing about {focus} — after that milestone, where did your story take you next?"
                 ),
             ]
+            if session_num == 1 and user_turn_index == 1:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"Thank you for sharing that detail about {focus}; it gives a clear window into your early roots. "
+                            "Who lived in your household with your family back then, and what was daily life at home like?"
+                        ),
+                        (
+                            f"Hearing about {focus} helps set the scene for your life story. "
+                            "What do you remember most about your family and home during those early years?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Thank you for introducing yourself — I am honored to help gather your life story at your own pace. "
+                            "Where are your roots, and who was part of your family home growing up?"
+                        ),
+                        (
+                            "It is wonderful to begin this conversation with you. "
+                            "Could you tell me a little about where you grew up and what your family household was like?"
+                        ),
+                    ]
+            elif session_num == 1 and user_turn_index == 2:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"Thank you for adding this detail about {focus} to your story. "
+                            "Which formative person or early memory from those years stayed with you longest?"
+                        ),
+                        (
+                            f"That detail around {focus} adds warm depth to your beginning story chapters. "
+                            "Who in your early life do you remember most fondly for their kindness or example?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Thank you for sharing those early background details for your story. "
+                            "Who was a formative person or what early memory stands out most from your childhood years?"
+                        ),
+                        (
+                            "That gives such a warm sense of where your journey began. "
+                            "Which person or early memory from those days would you like to remember next?"
+                        ),
+                    ]
+            elif session_num > 1 and era_label and user_turn_index >= 2:
+                bridge_cand = (
+                    f"Thank you for sharing that detail about {focus}; it adds real clarity to your story. "
+                    f"When you feel ready, would you also like to explore a memory from your {era_label}?"
+                )
+                if not any(era_label.casefold() in p.casefold() for p in prior_assistant_texts):
+                    return bridge_cand
+                candidates.insert(0, bridge_cand)
         else:
             focus = self._anchor_phrase_hinglish(anchors)
             candidates = [
@@ -1410,6 +1811,60 @@ class LocalBiographerEngine:
                     f"{focus} ke baare mein jaankar utsukta hoti hai — is padav ke baad aapki kahani kis naye mod par aayi?"
                 ),
             ]
+            if session_num == 1 and user_turn_index == 1:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} ke baare mein aapne ek pyaari shuruat batayi hai. "
+                            "Us samay aapke ghar aur parivar mein kaun-kaun rehte the, aur ghar ka mahaul kaisa tha?"
+                        ),
+                        (
+                            f"{focus} ka yeh zikr aapki jadon aur shuruati dinon ko dikhata hai. "
+                            "Aapke parivar mein sab log ek saath kaise waqt bitate the?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Aapka parichay sunkar bahut achha laga — hum bilkul sahajta se aapki kahani ki shuruat karenge. "
+                            "Aapka bachpan kis shehar ya ghar mein beeta aur parivar mein kaun-kaun the?"
+                        ),
+                        (
+                            "Apne baare mein batane ke liye shukriya. Aaiye aapki jadon se shuru karte hain — "
+                            "aap kahan pale-badhe aur aapke parivar ke baare mein aap kya batana chahenge?"
+                        ),
+                    ]
+            elif session_num == 1 and user_turn_index == 2:
+                if has_concrete:
+                    candidates = [
+                        (
+                            f"{focus} se judi yeh baat aapki kahani ki shuruat ko aur mazboot karti hai. "
+                            "Un shuruati dinon mein kis khaas vyakti ya yaad ne aap par sabse gehra asar chhoda?"
+                        ),
+                        (
+                            f"{focus} ke baare mein jaankar bahut achha laga — "
+                            "un dinon ke kaun-se log ya chhoti yaadein aaj bhi aapke dil ke kareeb hain?"
+                        ),
+                    ]
+                else:
+                    candidates = [
+                        (
+                            "Aapke parivar aur shuruati dinon ke baare mein jaankar bahut achha laga. "
+                            "Un shuruati saalon mein kis vyakti ki seekh ya yaad aapke dil ke sabse kareeb rahi?"
+                        ),
+                        (
+                            "Aapki kahani ke shuruati panne bahut sundar ban rahe hain. "
+                            "Bachpan ke kis priya vyakti ya yaadgar pal ke baare mein aap aage batana chahenge?"
+                        ),
+                    ]
+            elif session_num > 1 and era_label and user_turn_index >= 2:
+                bridge_cand = (
+                    f"{focus} se judi yeh baat aapki kahani ko aage badhati hai. "
+                    f"Agar aap chahein, to kya hum iske saath aapke '{era_label}' ke daur ki kisi yaad ki taraf bhi chalein?"
+                )
+                if not any(era_label.casefold() in p.casefold() for p in prior_assistant_texts):
+                    return bridge_cand
+                candidates.insert(0, bridge_cand)
         return _pick_non_repeating(
             candidates,
             prior_assistant_texts,
@@ -1871,14 +2326,47 @@ class BiographerEngine:
             or self.language.resolve_adaptive_language(opening_hook, requested="hinglish") != "hindi"
         ):
             # Honor explicit Hindi session override even if profile preferred_language was 'auto'/'hinglish'
+            override_memories = self.memory.list_memories(profile_id)
+            blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+                override_memories
+            )
+            unexplored = list(getattr(plan, "unexplored_eras", []) or [])
+            safe_bridges_hi = [
+                _ERA_PROGRESSION_LABELS["hindi"].get(e, e)
+                for e in unexplored
+                if not self._text_mentions_blocked(e, blocked_keys, blocked_exact, blocked_tokens)
+                and not self._text_mentions_blocked(
+                    _ERA_PROGRESSION_LABELS["hindi"].get(e, e),
+                    blocked_keys,
+                    blocked_exact,
+                    blocked_tokens,
+                )
+            ]
+            bridge_hi = safe_bridges_hi[0] if safe_bridges_hi else None
             if not target_thread_ids:
+                if plan.session_number == 1:
+                    hindi_hooks = [
+                        "नमस्ते! मैं आपका जीवन-कथा साथी हूँ — हम बिल्कुल आपकी सहज गति से चलेंगे और आपकी बातों से धीरे-धीरे आपकी जीवन-पुस्तिका तैयार होगी। शुरुआत के लिए, क्या आप अपना परिचय देना चाहेंगे — आपका बचपन किस शहर या घर में बीता और परिवार में कौन-कौन थे?",
+                        "नमस्ते! आपका स्वागत है — यहाँ कोई जल्दबाज़ी नहीं है, आप अपनी पसंद की गति से अपनी जीवन-पुस्तिका के पन्ने जोड़ सकते हैं। आइए आपके परिचय और जड़ों से शुरू करते हैं: आप कहाँ पले-बढ़े और घर का माहौल कैसा था?",
+                        "नमस्ते! आज हम आपकी जीवन-कथा की शांत शुरुआत कर रहे हैं, जिसे हम आगे अध्यायों में संजोएंगे। पहले अपने बारे में बताइए — आपके शुरुआती साल कहाँ गुज़रे और आपके परिवार में कौन-कौन रहे?",
+                    ]
+                    hindi_goal = f"सत्र {plan.session_number}: परिचय, परिवार की जड़ों और आपकी जीवन-पुस्तिका की शांत शुरुआत।"
+                else:
+                    era_phrase_hi = f"'{bridge_hi}' वाले हिस्से" if bridge_hi else "किसी नए पड़ाव"
+                    hindi_hooks = [
+                        f"नमस्ते! सत्र {plan.session_number} में हम बिल्कुल आपकी सहज गति से आगे बढ़ेंगे — आज आप अपने जीवन के {era_phrase_hi} या किसी नई याद के बारे में क्या साझा करना चाहेंगे?",
+                        f"सत्र {plan.session_number} में आपका स्वागत है। आज आप किस नए अनुभव, प्रिय मित्र या महत्वपूर्ण मोड़ की कहानी सुनाना चाहेंगे?",
+                        f"आइए सत्र {plan.session_number} में आपकी जीवन-यात्रा के एक नए पहलू से जुड़ते हैं — कौन-सी याद आज आपके मन में सबसे ताज़ा है?",
+                    ]
+                    hindi_goal = f"सत्र {plan.session_number}: आपके जीवन के {era_phrase_hi} और अनकहे अनुभवों को आगे सुनना।"
                 hindi_hooks = [
-                    "नमस्ते! आपकी जीवन-कथा शुरू करने के लिए, आप अपने बचपन के किस घर या प्यारी याद से शुरुआत करना चाहेंगे?",
-                    "नमस्ते! आज की बातचीत में आप अपने परिवार या पुराने दिनों का कौन-सा किस्सा साझा करना चाहेंगे?",
-                    "नमस्ते! आइए आपकी ज़िंदगी के एक नए पहलू से जुड़ते हैं — कौन-सी याद आज आपके दिल के सबसे करीब है?",
-                ]
+                    h
+                    for h in hindi_hooks
+                    if not self._text_mentions_blocked(h, blocked_keys, blocked_exact, blocked_tokens)
+                ] or [f"सत्र {plan.session_number} में हम आपकी सुविधा के अनुसार चलेंगे — आज आप किस नई बात को साझा करना चाहेंगे?"]
                 opening_hook = next((h for h in hindi_hooks if h not in prior_hooks), f"[सत्र {plan.session_number}] {hindi_hooks[0]}")
-                hindi_goal = f"सत्र {plan.session_number}: आपके जीवन के अनकहे पलों और प्रिय यादों को सुनना।"
+                if self._text_mentions_blocked(hindi_goal, blocked_keys, blocked_exact, blocked_tokens):
+                    hindi_goal = f"सत्र {plan.session_number}: आपकी सुविधानुसार जीवन-कथा के अगले अनुभव सुनना।"
                 session_goal = hindi_goal if hindi_goal not in prior_goals else f"{hindi_goal} (#{plan.session_number})"
             else:
                 lead_label, lead_valence = self._lookup_memory_display(
@@ -1895,6 +2383,15 @@ class BiographerEngine:
                         f"पिछली बार आपने '{display_lead}' का ज़िक्र किया था — आज आप उससे जुड़े किस पल को सबसे पहले साझा करना चाहेंगे?",
                         f"सत्र {plan.session_number} की शुरुआत '{display_lead}' से करते हैं — उस समय की कौन-सी बात आपको आज भी याद है?",
                     ]
+                    if plan.session_number > 1 and bridge_hi:
+                        hook_candidates.append(
+                            f"पिछली बातचीत में '{display_lead}' का ज़िक्र आया था — आज आप उसका कोई अनकहा किस्सा जोड़ना चाहेंगे, या अपने '{bridge_hi}' के दौर की ओर बढ़ना चाहेंगे?"
+                        )
+                hook_candidates = [
+                    h
+                    for h in hook_candidates
+                    if not self._text_mentions_blocked(h, blocked_keys, blocked_exact, blocked_tokens)
+                ] or [f"'{display_lead}' से जुड़ी कोई सहज याद आप जब चाहें साझा कर सकते हैं।"]
                 opening_hook = next(
                     (h for h in hook_candidates if h not in prior_hooks),
                     f"[सत्र {plan.session_number}] {hook_candidates[0]}",
@@ -1908,14 +2405,47 @@ class BiographerEngine:
             or self.language.resolve_adaptive_language(opening_hook, requested="hinglish") == "english"
         ):
             # Honor explicit Hinglish session override across cold-start AND Session 2+ threads
+            override_memories = self.memory.list_memories(profile_id)
+            blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+                override_memories
+            )
+            unexplored = list(getattr(plan, "unexplored_eras", []) or [])
+            safe_bridges_hg = [
+                _ERA_PROGRESSION_LABELS["hinglish"].get(e, e)
+                for e in unexplored
+                if not self._text_mentions_blocked(e, blocked_keys, blocked_exact, blocked_tokens)
+                and not self._text_mentions_blocked(
+                    _ERA_PROGRESSION_LABELS["hinglish"].get(e, e),
+                    blocked_keys,
+                    blocked_exact,
+                    blocked_tokens,
+                )
+            ]
+            bridge_hg = safe_bridges_hg[0] if safe_bridges_hg else None
             if not target_thread_ids:
+                if plan.session_number == 1:
+                    hinglish_hooks = [
+                        "Namaste! Main aapka biographer saathi hoon — hum bilkul aapki sahaj raftar se chalenge, aur aapki baaton se dheere-dheere aapki jeevan-kahani ki kitab taiyar hogi. Shuruat ke liye, kya aap apna parichay dena chahenge — aapka bachpan kis shehar ya ghar mein beeta aur parivar mein kaun-kaun the?",
+                        "Namaste! Aapka swagat hai — yahan koi jaldi nahi hai, aap apni marzi ki raftar se apni kahani ke adhyay jod sakte hain. Aaiye aapke parichay aur jadon se shuru karte hain: aap kahan pale-badhe aur ghar ka mahaul kaisa tha?",
+                        "Namaste! Aaj hum aapki jeevan-katha ki shant shuruat kar rahe hain. Sabse pehle apne baare mein batayein — aapke shuruati saal kahan guzre aur parivar mein kaun-kaun log the?",
+                    ]
+                    hinglish_goal = f"Session {plan.session_number}: Aapka parichay, parivar ki jadein aur aapki jeevan-pustika ki shant shuruat."
+                else:
+                    era_phrase_hg = f"'{bridge_hg}' daur" if bridge_hg else "kisi naye padav"
+                    hinglish_hooks = [
+                        f"Namaste! Session {plan.session_number} mein hum aapki sahaj raftar se aage badhenge — aaj aap apne jeevan ke {era_phrase_hg} ya kisi nayi yaad ke baare mein kya baantna chahenge?",
+                        f"Session {plan.session_number} mein aapka swagat hai. Aaj aap kis naye mod, purane dost ya kisi khaas faisle ka kissa sunana chahenge?",
+                        f"Aaiye Session {plan.session_number} mein aapki kahani ke ek naye panne par chalte hain — aaj kaun-si baat aapke mann mein sabse kareeb hai?",
+                    ]
+                    hinglish_goal = f"Session {plan.session_number}: Aapke jeevan ke {era_phrase_hg} aur naye anubhavon ko aage sunna."
                 hinglish_hooks = [
-                    "Namaste! Aapki zindagi ki kahani shuru karne ke liye, aap apne bachpan ke kis ghar ya pyaari yaad se shuru karna chahenge?",
-                    "Namaste! Aaj ki baat-cheet mein aap apne parivar ya purane dinon ka kaun-sa kissa batana chahenge?",
-                    "Namaste! Aaiye aapke safar ke ek naye mod par chalte hain — aaj kaun-si yaad aapke dil ke sabse kareeb hai?",
-                ]
+                    h
+                    for h in hinglish_hooks
+                    if not self._text_mentions_blocked(h, blocked_keys, blocked_exact, blocked_tokens)
+                ] or [f"Namaste! Session {plan.session_number} mein aap apni sahajta se koi nayi yaad ya anubhav baant sakte hain — aaj kis baat se shuru karein?"]
                 opening_hook = next((h for h in hinglish_hooks if h not in prior_hooks), f"[Session {plan.session_number}] {hinglish_hooks[0]}")
-                hinglish_goal = f"Session {plan.session_number}: Aapke bachpan, parivar aur shuruati yaadon ko samajhna."
+                if self._text_mentions_blocked(hinglish_goal, blocked_keys, blocked_exact, blocked_tokens):
+                    hinglish_goal = f"Session {plan.session_number}: Aapki sahajta ke saath agle anubhavon ko sunna."
                 session_goal = hinglish_goal if hinglish_goal not in prior_goals else f"{hinglish_goal} (#{plan.session_number})"
             else:
                 lead_label, lead_valence = self._lookup_memory_display(
@@ -1933,6 +2463,15 @@ class BiographerEngine:
                         f"Session {plan.session_number} ki shuruat '{display_lead}' se karte hain: us daur ka mahaul aur koi khaas kissa aap kaise yaad karte hain?",
                         f"Aapki kahani mein '{display_lead}' bahut khaas hai — us samay ki kaun-si chhoti-si baat aaj bhi aapko yaad aati hai?",
                     ]
+                    if plan.session_number > 1 and bridge_hg:
+                        hook_candidates.append(
+                            f"Pichhli baar '{display_lead}' ki baat hui thi — aaj aap uska koi ankaha pehlu batana chahenge, ya apne '{bridge_hg}' ke dinon ki taraf badhna chahenge?"
+                        )
+                hook_candidates = [
+                    h
+                    for h in hook_candidates
+                    if not self._text_mentions_blocked(h, blocked_keys, blocked_exact, blocked_tokens)
+                ] or [f"Session {plan.session_number} mein aap jab sahaj hon, '{display_lead}' se judi koi yaad baant sakte hain?"]
                 opening_hook = next(
                     (h for h in hook_candidates if h not in prior_hooks),
                     f"[Session {plan.session_number}] {hook_candidates[0]}",
@@ -1946,14 +2485,47 @@ class BiographerEngine:
             or self.language.resolve_adaptive_language(opening_hook, requested="hinglish") != "english"
         ):
             # Honor explicit English session override across cold-start AND Session 2+ threads
+            override_memories = self.memory.list_memories(profile_id)
+            blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+                override_memories
+            )
+            unexplored = list(getattr(plan, "unexplored_eras", []) or [])
+            safe_bridges_en = [
+                _ERA_PROGRESSION_LABELS["english"].get(e, e)
+                for e in unexplored
+                if not self._text_mentions_blocked(e, blocked_keys, blocked_exact, blocked_tokens)
+                and not self._text_mentions_blocked(
+                    _ERA_PROGRESSION_LABELS["english"].get(e, e),
+                    blocked_keys,
+                    blocked_exact,
+                    blocked_tokens,
+                )
+            ]
+            bridge_en = safe_bridges_en[0] if safe_bridges_en else None
             if not target_thread_ids:
+                if plan.session_number == 1:
+                    english_hooks = [
+                        "Welcome. I am your biographer companion, and we will move entirely at your own pace as your stories gradually take shape into a personal life book. To begin gently, could you introduce yourself and tell me where your roots are — where you grew up and who was in your family home?",
+                        "Hello and welcome. There is no rush at all here; together we will gather your memories into chapters of your life book. To start, how would you like to introduce yourself, your hometown, and the household you grew up in?",
+                        "Welcome to your first session. Whenever you feel comfortable, we will weave your spoken memories into your story — let us begin with your roots and earliest home.",
+                    ]
+                    english_goal = f"Session {plan.session_number}: Warm introduction, your roots, and beginning your life story book at your own pace."
+                else:
+                    era_phrase_en = f"your {bridge_en}" if bridge_en else "a new chapter of your journey"
+                    english_hooks = [
+                        f"Welcome back to Session {plan.session_number}. Whenever you feel ready, would you like to explore {era_phrase_en} or share another memory from your journey?",
+                        f"In Session {plan.session_number}, we can share whichever path feels right to you — what story, turning point, or quiet memory comes to mind today?",
+                        f"Thank you for continuing your story in Session {plan.session_number}. Which chapter or memory would you like to share next at your own pace?",
+                    ]
+                    english_goal = f"Session {plan.session_number}: Exploring {era_phrase_en} and fresh chapters of your life story."
                 english_hooks = [
-                    "Welcome. To begin your life story, which childhood home or cherished memory would you like to revisit first?",
-                    "Hello and welcome. In today's conversation, which family story or moment from your early years feels closest to your heart?",
-                    "Welcome back. Let us step gently into another chapter of your journey — which memory would you like to share today?",
-                ]
+                    h
+                    for h in english_hooks
+                    if not self._text_mentions_blocked(h, blocked_keys, blocked_exact, blocked_tokens)
+                ] or [f"Welcome back to Session {plan.session_number}. At your own pace, which new memory or reflection would you like to share today?"]
                 opening_hook = next((h for h in english_hooks if h not in prior_hooks), f"[Session {plan.session_number}] {english_hooks[0]}")
-                english_goal = f"Session {plan.session_number}: Gently exploring your childhood, family, and earliest memories."
+                if self._text_mentions_blocked(english_goal, blocked_keys, blocked_exact, blocked_tokens):
+                    english_goal = f"Session {plan.session_number}: Continuing your life story at your own pace."
                 session_goal = english_goal if english_goal not in prior_goals else f"{english_goal} (#{plan.session_number})"
             else:
                 lead_label, lead_valence = self._lookup_memory_display(
@@ -1967,10 +2539,19 @@ class BiographerEngine:
                     ]
                 else:
                     hook_candidates = [
-                        f"Earlier, you mentioned '{display_lead}' — which moment from that time would you like to share first today?",
-                        f"Let us begin Session {plan.session_number} with '{display_lead}' — what detail or atmosphere from those days comes back to you most clearly?",
+                        f"Earlier, you shared about '{display_lead}' — which memory from that time would you like to remember first today?",
+                        f"Let us begin Session {plan.session_number} with '{display_lead}' — what warm detail or memory from those days comes back to you most clearly?",
                         f"'{display_lead}' holds a special place in your story — what small, meaningful memory from that chapter comes to mind today?",
                     ]
+                    if plan.session_number > 1 and bridge_en:
+                        hook_candidates.append(
+                            f"Earlier we touched on '{display_lead}' — is there one more specific memory you would like to share there, or would you like to explore your {bridge_en} today?"
+                        )
+                hook_candidates = [
+                    h
+                    for h in hook_candidates
+                    if not self._text_mentions_blocked(h, blocked_keys, blocked_exact, blocked_tokens)
+                ] or [f"Whenever you feel ready in Session {plan.session_number}, what gentle memory around '{display_lead}' comes to mind?"]
                 opening_hook = next(
                     (h for h in hook_candidates if h not in prior_hooks),
                     f"[Session {plan.session_number}] {hook_candidates[0]}",
@@ -2206,11 +2787,14 @@ class BiographerEngine:
             turns = [self._row_to_turn(row) for row in turn_rows]
 
         memories = self.memory.list_memories(session.profile_id)
+        unexplored_eras = self._compute_unexplored_eras(session.profile_id, memories)
         latest_affect: AffectTag = turns[-1].affect_tag if turns else "neutral_detail"
         suggestions = self._build_adaptive_suggestions(
             memories=memories,
             language_mode=session.language_mode,
             latest_affect=latest_affect,
+            session_number=session.session_number,
+            unexplored_eras=unexplored_eras,
         )
         return SessionDetailOut(
             session=session,
@@ -2224,12 +2808,25 @@ class BiographerEngine:
         memories: list[MemoryItemOut],
         language_mode: LanguageMode,
         latest_affect: AffectTag,
+        session_number: int = 1,
+        unexplored_eras: list[LifeEra] | None = None,
     ) -> list[str]:
         use_hindi = language_mode == "hindi"
         use_english = language_mode == "english"
+        style_key = "hindi" if use_hindi else ("english" if use_english else "hinglish")
         blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
             memories
         )
+
+        def _append_safe(target: list[str], text: str) -> None:
+            if (
+                not self._text_mentions_blocked(
+                    text, blocked_keys, blocked_exact, blocked_tokens
+                )
+                and text not in target
+            ):
+                target.append(text)
+
         eligible = [
             m
             for m in memories
@@ -2244,73 +2841,136 @@ class BiographerEngine:
         for item in pool[:2]:
             if latest_affect == "grief_loss" or item.emotional_valence in ("tender_grief", "grief_loss"):
                 if use_hindi:
-                    suggestions.append(
-                        f"'{item.label}' से जुड़ी कोई शांत या स्नेह भरी याद, जिसे आप सहजता से साझा कर सकें।"
+                    _append_safe(
+                        suggestions,
+                        f"'{item.label}' से जुड़ी कोई शांत या स्नेह भरी याद, जिसे आप सहजता से साझा कर सकें।",
                     )
                 elif use_english:
-                    suggestions.append(
-                        f"A gentle, comforting memory connected to '{item.label}' that feels easy to share."
+                    _append_safe(
+                        suggestions,
+                        f"A gentle, comforting memory connected to '{item.label}' that feels easy to share.",
                     )
                 else:
-                    suggestions.append(
-                        f"'{item.label}' se judi koi shant ya sneh bhari yaad, jise aap sahajta se baant sakein."
+                    _append_safe(
+                        suggestions,
+                        f"'{item.label}' se judi koi shant ya sneh bhari yaad, jise aap sahajta se baant sakein.",
                     )
             else:
                 if use_hindi:
-                    suggestions.append(
-                        f"'{item.label}' से जुड़ा कोई अनकहा किस्सा या उस दौर का अनुभव बताइए।"
+                    _append_safe(
+                        suggestions,
+                        f"'{item.label}' से जुड़ा कोई अनकहा किस्सा या उस दौर का अनुभव बताइए।",
                     )
                 elif use_english:
-                    suggestions.append(
-                        f"Share an untold story or moment connected to '{item.label}'."
+                    _append_safe(
+                        suggestions,
+                        f"Share an untold story or moment connected to '{item.label}'.",
                     )
                 else:
-                    suggestions.append(
-                        f"'{item.label}' ke baare mein koi ankaha kissa ya us daur ka ehsaas batayein."
+                    _append_safe(
+                        suggestions,
+                        f"'{item.label}' ke baare mein koi ankaha kissa ya us daur ka ehsaas batayein.",
                     )
 
         if cues and latest_affect != "grief_loss":
             cue_label = cues[0].label
             if use_hindi:
-                suggestions.append(f"'{cue_label}' की खुशबू, स्वाद या उससे जुड़ा दृश्य याद कीजिए।")
+                _append_safe(suggestions, f"'{cue_label}' की खुशबू, स्वाद या उससे जुड़ा दृश्य याद कीजिए।")
             elif use_english:
-                suggestions.append(f"Recall a familiar scent, taste, or quiet scene around '{cue_label}'.")
+                _append_safe(suggestions, f"Recall a familiar scent, taste, or quiet scene around '{cue_label}'.")
             else:
-                suggestions.append(f"'{cue_label}' ki khushbu, swaad ya usse juda mahaul yaad kijiye.")
+                _append_safe(suggestions, f"'{cue_label}' ki khushbu, swaad ya usse juda mahaul yaad kijiye.")
+
+        if session_number > 1 and unexplored_eras and latest_affect != "grief_loss" and len(suggestions) < 3:
+            for era in unexplored_eras:
+                era_label = _ERA_PROGRESSION_LABELS[style_key].get(era, str(era))
+                if self._text_mentions_blocked(
+                    era, blocked_keys, blocked_exact, blocked_tokens
+                ) or self._text_mentions_blocked(
+                    era_label, blocked_keys, blocked_exact, blocked_tokens
+                ):
+                    continue
+                if use_hindi:
+                    _append_safe(
+                        suggestions,
+                        f"अगर आपका मन हो, तो अपने '{era_label}' के दौर से जुड़ा कोई नया किस्सा भी साझा कर सकते हैं।",
+                    )
+                elif use_english:
+                    _append_safe(
+                        suggestions,
+                        f"Whenever you feel ready, we could also share a story from your {era_label}.",
+                    )
+                else:
+                    _append_safe(
+                        suggestions,
+                        f"Agar aapka mann ho, to aap apne '{era_label}' ke daur se juda koi naya kissa bhi baant sakte hain.",
+                    )
+                break
 
         if not suggestions:
             if latest_affect == "grief_loss":
                 if use_hindi:
-                    suggestions.append("आप बिना किसी दबाव के किसी शांत और सुकून देने वाली याद पर बात कर सकते हैं।")
-                    suggestions.append("अगर आप चाहें, तो हम अभी थोड़ा रुककर किसी हल्के विषय की ओर बढ़ सकते हैं।")
+                    _append_safe(suggestions, "आप बिना किसी दबाव के किसी शांत और सुकून देने वाली याद पर बात कर सकते हैं।")
+                    _append_safe(suggestions, "अगर आप चाहें, तो हम अभी थोड़ा रुककर किसी हल्के विषय की ओर बढ़ सकते हैं।")
                 elif use_english:
-                    suggestions.append("Share a quiet, comforting memory at your own pace, with no pressure at all.")
-                    suggestions.append("If you would like, we can pause for a moment or turn gently to another topic.")
+                    _append_safe(suggestions, "Share a quiet, comforting memory at your own pace, with no pressure at all.")
+                    _append_safe(suggestions, "If you would like, we can pause for a moment or turn gently to another topic.")
                 else:
-                    suggestions.append("Aap bina kisi dabav ke kisi shant aur sukoon dene wali yaad par baat kar sakte hain.")
-                    suggestions.append("Agar aap chahein, to hum abhi thoda ruk kar kisi halke vishay par ja sakte hain.")
+                    _append_safe(suggestions, "Aap bina kisi dabav ke kisi shant aur sukoon dene wali yaad par baat kar sakte hain.")
+                    _append_safe(suggestions, "Agar aap chahein, to hum abhi thoda ruk kar kisi halke vishay par ja sakte hain.")
             elif use_hindi:
-                suggestions.extend(
-                    [
-                        "बचपन के घर या मोहल्ले की कोई खास याद साझा कीजिए।",
-                        "परिवार या मित्रों में किस व्यक्ति का आपके जीवन पर गहरा असर रहा?",
-                    ]
-                )
+                _append_safe(suggestions, "बचपन के घर या मोहल्ले की कोई खास याद साझा कीजिए।")
+                _append_safe(suggestions, "परिवार या मित्रों में किस व्यक्ति का आपके जीवन पर गहरा असर रहा?")
             elif use_english:
-                suggestions.extend(
-                    [
-                        "Share a favorite memory from your childhood home or neighborhood.",
-                        "Which family member or friend left the deepest impression on your life?",
-                    ]
-                )
+                _append_safe(suggestions, "Share a favorite memory from your childhood home or neighborhood.")
+                _append_safe(suggestions, "Which family member or friend left the deepest impression on your life?")
             else:
-                suggestions.extend(
-                    [
-                        "Apne bachpan ke ghar ya mohalle ki koi khaas yaad batayein.",
-                        "Parivar ya doston mein kis vyakti ka aapke jeevan par gehra asar raha?",
-                    ]
-                )
+                _append_safe(suggestions, "Apne bachpan ke ghar ya mohalle ki koi khaas yaad batayein.")
+                _append_safe(suggestions, "Parivar ya doston mein kis vyakti ka aapke jeevan par gehra asar raha?")
         return suggestions[:3]
+
+    def _compute_unexplored_eras(
+        self,
+        profile_id: str,
+        memories: list[MemoryItemOut],
+        *,
+        chapter_eras: set[str] | None = None,
+    ) -> list[LifeEra]:
+        if chapter_eras is None:
+            with closing(get_connection(self.config.db_path)) as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT era FROM chapters WHERE profile_id = ?",
+                    (profile_id,),
+                ).fetchall()
+                resolved_chapter_eras = {
+                    str(r["era"])
+                    for r in rows
+                    if r["era"] and str(r["era"]) in _ALL_LIFE_ERAS
+                }
+        else:
+            resolved_chapter_eras = set(chapter_eras)
+
+        memory_eras: set[str] = {
+            str(m.era)
+            for m in memories
+            if m.era and str(m.era) in _ALL_LIFE_ERAS
+        } | {
+            str(m.canonical_key)
+            for m in memories
+            if m.item_type == "era" and m.canonical_key in _ALL_LIFE_ERAS
+        }
+        covered_or_blocked_eras = memory_eras | resolved_chapter_eras
+        blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
+            memories
+        )
+        return [
+            era
+            for era in _ALL_LIFE_ERAS
+            if era not in covered_or_blocked_eras
+            and not self._text_mentions_blocked(
+                era, blocked_keys, blocked_exact, blocked_tokens
+            )
+        ]
 
     def _build_live_system_prompt(
         self,
@@ -2319,6 +2979,7 @@ class BiographerEngine:
         requested_lang: LanguageMode,
         user_affect: AffectTag,
         memories: list[MemoryItemOut],
+        unexplored_eras: list[LifeEra] | None = None,
     ) -> str:
         blocked_keys, blocked_exact, blocked_tokens = self._build_blocked_memory_filter(
             memories
@@ -2379,6 +3040,25 @@ class BiographerEngine:
             f"Current session goal: {session.session_goal}",
             "Keep replies concise (2-4 sentences) ending with at most one gentle question, never repeating earlier questions.",
         ]
+        if session.session_number == 1:
+            lines.append(
+                "Session 1 introductory arc: warmly orient the storyteller on the calm pace and life-book purpose, "
+                "and guide gently from introduction and roots -> family and household -> formative people and early memories, "
+                "always reflecting concrete user details first."
+            )
+        elif session.session_number > 1 and unexplored_eras:
+            safe_eras = [
+                era
+                for era in unexplored_eras
+                if not self._text_mentions_blocked(
+                    era, blocked_keys, blocked_exact, blocked_tokens
+                )
+            ]
+            if safe_eras:
+                lines.append(
+                    f"Session {session.session_number} progression: deepen prior threads with concrete follow-ups and, "
+                    f"when natural, gently bridge toward unexplored life eras ({', '.join(safe_eras[:3])})."
+                )
         if active_anchors:
             lines.append("Known profile memories: " + "; ".join(active_anchors))
         if excluded_labels:
@@ -2851,6 +3531,9 @@ class BiographerEngine:
                         user_affect,
                     )
                     fresh_memories = self.memory.list_memories(session.profile_id)
+                    unexplored_eras = self._compute_unexplored_eras(
+                        session.profile_id, fresh_memories
+                    )
                     assistant_text = self._local_engine.compose_reply(
                         user_text=effective_user_text,
                         user_script_mode=user_script_mode,
@@ -2860,6 +3543,7 @@ class BiographerEngine:
                         all_memories=fresh_memories,
                         prior_turns=prior_turns,
                         session=session,
+                        unexplored_eras=unexplored_eras,
                     )
                     assistant_script_mode = self.language.resolve_adaptive_language(
                         assistant_text, requested_lang
@@ -2977,11 +3661,15 @@ class BiographerEngine:
                 else self.language.detect_script_mode("", requested_lang)
             )
             user_affect = self.language.classify_affect(effective_user_text)
+            unexplored_eras = self._compute_unexplored_eras(
+                session.profile_id, memories_snapshot
+            )
             system_prompt = self._build_live_system_prompt(
                 session=session,
                 requested_lang=requested_lang,
                 user_affect=user_affect,
                 memories=memories_snapshot,
+                unexplored_eras=unexplored_eras,
             )
             messages: list[dict[str, str]] = [
                 {"role": t.role, "content": t.text}
@@ -3117,10 +3805,15 @@ class BiographerEngine:
                     )
 
         updated_memories = self.memory.list_memories(session.profile_id)
+        updated_unexplored = self._compute_unexplored_eras(
+            session.profile_id, updated_memories
+        )
         suggestions = self._build_adaptive_suggestions(
             memories=updated_memories,
             language_mode=requested_lang,
             latest_affect=user_affect,
+            session_number=session.session_number,
+            unexplored_eras=updated_unexplored,
         )
         return TurnPairOut(
             session_id=session_id,

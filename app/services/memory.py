@@ -85,6 +85,141 @@ _AFFECT_TO_VALENCE: dict[AffectTag, str] = {
     "neutral_detail": "neutral",
 }
 
+_ALL_LIFE_ERAS: tuple[LifeEra, ...] = (
+    "bachpan",
+    "youth",
+    "career",
+    "family",
+    "milestones",
+    "reflections",
+)
+
+_ERA_DISPLAY_LABELS: dict[str, dict[LifeEra, str]] = {
+    "hindi": {
+        "bachpan": "बचपन",
+        "youth": "जवानी और पढ़ाई",
+        "career": "करियर और काम",
+        "family": "परिवार और घर",
+        "milestones": "जीवन के अहम पड़ाव",
+        "reflections": "जीवन की सीख और अनुभव",
+    },
+    "english": {
+        "bachpan": "childhood",
+        "youth": "youth and college days",
+        "career": "work and career",
+        "family": "family and home",
+        "milestones": "life milestones",
+        "reflections": "life reflections",
+    },
+    "hinglish": {
+        "bachpan": "bachpan",
+        "youth": "jawani aur padhai",
+        "career": "career aur kaam",
+        "family": "parivar aur ghar",
+        "milestones": "jeevan ke ahem padav",
+        "reflections": "jeevan ki seekh aur anubhav",
+    },
+}
+
+_BLOCKED_WEAK_TOKENS: frozenset[str] = frozenset(
+    {
+        "an",
+        "at",
+        "baat",
+        "din",
+        "ghar",
+        "hain",
+        "ka",
+        "kahani",
+        "kahaani",
+        "ke",
+        "ki",
+        "ko",
+        "makaan",
+        "me",
+        "mein",
+        "of",
+        "par",
+        "samay",
+        "se",
+        "tha",
+        "the",
+        "thi",
+        "waqt",
+        "yaad",
+        "yaadein",
+        "कहानी",
+        "का",
+        "की",
+        "के",
+        "को",
+        "घर",
+        "दिन",
+        "बात",
+        "मकान",
+        "में",
+        "याद",
+        "यादें",
+        "समय",
+        "से",
+    }
+)
+
+_BLOCKED_TEXT_STOPWORDS: frozenset[str] = _GRAMMATICAL_JOINERS | frozenset(
+    {
+        "aap",
+        "aapka",
+        "aapke",
+        "aapki",
+        "about",
+        "apna",
+        "apne",
+        "apni",
+        "are",
+        "bhi",
+        "ek",
+        "hai",
+        "hum",
+        "is",
+        "kuch",
+        "kya",
+        "main",
+        "mera",
+        "mere",
+        "meri",
+        "nahi",
+        "nahin",
+        "sab",
+        "this",
+        "toh",
+        "unka",
+        "unke",
+        "unki",
+        "us",
+        "woh",
+        "yeh",
+        "आप",
+        "आपका",
+        "आपके",
+        "आपकी",
+        "इस",
+        "उस",
+        "एक",
+        "क्या",
+        "कुछ",
+        "नहीं",
+        "भी",
+        "मेरा",
+        "मेरे",
+        "मेरी",
+        "यह",
+        "वह",
+        "हम",
+        "है",
+        "हैं",
+    }
+)
+
 # Canonical trigger tokens matched against LanguageService.build_search_aliases(token)
 _PERSON_TRIGGERS: frozenset[str] = frozenset(
     {
@@ -1706,6 +1841,67 @@ class MemoryService:
 
             return previewed
 
+    def _build_blocked_text_matcher(
+        self, memories: list[MemoryItemOut]
+    ) -> Callable[[str | None], bool]:
+        blocked_keys: set[str] = set()
+        blocked_exact_forms: set[str] = set()
+        blocked_tokens: set[str] = set()
+
+        for mem in memories:
+            if mem.status not in ("deferred", "resolved", "archived"):
+                continue
+            if mem.canonical_key:
+                blocked_keys.add(mem.canonical_key.strip().casefold())
+            strong_tokens: set[str] = set()
+            weak_tokens: set[str] = set()
+            forms = [mem.label, *mem.aliases, mem.canonical_key.replace("_", " ")]
+            for form in forms:
+                nfc_form = self.language.normalize_nfc(form).strip()
+                if not nfc_form:
+                    continue
+                blocked_exact_forms.add(nfc_form.casefold())
+                cand_tokens = set(_TOKEN_SCAN_RE.findall(nfc_form))
+                cand_tokens.update(self.language.build_search_aliases(nfc_form).split())
+                for tok in cand_tokens:
+                    low = tok.casefold()
+                    if low in _BLOCKED_TEXT_STOPWORDS:
+                        continue
+                    if len(low) < 3 and (low.isascii() or len(low) < 2):
+                        continue
+                    if low in _BLOCKED_WEAK_TOKENS:
+                        weak_tokens.add(low)
+                    else:
+                        strong_tokens.add(low)
+            blocked_tokens.update(strong_tokens if strong_tokens else weak_tokens)
+
+        def _text_mentions_blocked(text: str | None) -> bool:
+            if not text:
+                return False
+            nfc = self.language.normalize_nfc(text).strip()
+            if not nfc:
+                return False
+            fold = nfc.casefold()
+            if fold in blocked_exact_forms or fold in blocked_keys:
+                return True
+            normalized = nfc.replace("_", " ")
+            tokens: set[str] = {t.casefold() for t in _TOKEN_SCAN_RE.findall(normalized)}
+            tokens.update(
+                t.casefold()
+                for t in self.language.build_search_aliases(normalized).split()
+            )
+            return bool(tokens & blocked_tokens)
+
+        return _text_mentions_blocked
+
+    @staticmethod
+    def _era_display(
+        era: LifeEra, lang_style: Literal["hindi", "hinglish", "english"]
+    ) -> str:
+        return _ERA_DISPLAY_LABELS.get(lang_style, _ERA_DISPLAY_LABELS["hinglish"]).get(
+            era, str(era)
+        )
+
     def plan_next_session(self, profile_id: str) -> SessionGoalPlanOut:
         with closing(get_connection(self.config.db_path)) as conn:
             profile_row = self._ensure_profile_exists(conn, profile_id)
@@ -1752,16 +1948,54 @@ class MemoryService:
                 """,
                 (profile_id,),
             ).fetchall()
+            chapter_rows = conn.execute(
+                "SELECT DISTINCT era FROM chapters WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchall()
+            turn_rows = conn.execute(
+                """
+                SELECT session_id, role, text
+                FROM turns
+                WHERE profile_id = ?
+                ORDER BY created_at ASC, turn_index ASC
+                """,
+                (profile_id,),
+            ).fetchall()
 
             memories = [self._row_to_memory(r) for r in memory_rows]
             skipped_deferred_count = sum(1 for m in memories if m.status == "deferred")
             is_entity_blocked = self._build_blocked_entity_matcher(memories)
+            text_mentions_blocked = self._build_blocked_text_matcher(memories)
+
+            chapter_eras: set[str] = {
+                str(r["era"])
+                for r in chapter_rows
+                if r["era"] and str(r["era"]) in _ALL_LIFE_ERAS
+            }
+            memory_eras: set[str] = {
+                str(m.era)
+                for m in memories
+                if m.era and str(m.era) in _ALL_LIFE_ERAS
+            } | {
+                str(m.canonical_key)
+                for m in memories
+                if m.item_type == "era" and m.canonical_key in _ALL_LIFE_ERAS
+            }
+            covered_or_blocked_eras = memory_eras | chapter_eras
+            unexplored_eras: list[LifeEra] = [
+                era for era in _ALL_LIFE_ERAS if era not in covered_or_blocked_eras
+            ]
+
+            prior_user_turn_count = sum(
+                1 for r in turn_rows if r["role"] == "user" and str(r["text"]).strip()
+            )
 
             eligible = [
                 m
                 for m in memories
                 if m.status in ("active", "explored")
                 and not is_entity_blocked(m.item_type, m.canonical_key, m.label, None)
+                and not text_mentions_blocked(m.label)
             ]
 
             open_threads = [m for m in eligible if m.item_type == "open_thread"]
@@ -1833,6 +2067,14 @@ class MemoryService:
                 else:
                     lang_style = "hinglish"
 
+            safe_bridge_eras: list[LifeEra] = [
+                era
+                for era in unexplored_eras
+                if not text_mentions_blocked(era)
+                and not text_mentions_blocked(self._era_display(era, lang_style))
+            ]
+            bridge_era: LifeEra | None = safe_bridge_eras[0] if safe_bridge_eras else None
+
             if not targets:
                 return self._build_cold_start_plan(
                     profile_id=profile_id,
@@ -1841,19 +2083,44 @@ class MemoryService:
                     skipped_deferred_count=skipped_deferred_count,
                     prior_hooks=prior_hooks,
                     prior_goals=prior_goals,
+                    unexplored_eras=unexplored_eras,
+                    bridge_era=bridge_era,
+                    text_mentions_blocked=text_mentions_blocked,
                 )
 
             lead = targets[0]
             secondary = targets[1] if len(targets) > 1 else None
-            cues = [m for m in eligible if m.item_type == "sensory_cue" and m.id != lead.id]
-            places = [m for m in eligible if m.item_type == "place" and m.id != lead.id]
-            people = [m for m in eligible if m.item_type == "person" and m.id != lead.id]
+            cues = [
+                m
+                for m in eligible
+                if m.item_type == "sensory_cue"
+                and m.id != lead.id
+                and not text_mentions_blocked(m.label)
+            ]
+            places = [
+                m
+                for m in eligible
+                if m.item_type == "place"
+                and m.id != lead.id
+                and not text_mentions_blocked(m.label)
+            ]
+            people = [
+                m
+                for m in eligible
+                if m.item_type == "person"
+                and m.id != lead.id
+                and not text_mentions_blocked(m.label)
+            ]
 
             supporting_cue = cues[0].label if cues else (places[0].label if places else None)
             extra_anchor = (
                 secondary.label
-                if secondary is not None
+                if secondary is not None and not text_mentions_blocked(secondary.label)
                 else (people[0].label if people else supporting_cue)
+            )
+            is_repeated_or_explored = (
+                lead.status == "explored"
+                or lead_targeted_counts.get(lead.id, 0) >= 1
             )
 
             session_goal = self._compose_unique_goal(
@@ -1862,6 +2129,9 @@ class MemoryService:
                 extra_anchor=extra_anchor,
                 lang_style=lang_style,
                 prior_goals=prior_goals,
+                bridge_era=bridge_era,
+                is_repeated_or_explored=is_repeated_or_explored,
+                text_mentions_blocked=text_mentions_blocked,
             )
             opening_hook = self._compose_unique_hook(
                 session_number=session_number,
@@ -1870,11 +2140,18 @@ class MemoryService:
                 extra_anchor=extra_anchor,
                 lang_style=lang_style,
                 prior_hooks=prior_hooks,
+                bridge_era=bridge_era,
+                is_repeated_or_explored=is_repeated_or_explored,
+                has_prior_turns=prior_user_turn_count > 0,
+                text_mentions_blocked=text_mentions_blocked,
             )
             suggestions = self._compose_suggestions(
                 targets=targets,
                 cues=cues,
                 lang_style=lang_style,
+                session_number=session_number,
+                bridge_era=bridge_era,
+                text_mentions_blocked=text_mentions_blocked,
             )
 
             return SessionGoalPlanOut(
@@ -1885,10 +2162,12 @@ class MemoryService:
                 target_thread_ids=target_thread_ids,
                 adaptive_suggestions=suggestions,
                 skipped_deferred_count=skipped_deferred_count,
+                unexplored_eras=unexplored_eras,
             )
 
-    @staticmethod
+    @classmethod
     def _build_cold_start_plan(
+        cls,
         *,
         profile_id: str,
         session_number: int,
@@ -1896,55 +2175,137 @@ class MemoryService:
         skipped_deferred_count: int,
         prior_hooks: set[str],
         prior_goals: set[str],
+        unexplored_eras: list[LifeEra] | None = None,
+        bridge_era: LifeEra | None = None,
+        text_mentions_blocked: Callable[[str | None], bool] | None = None,
     ) -> SessionGoalPlanOut:
-        if lang_style == "hindi":
-            goal_candidates = [
-                f"सत्र {session_number}: आपके बचपन, परिवार और शुरुआती यादों को समझना।",
-                f"सत्र {session_number}: आपके जीवन के ख़ास पड़ावों और प्रिय लोगों की कहानियाँ संजोना।",
-                f"सत्र {session_number}: आपके सफ़र के अनकहे पलों और अनुभवों को सुनना।",
-            ]
-            hook_candidates = [
-                "नमस्ते! आपकी जीवन-कथा शुरू करने के लिए, आप अपने बचपन के किस घर या प्यारी याद से शुरुआत करना चाहेंगे?",
-                "नमस्ते! आज की बातचीत में आप अपने परिवार या पुराने दिनों का कौन-सा किस्सा साझा करना चाहेंगे?",
-                "नमस्ते! आइए आपकी ज़िंदगी के एक नए पहलू से जुड़ते हैं — कौन-सी याद आज आपके दिल के सबसे करीब है?",
-            ]
-            suggestions = [
-                "बचपन के घर और आँगन की कोई ख़ास याद बताइए।",
-                "परिवार के किस व्यक्ति का आपके जीवन पर सबसे गहरा असर रहा?",
-                "कोई ऐसा त्योहार या मौसम जो आपको आज भी मुस्कुराने पर मजबूर कर दे?",
-            ]
-        elif lang_style == "english":
-            goal_candidates = [
-                f"Session {session_number}: Gently exploring your childhood, family, and earliest memories.",
-                f"Session {session_number}: Gathering stories of the people and milestones closest to your heart.",
-                f"Session {session_number}: Listening to the quiet, meaningful chapters of your life journey.",
-            ]
-            hook_candidates = [
-                "Welcome. To begin your life story, which childhood home or cherished memory would you like to revisit first?",
-                "Hello and welcome. In today's conversation, which family story or moment from your early years feels closest to your heart?",
-                "Welcome back. Let us step gently into another chapter of your journey — which memory would you like to share today?",
-            ]
-            suggestions = [
-                "Share a favorite memory from your childhood home or neighborhood.",
-                "Who in your family shaped you most with their kindness or wisdom?",
-                "Is there a festival, meal, or season that still brings back vivid memories?",
-            ]
+        is_blocked = text_mentions_blocked or (lambda _t: False)
+        resolved_unexplored = (
+            list(unexplored_eras) if unexplored_eras is not None else list(_ALL_LIFE_ERAS)
+        )
+        era_label = (
+            cls._era_display(bridge_era, lang_style)
+            if bridge_era is not None
+            else None
+        )
+
+        if session_number == 1:
+            if lang_style == "hindi":
+                goal_candidates = [
+                    f"सत्र {session_number}: परिचय, परिवार की जड़ों और आपकी जीवन-पुस्तिका की शांत शुरुआत।",
+                    f"सत्र {session_number}: आपके शुरुआती दिनों, घर और परिवार की प्रिय यादों को सुनना।",
+                    f"सत्र {session_number}: आपकी कहानी की सहज शुरुआत — आपका परिचय, परिवार और शुरुआती पल।",
+                ]
+                hook_candidates = [
+                    "नमस्ते! मैं आपका जीवन-कथा साथी हूँ — हम बिल्कुल आपकी सहज गति से चलेंगे और आपकी बातों से धीरे-धीरे आपकी जीवन-पुस्तिका तैयार होगी। शुरुआत के लिए, क्या आप अपना परिचय देना चाहेंगे — आपका बचपन किस शहर या घर में बीता और परिवार में कौन-कौन थे?",
+                    "नमस्ते! आपका स्वागत है — यहाँ कोई जल्दबाज़ी नहीं है, आप अपनी पसंद की गति से अपनी जीवन-पुस्तिका के पन्ने जोड़ सकते हैं। आइए आपके परिचय और जड़ों से शुरू करते हैं: आप कहाँ पले-बढ़े और घर का माहौल कैसा था?",
+                    "नमस्ते! आज हम आपकी जीवन-कथा की शांत शुरुआत कर रहे हैं, जिसे हम आगे अध्यायों में संजोएंगे। पहले अपने बारे में बताइए — आपके शुरुआती साल कहाँ गुज़रे और आपके परिवार में कौन-कौन रहे?",
+                ]
+                suggestions = [
+                    "अपना संक्षिप्त परिचय और अपने जन्मस्थान या बचपन के शहर के बारे में बताइए।",
+                    "अपने बचपन के घर, आँगन और परिवार के सदस्यों के बारे में साझा कीजिए।",
+                    "परिवार या शुरुआती दिनों के किस व्यक्ति का आपके जीवन पर सबसे गहरा असर रहा?",
+                ]
+            elif lang_style == "english":
+                goal_candidates = [
+                    f"Session {session_number}: Warm introduction, your roots, and beginning your life story book at your own pace.",
+                    f"Session {session_number}: Getting to know your background, family home, and earliest memories.",
+                    f"Session {session_number}: Opening your life story gently with your roots and early family life.",
+                ]
+                hook_candidates = [
+                    "Welcome. I am your biographer companion, and we will move entirely at your own pace as your stories gradually take shape into a personal life book. To begin gently, could you introduce yourself and tell me where your roots are — where you grew up and who was in your family home?",
+                    "Hello and welcome. There is no rush at all here; together we will gather your memories into chapters of your life book. To start, how would you like to introduce yourself, your hometown, and the household you grew up in?",
+                    "Welcome to your first session. Whenever you feel comfortable, we will weave your spoken memories into your story — let us begin with your roots and earliest home.",
+                ]
+                suggestions = [
+                    "Introduce yourself briefly — where you were born or spent your early years.",
+                    "Describe your childhood home, neighborhood, and the family members around you.",
+                    "Who in your early life left the deepest impression through their kindness or wisdom?",
+                ]
+            else:
+                goal_candidates = [
+                    f"Session {session_number}: Aapka parichay, parivar ki jadein aur aapki jeevan-pustika ki shant shuruat.",
+                    f"Session {session_number}: Aapke shuruati dinon, ghar aur parivar ke logon ko samajhna.",
+                    f"Session {session_number}: Aapki kahani ki sahaj shuruat — parichay, mool aur bachpan ki yaadein.",
+                ]
+                hook_candidates = [
+                    "Namaste! Main aapka biographer saathi hoon — hum bilkul aapki sahaj raftar se chalenge, aur aapki baaton se dheere-dheere aapki jeevan-kahani ki kitab taiyar hogi. Shuruat ke liye, kya aap apna parichay dena chahenge — aapka bachpan kis shehar ya ghar mein beeta aur parivar mein kaun-kaun the?",
+                    "Namaste! Aapka swagat hai — yahan koi jaldi nahi hai, aap apni marzi ki raftar se apni kahani ke adhyay jod sakte hain. Aaiye aapke parichay aur jadon se shuru karte hain: aap kahan pale-badhe aur ghar ka mahaul kaisa tha?",
+                    "Namaste! Aaj hum aapki jeevan-katha ki shant shuruat kar rahe hain. Sabse pehle apne baare mein batayein — aapke shuruati saal kahan guzre aur parivar mein kaun-kaun log the?",
+                ]
+                suggestions = [
+                    "Apna parichay aur apne janmasthan ya bachpan ke shehar ke baare mein batayein.",
+                    "Apne bachpan ke ghar, mohalle aur parivar ke sadasyon ke baare mein saajha karein.",
+                    "Shuruati dinon mein kis vyakti se aapko sabse zyada sneh aur seekh mili?",
+                ]
         else:
-            goal_candidates = [
-                f"Session {session_number}: Aapke bachpan, parivar aur shuruati yaadon ko samajhna.",
-                f"Session {session_number}: Aapke jeevan ke khaas mod aur priya logon ke kisse sanjona.",
-                f"Session {session_number}: Aapke safar ke naye pehlu aur ankahe anubhav sunna.",
-            ]
-            hook_candidates = [
-                "Namaste! Aapki zindagi ki kahani shuru karne ke liye, aap apne bachpan ke kis ghar ya pyaari yaad se shuru karna chahenge?",
-                "Namaste! Aaj ki baat-cheet mein aap apne parivar ya purane dinon ka kaun-sa kissa batana chahenge?",
-                "Namaste! Aaiye aapke safar ke ek naye mod par chalte hain — aaj kaun-si yaad aapke dil ke sabse kareeb hai?",
-            ]
-            suggestions = [
-                "Apne bachpan ke ghar ya mohalle ki koi pyaari yaad batayein.",
-                "Parivar mein kis vyakti se aapko sabse zyada seekh aur sneh mila?",
-                "Koi tyohar, khana ya mausam jo aaj bhi aapko purane din yaad dila deta hai?",
-            ]
+            if lang_style == "hindi":
+                era_phrase_hi = (
+                    f"'{era_label}' वाले हिस्से" if era_label else "किसी नए पड़ाव"
+                )
+                goal_candidates = [
+                    f"सत्र {session_number}: आपके जीवन के {era_phrase_hi} और अनकहे अनुभवों को आगे सुनना।",
+                    f"सत्र {session_number}: आपकी जीवन-यात्रा के नए अध्यायों और यादों से जुड़ना।",
+                    f"सत्र {session_number}: आपकी सुविधानुसार अगले जीवन-अनुभवों को संजोना।",
+                ]
+                hook_candidates = [
+                    f"नमस्ते! सत्र {session_number} में हम बिल्कुल आपकी सहज गति से आगे बढ़ेंगे — आज आप अपने जीवन के {era_phrase_hi} या किसी नई याद के बारे में क्या साझा करना चाहेंगे?",
+                    f"सत्र {session_number} में आपका स्वागत है। आज आप किस नए अनुभव, प्रिय मित्र या महत्वपूर्ण मोड़ की कहानी सुनाना चाहेंगे?",
+                    f"आइए सत्र {session_number} में आपकी जीवन-यात्रा के एक नए पन्ने से जुड़ते हैं — कौन-सी याद आज आपके मन में सबसे ताज़ा है?",
+                ]
+                suggestions = [
+                    f"अपने जीवन के {era_phrase_hi} से जुड़ा कोई यादगार अनुभव साझा कीजिए।",
+                    "किसी पुराने मित्र, मार्गदर्शक या महत्वपूर्ण निर्णय का किस्सा बताइए।",
+                    "ऐसा कोई पल जिसने आपके जीवन की दिशा या सोच को बदल दिया?",
+                ]
+                safe_fallback_goal = f"सत्र {session_number}: आपकी सुविधानुसार जीवन-कथा के अगले अनुभव सुनना।"
+                safe_fallback_hook = f"सत्र {session_number} में हम आपकी सुविधा के अनुसार चलेंगे — आज आप किस नई बात को साझा करना चाहेंगे?"
+            elif lang_style == "english":
+                era_phrase_en = (
+                    f"your {era_label}" if era_label else "a new chapter of your journey"
+                )
+                goal_candidates = [
+                    f"Session {session_number}: Exploring {era_phrase_en} and fresh chapters of your life story.",
+                    f"Session {session_number}: Continuing your story with new people, milestones, and reflections.",
+                    f"Session {session_number}: Listening at your own pace to the next chapter you wish to share.",
+                ]
+                hook_candidates = [
+                    f"Welcome back to Session {session_number}. Whenever you feel ready, would you like to explore {era_phrase_en} or share another memory from your journey?",
+                    f"In Session {session_number}, we can share whichever path feels right to you — what story, turning point, or quiet memory comes to mind today?",
+                    f"Thank you for continuing your story in Session {session_number}. Which chapter or memory would you like to share next at your own pace?",
+                ]
+                suggestions = [
+                    f"Share a memorable moment from {era_phrase_en}.",
+                    "Tell a story about an old friend, mentor, or turning point in your life.",
+                    "Reflect on a quiet lesson or decision that shaped your path.",
+                ]
+                safe_fallback_goal = f"Session {session_number}: Continuing your life story at your own pace."
+                safe_fallback_hook = f"Welcome back to Session {session_number}. At your own pace, which new memory or reflection would you like to share today?"
+            else:
+                era_phrase_hg = (
+                    f"'{era_label}' daur" if era_label else "kisi naye padav"
+                )
+                goal_candidates = [
+                    f"Session {session_number}: Aapke jeevan ke {era_phrase_hg} aur naye anubhavon ko aage sunna.",
+                    f"Session {session_number}: Aapki kahani ke agle adhyayon aur ankahe kisson se judna.",
+                    f"Session {session_number}: Aapki sahajta ke saath jeevan ke kisi naye mod ko samajhna.",
+                ]
+                hook_candidates = [
+                    f"Namaste! Session {session_number} mein hum aapki sahaj raftar se aage badhenge — aaj aap apne jeevan ke {era_phrase_hg} ya kisi nayi yaad ke baare mein kya baantna chahenge?",
+                    f"Session {session_number} mein aapka swagat hai. Aaj aap kis naye mod, purane dost ya kisi khaas faisle ka kissa sunana chahenge?",
+                    f"Aaiye Session {session_number} mein aapki kahani ke ek naye panne par chalte hain — aaj kaun-si baat aapke mann mein sabse kareeb hai?",
+                ]
+                suggestions = [
+                    f"Apne jeevan ke {era_phrase_hg} se juda koi yaadgar kissa batayein.",
+                    "Kisi purane dost, mentor ya kisi ahem mod ki kahani saajha karein.",
+                    "Koi aisi seekh ya anubhav jisne aapke nazariye ko gehra kiya?",
+                ]
+                safe_fallback_goal = f"Session {session_number}: Aapki sahajta ke saath agle anubhavon ko sunna."
+                safe_fallback_hook = f"Namaste! Session {session_number} mein aap apni sahajta se koi nayi yaad ya anubhav baant sakte hain — aaj kis baat se shuru karein?"
+
+            goal_candidates = [g for g in goal_candidates if not is_blocked(g)] or [safe_fallback_goal]
+            hook_candidates = [h for h in hook_candidates if not is_blocked(h)] or [safe_fallback_hook]
+            suggestions = [s for s in suggestions if not is_blocked(s)]
 
         goal = next((g for g in goal_candidates if g not in prior_goals), goal_candidates[0])
         hook = next((h for h in hook_candidates if h not in prior_hooks), hook_candidates[0])
@@ -1954,48 +2315,76 @@ class MemoryService:
             session_goal=goal,
             opening_hook=hook,
             target_thread_ids=[],
-            adaptive_suggestions=suggestions,
+            adaptive_suggestions=suggestions[:3],
             skipped_deferred_count=skipped_deferred_count,
+            unexplored_eras=resolved_unexplored,
         )
 
-    @staticmethod
+    @classmethod
     def _compose_unique_goal(
+        cls,
         *,
         session_number: int,
         lead: MemoryItemOut,
         extra_anchor: str | None,
         lang_style: Literal["hindi", "hinglish", "english"],
         prior_goals: set[str],
+        bridge_era: LifeEra | None = None,
+        is_repeated_or_explored: bool = False,
+        text_mentions_blocked: Callable[[str | None], bool] | None = None,
     ) -> str:
+        is_blocked = text_mentions_blocked or (lambda _t: False)
+        safe_extra = extra_anchor if extra_anchor and not is_blocked(extra_anchor) else None
         era_hint = f" ({lead.era})" if lead.era else ""
+        era_label = (
+            cls._era_display(bridge_era, lang_style)
+            if bridge_era is not None
+            else None
+        )
+        is_grief = lead.emotional_valence in ("tender_grief", "grief_loss")
+
+        priority_goal: str | None = None
         if lang_style == "hindi":
             templates = [
                 f"सत्र {session_number}: '{lead.label}'{era_hint} से जुड़ी यादों को गहराई से जानना।",
                 f"सत्र {session_number}: '{lead.label}' के अनछुए पहलुओं और भावनाओं को सुनना।",
-                f"सत्र {session_number}: '{lead.label}' के साथ '{extra_anchor or 'आपके सफ़र'}' के अनुभव जोड़ना।",
+                f"सत्र {session_number}: '{lead.label}' के साथ '{safe_extra or 'आपके सफ़र'}' के अनुभव जोड़ना।",
             ]
+            if session_number > 1 and is_repeated_or_explored and era_label and not is_grief:
+                priority_goal = f"सत्र {session_number}: '{lead.label}' की यादों को आगे बढ़ाना और '{era_label}' के दौर से जुड़ना।"
+            safe_fallback = f"सत्र {session_number}: '{lead.label}' से जुड़ी यादों को सहजता से सुनना।"
         elif lang_style == "english":
             templates = [
                 f"Session {session_number}: Exploring memories around '{lead.label}'{era_hint} in greater depth.",
                 f"Session {session_number}: Following new threads and feelings connected to '{lead.label}'.",
-                f"Session {session_number}: Connecting '{lead.label}' with '{extra_anchor or 'your life journey'}'.",
+                f"Session {session_number}: Connecting '{lead.label}' with '{safe_extra or 'your life journey'}'.",
             ]
+            if session_number > 1 and is_repeated_or_explored and era_label and not is_grief:
+                priority_goal = f"Session {session_number}: Deepening memories around '{lead.label}' and gently bridging toward your {era_label}."
+            safe_fallback = f"Session {session_number}: Exploring memories around '{lead.label}' at your own pace."
         else:
             templates = [
                 f"Session {session_number}: '{lead.label}'{era_hint} se judi yaadon ko gehrai se samajhna.",
                 f"Session {session_number}: '{lead.label}' ke naye pehluon aur kisson ko aage badhana.",
-                f"Session {session_number}: '{lead.label}' ke saath '{extra_anchor or 'aapke safar'}' ke anubhav jodna.",
+                f"Session {session_number}: '{lead.label}' ke saath '{safe_extra or 'aapke safar'}' ke anubhav jodna.",
             ]
+            if session_number > 1 and is_repeated_or_explored and era_label and not is_grief:
+                priority_goal = f"Session {session_number}: '{lead.label}' ke agle pehluon ko samajhna aur '{era_label}' ki or badhna."
+            safe_fallback = f"Session {session_number}: '{lead.label}' se judi yaadon ko sahajta se samajhna."
 
         idx = (session_number - 1) % len(templates)
         ordered = templates[idx:] + templates[:idx]
-        for cand in ordered:
+        if priority_goal is not None:
+            ordered = [priority_goal, *ordered]
+        filtered = [c for c in ordered if not is_blocked(c)] or [safe_fallback]
+        for cand in filtered:
             if cand not in prior_goals:
                 return cand
-        return f"{ordered[0]} (#{session_number})"
+        return f"{filtered[0]} (#{session_number})"
 
-    @staticmethod
+    @classmethod
     def _compose_unique_hook(
+        cls,
         *,
         session_number: int,
         lead: MemoryItemOut,
@@ -2003,12 +2392,25 @@ class MemoryService:
         extra_anchor: str | None,
         lang_style: Literal["hindi", "hinglish", "english"],
         prior_hooks: set[str],
+        bridge_era: LifeEra | None = None,
+        is_repeated_or_explored: bool = False,
+        has_prior_turns: bool = False,
+        text_mentions_blocked: Callable[[str | None], bool] | None = None,
     ) -> str:
-        cue_part_hi = f" और '{supporting_cue}'" if supporting_cue else ""
-        cue_part_hg = f" aur '{supporting_cue}'" if supporting_cue else ""
-        cue_part_en = f" and '{supporting_cue}'" if supporting_cue else ""
+        is_blocked = text_mentions_blocked or (lambda _t: False)
+        safe_cue = supporting_cue if supporting_cue and not is_blocked(supporting_cue) else None
+        safe_extra = extra_anchor if extra_anchor and not is_blocked(extra_anchor) else None
+        cue_part_hi = f" और '{safe_cue}'" if safe_cue else ""
+        cue_part_hg = f" aur '{safe_cue}'" if safe_cue else ""
+        cue_part_en = f" and '{safe_cue}'" if safe_cue else ""
         is_grief = lead.emotional_valence in ("tender_grief", "grief_loss")
+        era_label = (
+            cls._era_display(bridge_era, lang_style)
+            if bridge_era is not None
+            else None
+        )
 
+        priority_hook: str | None = None
         if lang_style == "hindi":
             if is_grief:
                 templates = [
@@ -2019,8 +2421,13 @@ class MemoryService:
                 templates = [
                     f"पिछली बार आपने '{lead.label}' का ज़िक्र किया था — आज आप उससे जुड़े किस पल को सबसे पहले याद करना चाहेंगे?",
                     f"सत्र {session_number} की शुरुआत '{lead.label}'{cue_part_hi} से करते हैं: उस दौर का माहौल या कोई ख़ास बात आज भी कैसी लगती है?",
-                    f"आपकी कहानी में '{lead.label}' बहुत ख़ास है{f' और {extra_anchor} भी' if extra_anchor else ''} — उस समय की कौन-सी छोटी-सी बात आपको आज भी याद है?",
+                    f"आपकी कहानी में '{lead.label}' बहुत ख़ास है{f' और {safe_extra} भी' if safe_extra else ''} — उस समय की कौन-सी छोटी-सी बात आपको आज भी याद है?",
                 ]
+                if session_number > 1 and is_repeated_or_explored and era_label:
+                    priority_hook = f"पिछली बातचीत में '{lead.label}'{cue_part_hi} का ज़िक्र आया था — आज आप उसका कौन-सा अनकहा पल जोड़ना चाहेंगे, या अपने '{era_label}' के दौर की ओर बढ़ना चाहेंगे?"
+                elif session_number > 1 and has_prior_turns:
+                    priority_hook = f"पिछली बात को आगे बढ़ाते हुए — '{lead.label}'{cue_part_hi} से जुड़े किस दृश्य, आवाज़ या व्यक्ति की याद आज सबसे पहले आती है?"
+            safe_fallback = f"'{lead.label}' से जुड़ी कोई सहज याद आप जब चाहें साझा कर सकते हैं।"
         elif lang_style == "english":
             if is_grief:
                 templates = [
@@ -2029,10 +2436,15 @@ class MemoryService:
                 ]
             else:
                 templates = [
-                    f"Last time you mentioned '{lead.label}' — which moment from that part of your life comes to mind first today?",
-                    f"Let us begin Session {session_number} with '{lead.label}'{cue_part_en}: what did that time look and feel like for you?",
-                    f"'{lead.label}' holds a special place in your story{f', alongside {extra_anchor}' if extra_anchor else ''} — what small detail from those days still stays with you?",
+                    f"Last time you shared about '{lead.label}' — which memory from that part of your life comes to mind first today?",
+                    f"Let us begin Session {session_number} with '{lead.label}'{cue_part_en}: what warm detail or memory from that time comes back to you?",
+                    f"'{lead.label}' holds a special place in your story{f', alongside {safe_extra}' if safe_extra else ''} — what small detail from those days still stays with you?",
                 ]
+                if session_number > 1 and is_repeated_or_explored and era_label:
+                    priority_hook = f"Earlier we touched on '{lead.label}'{cue_part_en} — is there one more specific memory you would like to share there, or would you like to explore your {era_label} today?"
+                elif session_number > 1 and has_prior_turns:
+                    priority_hook = f"Continuing from the memory you shared around '{lead.label}'{cue_part_en} — which scene, voice, or person from those days do you remember most clearly?"
+            safe_fallback = f"Whenever you feel ready in Session {session_number}, what gentle memory around '{lead.label}' comes to mind?"
         else:
             if is_grief:
                 templates = [
@@ -2043,67 +2455,106 @@ class MemoryService:
                 templates = [
                     f"Pichhli baat-cheet mein aapne '{lead.label}' ka zikr kiya tha — aaj aap usse jude kis pal ko sabse pehle yaad karna chahenge?",
                     f"Session {session_number} ki shuruat '{lead.label}'{cue_part_hg} se karte hain: us daur ka mahaul aur koi khaas kissa aap kaise yaad karte hain?",
-                    f"Aapki kahani mein '{lead.label}' bahut khaas hai{f' aur {extra_anchor} bhi' if extra_anchor else ''} — us samay ki kaun-si chhoti-si baat aaj bhi aapko yaad aati hai?",
+                    f"Aapki kahani mein '{lead.label}' bahut khaas hai{f' aur {safe_extra} bhi' if safe_extra else ''} — us samay ki kaun-si chhoti-si baat aaj bhi aapko yaad aati hai?",
                 ]
+                if session_number > 1 and is_repeated_or_explored and era_label:
+                    priority_hook = f"Pichhli baar '{lead.label}'{cue_part_hg} ki baat hui thi — aaj aap uska koi ankaha pehlu batana chahenge, ya apne '{era_label}' ke dinon ki taraf badhna chahenge?"
+                elif session_number > 1 and has_prior_turns:
+                    priority_hook = f"Pichhli baat ko aage badhate hue — '{lead.label}'{cue_part_hg} ke daur ka kaun-sa khaas drishya ya vyakti aaj sabse pehle yaad aata hai?"
+            safe_fallback = f"Session {session_number} mein aap jab sahaj hon, '{lead.label}' se judi koi yaad baant sakte hain?"
 
         idx = (session_number - 1) % len(templates)
         ordered = templates[idx:] + templates[:idx]
-        for cand in ordered:
+        if priority_hook is not None:
+            ordered = [priority_hook, *ordered]
+        filtered = [c for c in ordered if not is_blocked(c)] or [safe_fallback]
+        for cand in filtered:
             if cand not in prior_hooks:
                 return cand
-        return f"[Session {session_number}] {ordered[0]}"
+        prefix = f"[सत्र {session_number}]" if lang_style == "hindi" else f"[Session {session_number}]"
+        return f"{prefix} {filtered[0]}"
 
-    @staticmethod
+    @classmethod
     def _compose_suggestions(
+        cls,
         *,
         targets: list[MemoryItemOut],
         cues: list[MemoryItemOut],
         lang_style: Literal["hindi", "hinglish", "english"],
+        session_number: int = 1,
+        bridge_era: LifeEra | None = None,
+        text_mentions_blocked: Callable[[str | None], bool] | None = None,
     ) -> list[str]:
+        is_blocked = text_mentions_blocked or (lambda _t: False)
         suggestions: list[str] = []
+        has_grief = any(
+            t.emotional_valence in ("tender_grief", "grief_loss") for t in targets[:2]
+        )
+
+        def _append_safe(text: str) -> None:
+            if not is_blocked(text) and text not in suggestions:
+                suggestions.append(text)
+
         for idx, item in enumerate(targets[:2]):
             if item.emotional_valence in ("tender_grief", "grief_loss"):
                 if lang_style == "hindi":
-                    suggestions.append(
+                    _append_safe(
                         f"'{item.label}' से जुड़ी कोई शांत या स्नेह भरी याद, जिसे आप सहजता से साझा कर सकें।"
                     )
                 elif lang_style == "english":
-                    suggestions.append(
+                    _append_safe(
                         f"A quiet or tender memory of '{item.label}' that feels comfortable to share at your own pace."
                     )
                 else:
-                    suggestions.append(
+                    _append_safe(
                         f"'{item.label}' se judi koi shant ya sneh bhari yaad, jise aap sahajta se baant sakein."
                     )
             else:
                 if lang_style == "hindi":
-                    suggestions.append(
+                    _append_safe(
                         f"'{item.label}' के बारे में कोई अनकहा किस्सा या उस समय की खास भावना बताइए।"
                     )
                 elif lang_style == "english":
-                    suggestions.append(
+                    _append_safe(
                         f"Share an untold story or feeling connected to '{item.label}'."
                     )
                 else:
-                    suggestions.append(
+                    _append_safe(
                         f"'{item.label}' ke baare mein koi ankaha kissa ya us samay ka ehsaas batayein."
                     )
             if idx == 0 and cues:
                 cue_label = cues[0].label
                 if lang_style == "hindi":
-                    suggestions.append(f"'{cue_label}' से जुड़ी खुशबू, स्वाद या दृश्य याद कीजिए।")
+                    _append_safe(f"'{cue_label}' से जुड़ी खुशबू, स्वाद या दृश्य याद कीजिए।")
                 elif lang_style == "english":
-                    suggestions.append(
+                    _append_safe(
                         f"Recall a familiar scent, taste, or scene connected with '{cue_label}'."
                     )
                 else:
-                    suggestions.append(f"'{cue_label}' se judi khushbu, swaad ya mahaul ko yaad kijiye.")
+                    _append_safe(
+                        f"'{cue_label}' se judi khushbu, swaad ya mahaul ko yaad kijiye."
+                    )
+
+        if session_number > 1 and bridge_era is not None and not has_grief and len(suggestions) < 3:
+            era_label = cls._era_display(bridge_era, lang_style)
+            if lang_style == "hindi":
+                _append_safe(
+                    f"अगर आपका मन हो, तो अपने '{era_label}' के दौर से जुड़ा कोई नया किस्सा भी साझा कर सकते हैं।"
+                )
+            elif lang_style == "english":
+                _append_safe(
+                    f"Whenever you feel ready, we could also share a story from your {era_label}."
+                )
+            else:
+                _append_safe(
+                    f"Agar aapka mann ho, to aap apne '{era_label}' ke daur se juda koi naya kissa bhi baant sakte hain."
+                )
 
         if len(suggestions) < 3:
             if lang_style == "hindi":
-                suggestions.append("उस दौर में आपके साथ कौन-से लोग थे जिन्होंने आपको हिम्मत या खुशी दी?")
+                _append_safe("उस दौर में आपके साथ कौन-से लोग थे जिन्होंने आपको हिम्मत या खुशी दी?")
             elif lang_style == "english":
-                suggestions.append("Who stood beside you during those days and gave you strength or joy?")
+                _append_safe("Who stood beside you during those days and gave you strength or joy?")
             else:
-                suggestions.append("Us daur mein aapke saath kaun-se log the jinhone aapko himmat ya khushi di?")
+                _append_safe("Us daur mein aapke saath kaun-se log the jinhone aapko himmat ya khushi di?")
         return suggestions[:3]
