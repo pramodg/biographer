@@ -124,6 +124,13 @@ class TestM7WebE2E(unittest.TestCase):
                     # Start Session 1
                     page.click("#new-session-btn")
                     page.wait_for_selector("#transcript-feed .turn-bubble.role-assistant")
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
+                    self.assertTrue(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
 
                     # Turn 1: Hinglish
                     page.fill(
@@ -253,6 +260,10 @@ class TestM7WebE2E(unittest.TestCase):
                     # Start Session 1 & submit rich turns including emoji + Devanagari + XSS payload
                     page.click("#new-session-btn")
                     page.wait_for_selector("#transcript-feed .turn-bubble")
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
 
                     xss_turn = (
                         '🌺 1998 mein Bachpan mein Nani aur मेरी नानी 🪔 '
@@ -527,6 +538,10 @@ class TestM7WebE2E(unittest.TestCase):
                     # Session 1: mention Nani + नानी + College hostel
                     page.click("#new-session-btn")
                     page.wait_for_selector("#transcript-feed .turn-bubble")
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
                     hook1 = page.locator("#session-opening-hook").inner_text()
                     page.fill("#interview-input", "Bachpan mein Nani ke ghar jaate the")
                     page.click("#interview-send-btn")
@@ -576,6 +591,10 @@ class TestM7WebE2E(unittest.TestCase):
                     )
                     hook2 = page.locator("#session-opening-hook").inner_text()
                     self.assertNotEqual(hook1, hook2)
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
 
                     page.fill("#interview-input", "Is baare mein baat nahi karni")
                     page.click("#interview-send-btn")

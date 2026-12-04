@@ -473,6 +473,10 @@ console.log("PARITY_OK", enKeys.length);
                         timeout=10000,
                     )
                     pre_epoch = page.evaluate("() => window.__biographerLiveDiag().connectionEpoch")
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
                     page.fill("#interview-input", "Keep this unsaved interview draft")
                     page.locator("#session-raw-logs-details > summary").click()
                     page.wait_for_function(
@@ -678,6 +682,10 @@ console.log("PARITY_OK", enKeys.length);
 
                     # Adaptive turns over Live WS starting in default "hinglish":
                     # (i) English with Indian proper nouns + homographs ("main", "Lucknow")
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
                     page.fill(
                         "#interview-input",
                         "The main gate of our Lucknow home where my grandmother lived",

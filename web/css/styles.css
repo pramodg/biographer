@@ -496,7 +496,7 @@ textarea:disabled {
    ========================================================================== */
 .app-main {
   max-width: 1120px;
-  margin: 24px auto;
+  margin: 18px auto;
   padding: 0 24px;
 }
 
@@ -732,11 +732,11 @@ h3 {
    Interview Voice Studio (Single-Column Centered Stage)
    ========================================================================== */
 .interview-studio {
-  max-width: 780px;
+  max-width: 820px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
   min-width: 0;
   width: 100%;
 }
@@ -750,7 +750,7 @@ h3 {
   background: var(--surface);
   border: 1px solid var(--hairline);
   border-radius: 14px;
-  padding: 10px 14px;
+  padding: 8px 14px;
   box-shadow: var(--shadow-soft);
   min-width: 0;
 }
@@ -1298,11 +1298,11 @@ mark.story-highlight.mark--applied {
   background: var(--surface);
   border: 1px solid var(--hairline);
   border-radius: 18px;
-  padding: 18px 20px;
+  padding: 12px 16px;
   box-shadow: var(--shadow-sheet);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -1312,28 +1312,59 @@ mark.story-highlight.mark--applied {
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
   max-width: 100%;
+}
+
+@media (min-width: 721px) {
+  .live-stage-row {
+    flex-wrap: nowrap;
+  }
 }
 
 .voice-stage {
   --vu-scale: 1;
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
   max-width: 100%;
-  flex: 1 1 240px;
+  flex: 1 1 260px;
 }
 
 .voice-orb {
   position: relative;
-  width: 72px;
-  height: 72px;
-  flex: 0 0 72px;
+  width: 84px;
+  height: 84px;
+  flex: 0 0 84px;
   display: grid;
   place-items: center;
+}
+
+.voice-orb-btn {
+  width: 84px;
+  height: 84px;
+  min-width: 84px;
+  min-height: 84px;
+  flex: 0 0 84px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform 0.16s ease;
+}
+
+.voice-orb-btn:hover:not(:disabled) {
+  transform: scale(1.03);
+}
+
+.voice-orb-btn:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .voice-orb-ring {
@@ -1347,8 +1378,8 @@ mark.story-highlight.mark--applied {
 }
 
 .voice-orb-core {
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
   border-radius: 999px;
   background: radial-gradient(circle at 32% 28%, #73685E 0%, #4A433D 75%, #342E2A 100%);
   box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.35), 0 4px 10px rgba(28, 25, 23, 0.16);
@@ -1421,6 +1452,7 @@ mark.story-highlight.mark--applied {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .voice-orb-btn,
   .voice-orb-core,
   .voice-orb-ring,
   .live-vu-fill {
@@ -1428,6 +1460,8 @@ mark.story-highlight.mark--applied {
     transition: none !important;
   }
 
+  .voice-orb-btn:hover:not(:disabled),
+  .voice-orb-btn:active:not(:disabled),
   .voice-stage[data-live-state="user_speaking"] .voice-orb-core,
   .voice-stage[data-live-state="user_speaking"] .voice-orb-ring {
     transform: none !important;
@@ -1437,9 +1471,16 @@ mark.story-highlight.mark--applied {
 .voice-stage-meta {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
+}
+
+.live-stage-hint {
+  margin: 0;
+  font-size: calc(14.5px * var(--font-scale));
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .live-vu-meter {
@@ -1464,14 +1505,45 @@ mark.story-highlight.mark--applied {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  justify-content: flex-end;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
+  flex: 0 0 auto;
+}
+
+@media (min-width: 721px) {
+  .live-controls-row {
+    flex-wrap: nowrap;
+  }
+
+  .live-controls-row .btn-sm {
+    padding: 8px 11px;
+    white-space: nowrap;
+  }
+}
+
+.live-tts-notice {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-recessed);
+  font-size: calc(13.5px * var(--font-scale));
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 721px) {
+  .live-tts-notice {
+    max-height: 40px;
+    overflow: hidden;
+  }
 }
 
 .live-caption-preview {
-  font-size: calc(16px * var(--font-scale));
-  line-height: 1.55;
+  font-size: calc(15px * var(--font-scale));
+  line-height: 1.4;
   min-height: 1.2em;
   overflow-wrap: anywhere;
   max-width: 100%;
@@ -1479,6 +1551,75 @@ mark.story-highlight.mark--applied {
 
 .live-caption-preview:empty {
   display: none;
+}
+
+.interview-type-details {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  padding: 6px 14px;
+  box-shadow: var(--shadow-soft);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.interview-type-summary {
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+  cursor: pointer;
+  font-weight: 700;
+  font-size: calc(16px * var(--font-scale));
+  line-height: 1.35;
+  color: var(--ink);
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.interview-type-summary::-webkit-details-marker {
+  display: none;
+}
+
+.interview-type-summary::before {
+  content: "▸";
+  flex: 0 0 auto;
+  font-size: 16px;
+  color: var(--accent);
+}
+
+.interview-type-details[open] > .interview-type-summary::before {
+  content: "▾";
+}
+
+.interview-type-body {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 720px) {
+  .voice-orb,
+  .voice-orb-btn {
+    width: 72px;
+    height: 72px;
+    min-width: 72px;
+    min-height: 72px;
+    flex: 0 0 72px;
+  }
+
+  .voice-orb-core {
+    width: 34px;
+    height: 34px;
+  }
+
+  .live-controls-row {
+    justify-content: flex-start;
+  }
 }
 
 /* ==========================================================================
@@ -1700,6 +1841,7 @@ mark.story-highlight.mark--applied {
   .live-studio-bar,
   .voice-stage-card,
   .pause-recap-card,
+  .interview-type-details,
   .composer-box,
   .settings-group,
   .memory-row {

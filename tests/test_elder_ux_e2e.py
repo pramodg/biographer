@@ -209,6 +209,10 @@ class TestElderUxE2E(unittest.TestCase):
                     )
 
                     # 1. Interview -> Book teardown while MediaRecorder is active
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
                     page.click("#interview-record-btn")
                     page.wait_for_function(
                         "() => document.getElementById('interview-record-btn')?.classList.contains('btn-recording')"

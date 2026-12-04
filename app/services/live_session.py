@@ -1338,6 +1338,7 @@ class LiveSessionService:
                     all_memories=all_memories,
                     prior_turns=prior_turns,
                     session=session,
+                    unexplored_eras=unexplored_eras,
                 )
             assistant_affect = user_affect
             tts_lang_hint = (

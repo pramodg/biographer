@@ -232,6 +232,10 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     )
 
                     # Coexistence with #interview-record-btn (mutes live VAD during MediaRecorder, restores after)
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
                     page.click("#interview-record-btn")
                     muted_during_rec = page.evaluate(
                         "() => window.__biographerLiveDiag().muted"
@@ -334,6 +338,10 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     )
 
                     # Trigger a rich live reply via text input -> streams >=800ms PCM24k audio
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
                     page.fill(
                         "#interview-input",
                         "Bachpan mein Lucknow mein Nani ke ghar ke aangan mein aam khate the",
@@ -439,6 +447,10 @@ class TestM5LiveStudioE2E(unittest.TestCase):
                     )
 
                     # Turn 1: Warm memory (Nani + Lucknow)
+                    self.assertFalse(
+                        page.evaluate("() => Boolean(document.getElementById('interview-type-details')?.open)")
+                    )
+                    page.click("#interview-type-details > summary")
                     page.fill(
                         "#interview-input",
                         "Lucknow mein Nani ke ghar sab milkar aam khate the",
